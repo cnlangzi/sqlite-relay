@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cnlangzi/sqlite-relay/protocol"
+	"github.com/cnlangzi/sqlite-relay/relay"
 	"github.com/cnlangzi/sqlite-relay/segment"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -20,6 +21,27 @@ import (
 
 // testToken is the token of the tests.
 const testToken = "the shared token of the tests"
+
+// stateVersion is the version of the format of the state file.
+const stateVersion = relay.Version
+
+// readState reads the state file of a backup.
+//
+// A state file that does not exist means that the backup has no baseline
+// yet.
+func readState(path string) (*state, error) {
+	if _, err := os.Stat(path); err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	st := &state{}
+	if err := relay.ReadState(path, st); err != nil {
+		return nil, err
+	}
+	return st, nil
+}
 
 // testPageSize is the size of the pages of the test databases.
 const testPageSize = 4096
@@ -165,21 +187,28 @@ func installSnapshot(t *testing.T, app *applier, path, databaseID string, epoch,
 func newTestApplier(t *testing.T, dir, databaseID string) *applier {
 	t.Helper()
 	st := &state{
-		Version:    stateVersion,
-		Phase:      PhaseEmpty,
-		DatabaseID: databaseID,
-		StreamID:   1,
-		DBPath:     filepath.Join(dir, dbName),
+		Common: relay.Common{
+			Version:    stateVersion,
+			Phase:      PhaseEmpty,
+			DatabaseID: databaseID,
+			StreamID:   1,
+			DBPath:     filepath.Join(dir, dbName),
+		},
 	}
 	if err := writeState(filepath.Join(dir, stateName), st); err != nil {
 		t.Fatalf("writeState: %v", err)
 	}
-	return &applier{
+	app := &applier{
 		dir:       dir,
 		dbPath:    filepath.Join(dir, dbName),
 		statePath: filepath.Join(dir, stateName),
 		st:        st,
 	}
+	app.installer = relay.NewInstaller(dir, app.dbPath, app.statePath, st, relay.Options{
+		Prepare: app.prepareSnapshot,
+		Cleanup: app.closeFile,
+	})
+	return app
 }
 
 // fakeSource provides the segments of the chain to the source of the

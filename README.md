@@ -25,6 +25,10 @@ flowchart LR
   paused, the program reads the file of the backup database and the backup
   is resumed. The primary side keeps capturing while the backup is paused,
   so the copy catches up with the primary afterwards.
+- **A read-only replica.** A program reads the copy while the application
+  keeps writing and the relay never stops. The replica keeps the increments
+  in the write-ahead log next to its database, the program reads whole
+  transactions and never has to pause the relay.
 - **An offsite copy for disaster recovery.** The backup runs at another site
   and survives a network outage: it reconnects on its own and continues at
   the sequence number it applied, and the segments the backup did not
@@ -40,10 +44,11 @@ flowchart LR
   source and its peers, the shared token of the deployment is the only
   credential, and there is no quorum, no leader election and no resolution
   of a conflict.
-- **Not a live-queryable replica.** The relay writes the file of the backup
-  database while the backup is in sync, so a reader that opens it in that
-  moment can see a torn page. The backup has to be paused before the file is
-  read.
+- **Not a live-queryable cold backup.** The relay writes the file of the
+  backup database while the backup is in sync, so a reader that opens it in
+  that moment can see a torn page. The backup has to be paused before the
+  file is read. A read-only replica does not have that problem: it keeps
+  the increments in the write-ahead log next to its database.
 - **Not a point-in-time-recovery tool.** The backup keeps no history: a
   snapshot replaces the old backup database, so the backup holds the state
   of the chain and not a series of points in time.
@@ -178,6 +183,45 @@ return peer.Run(ctx, "10.0.0.5:9000")
 `Run` reconnects on its own with a growing backoff, so the caller does not
 wrap it in a reconnect loop.
 
+### The replica side
+
+The replica side owns a copy of the primary database that the business reads
+while the relay writes to it.
+
+```go
+peer, err := slave.Open(ctx, slave.Config{
+    Root: "/var/lib/relay/replicas",
+    Protocol: protocol.Config{
+        TokenFile:  "/etc/relay/token",
+        DatabaseID: "app.db",
+        StreamID:   1,
+        PeerID:     "peer-1",
+    },
+})
+if err != nil {
+    return err
+}
+return peer.Run(ctx, "10.0.0.5:9000")
+```
+
+The replica is a SQLite database in the write-ahead log mode. The relay
+writes the increments of the chain into the log next to it, so a reader that
+opens the database sees the committed transactions and never half a
+transaction. The business opens the database read-only:
+
+```go
+db, err := sql.Open("sqlite3", "file:/var/lib/relay/replicas/app.db/replica.db?mode=ro")
+```
+
+A connection that writes to the replica checkpoints the log when it closes
+and removes it: the increments of the chain would be lost. The relay notices
+that the database of the replica was written by another process and stops.
+
+The relay checkpoints the log when it grew past
+`slave.Config.WALCheckpointBytes`. A reader that holds the database keeps the
+log from being emptied: the replica reports that in `CheckpointBusy` and the
+log grows until the reader is done.
+
 ### Pause and resume
 
 The backup is paused before another program reads the file of the backup
@@ -217,6 +261,17 @@ The backup database of the backup side, below `backup.Config.Root`:
   state.json      # the state of the backup
 ```
 
+The replica database of the replica side, below `slave.Config.Root`:
+
+```text
+<Root>/<DatabaseID>/
+  replica.db       # the replica database
+  replica.db-wal   # the write-ahead log of the replica: the increments
+  replica.db-shm   # the shared memory of the replica
+  replica.db.new   # the snapshot that is on its way
+  state.json       # the state of the replica
+```
+
 ## Operations and monitoring
 
 | Source | Counter | Meaning |
@@ -236,6 +291,14 @@ The backup database of the backup side, below `backup.Config.Root`:
 | `backup.Peer.Stats()` | `CorruptSegments` | the segments that did not hold what they said |
 | `backup.Peer.Stats()` | `SnapshotRequired` | the number of the times the backup asked for a snapshot |
 | `backup.Peer.Stats()` | `LastError` | the description of the last failure |
+| `slave.Peer.Stats()` | `Attempts` | the connections opened since the replica started |
+| `slave.Peer.Stats()` | `ApplyErrors` | the transactions that could not be applied |
+| `slave.Peer.Stats()` | `CorruptSegments` | the segments that did not hold what they said |
+| `slave.Peer.Stats()` | `SnapshotRequired` | the number of the times the replica asked for a snapshot |
+| `slave.Peer.Stats()` | `Checkpoints` | the number of the checkpoints that were run |
+| `slave.Peer.Stats()` | `CheckpointBusy` | the number of the checkpoints a reader of the replica held up |
+| `slave.Peer.Stats()` | `WALBytes` | the size of the write-ahead log of the replica |
+| `slave.Peer.Stats()` | `LastError` | the description of the last failure |
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `Bytes` | the bytes the spool holds on the disk |
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `UnackedBytes` | the bytes of the published segments that no peer acknowledged |
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `UnackedAge` | the age of the oldest segment that no peer acknowledged |

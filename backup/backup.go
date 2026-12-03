@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/cnlangzi/sqlite-relay/protocol"
+	"github.com/cnlangzi/sqlite-relay/relay"
 )
 
 // The names of the files of a backup.
@@ -106,8 +107,8 @@ type Peer struct {
 	cfg Config
 	dir string
 	app *applier
-	// proto is the connection to the source.
-	proto *protocol.Peer
+	// runner is the connection to the source.
+	runner *relay.Runner
 
 	mu sync.Mutex
 	// paused reports that the backup does not touch its database.
@@ -143,34 +144,31 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 	dbPath := filepath.Join(dir, dbName)
 	statePath := filepath.Join(dir, stateName)
 
-	st, err := readState(statePath)
-	if err != nil {
+	st := newState(cfg.Protocol.DatabaseID, cfg.Protocol.StreamID, dbPath)
+	if err := relay.ReadState(statePath, st); err != nil {
 		return nil, err
-	}
-	if st == nil {
-		st = &state{
-			Version:    stateVersion,
-			Phase:      PhaseEmpty,
-			DatabaseID: cfg.Protocol.DatabaseID,
-			StreamID:   cfg.Protocol.StreamID,
-			DBPath:     dbPath,
-		}
 	}
 	if st.DatabaseID != "" && st.DatabaseID != cfg.Protocol.DatabaseID {
 		return nil, fmt.Errorf("backup: the directory holds the backup of the database %q", st.DatabaseID)
-	}
-	if err := recoverInstall(dir, dbPath, statePath, st); err != nil {
-		return nil, err
 	}
 
 	app := &applier{
 		dir:       dir,
 		dbPath:    dbPath,
 		statePath: statePath,
-		verify:    cfg.Verify,
 		st:        st,
 		applied:   st.AppliedSeq,
 		pending:   st.AppliedSeq,
+	}
+	app.installer = relay.NewInstaller(dir, dbPath, statePath, st, relay.Options{
+		Prepare: app.prepareSnapshot,
+		Cleanup: app.closeFile,
+		Verify:  cfg.Verify,
+	})
+	// An installation that was interrupted is finished: the backup holds
+	// either the old database or the new one, never half a file.
+	if err := app.installer.Recover(); err != nil {
+		return nil, err
 	}
 	switch {
 	case st.Paused:
@@ -188,11 +186,13 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 			return nil, err
 		}
 	}
-	proto, err := protocol.NewPeer(cfg.Protocol, app)
+	p := &Peer{cfg: cfg, dir: dir, app: app, paused: st.Paused}
+	runner, err := relay.NewRunner(cfg.Protocol, app, p.requireSnapshot)
 	if err != nil {
 		return nil, err
 	}
-	return &Peer{cfg: cfg, dir: dir, app: app, proto: proto, paused: st.Paused}, nil
+	p.runner = runner
+	return p, nil
 }
 
 // Run dials the source and applies the increments it pushes.
@@ -210,64 +210,12 @@ func (p *Peer) Run(ctx context.Context, addr string) error {
 		if err != nil {
 			return err
 		}
-		if err := p.proto.Pause(ctx, applied); err != nil {
+		if err := p.runner.Pause(ctx, applied); err != nil {
 			p.setError(err)
 			return err
 		}
 	}
-	attempt := 0
-	for {
-		err := p.proto.Run(ctx, addr)
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if errors.Is(err, protocol.ErrResyncRequired) {
-			p.requireSnapshot(err)
-			// The connection is opened again after a delay: the chain of
-			// the source may not be continuous yet.
-			if err := sleep(ctx, p.backoff(attempt)); err != nil {
-				return err
-			}
-			attempt++
-			continue
-		}
-		return err
-	}
-}
-
-// backoff returns the delay before the next connection attempt.
-//
-// The delay grows with every attempt and stops at the maximum of the
-// configuration: a chain that is broken is not hammered with connections.
-func (p *Peer) backoff(attempt int) time.Duration {
-	min := p.cfg.Protocol.BackoffMin
-	if min <= 0 {
-		min = time.Second
-	}
-	max := p.cfg.Protocol.BackoffMax
-	if max < min {
-		max = min
-	}
-	d := min
-	for i := 0; i < attempt && d < max; i++ {
-		d *= 2
-	}
-	if d > max {
-		d = max
-	}
-	return d
-}
-
-// sleep waits for the duration or until the context is done.
-func sleep(ctx context.Context, d time.Duration) error {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
+	return p.runner.Run(ctx, addr)
 }
 
 // Pause stops the backup and hands the backup database to the business.
@@ -285,7 +233,7 @@ func (p *Peer) Pause(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	perr := p.proto.Pause(ctx, applied)
+	perr := p.runner.Pause(ctx, applied)
 	aerr := p.app.Pause(ctx)
 	p.mu.Lock()
 	p.paused = true
@@ -320,7 +268,7 @@ func (p *Peer) Resume(ctx context.Context) error {
 	}
 	p.mu.Unlock()
 
-	p.app.expectEpoch(p.proto.Epoch())
+	p.app.expectEpoch(p.runner.Epoch())
 	err := p.app.Resume(ctx)
 	applied, aerr := p.app.AppliedSeq(ctx)
 	if aerr != nil {
@@ -332,7 +280,7 @@ func (p *Peer) Resume(ctx context.Context) error {
 	}
 	// The source pushes the increments again. A backup that needs a new
 	// baseline gets it with them.
-	if perr := p.proto.Resume(ctx, applied); perr != nil {
+	if perr := p.runner.Resume(ctx, applied); perr != nil {
 		p.setError(perr)
 		return perr
 	}
@@ -363,10 +311,10 @@ func (p *Peer) Stats() Stats {
 	st := Stats{
 		State:            state,
 		Epoch:            p.app.Epoch(),
-		LastAck:          p.proto.LastAck(),
-		Connected:        p.proto.Connected(),
-		Attempts:         p.proto.Attempts(),
-		CorruptSegments:  p.proto.CorruptSegments(),
+		LastAck:          p.runner.LastAck(),
+		Connected:        p.runner.Connected(),
+		Attempts:         p.runner.Attempts(),
+		CorruptSegments:  p.runner.CorruptSegments(),
 		SnapshotRequired: p.snapshotRequired,
 		SnapshotReason:   p.snapshotReason,
 	}
@@ -375,7 +323,7 @@ func (p *Peer) Stats() Stats {
 	}
 	p.mu.Unlock()
 	if st.LastError == "" {
-		if err := p.proto.LastError(); err != nil {
+		if err := p.runner.LastError(); err != nil {
 			st.LastError = err.Error()
 		}
 	}
