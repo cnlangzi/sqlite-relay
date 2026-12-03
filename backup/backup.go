@@ -145,7 +145,7 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 	statePath := filepath.Join(dir, stateName)
 
 	st := newState(cfg.Protocol.DatabaseID, cfg.Protocol.StreamID, dbPath)
-	if _, err := relay.ReadState(statePath, st); err != nil {
+	if err := relay.ReadState(statePath, st); err != nil {
 		return nil, err
 	}
 	if st.DatabaseID != "" && st.DatabaseID != cfg.Protocol.DatabaseID {
@@ -156,7 +156,6 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 		dir:       dir,
 		dbPath:    dbPath,
 		statePath: statePath,
-		verify:    cfg.Verify,
 		st:        st,
 		applied:   st.AppliedSeq,
 		pending:   st.AppliedSeq,

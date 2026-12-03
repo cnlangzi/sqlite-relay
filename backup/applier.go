@@ -56,7 +56,6 @@ type applier struct {
 	dir       string
 	dbPath    string
 	statePath string
-	verify    bool
 
 	// st is the state of the backup.
 	st *state
