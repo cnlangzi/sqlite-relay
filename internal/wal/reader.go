@@ -1,9 +1,15 @@
-// Package wal parses SQLite write-ahead log files.
+// Package wal reads and writes SQLite write-ahead log files.
 //
 // The package deliberately reads the WAL as raw bytes instead of asking
 // SQLite for its state: the wal-index lives in shared memory in a private
 // host specific format, and relying on it would hide exactly the corruption
 // this parser exists to detect.
+//
+// The writer appends frames to a WAL: it writes the header, the frames and
+// the checksum chain that SQLite expects, and it can continue a WAL that
+// already exists. The writer knows nothing about transactions, the caller
+// marks the frame that ends a transaction with the number of pages the
+// database has after the commit.
 package wal
 
 import (
