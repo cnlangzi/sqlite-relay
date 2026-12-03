@@ -20,7 +20,8 @@
 //	SIGTERM, SIGINT  stop the program
 //
 // The role of the program is the replica. The cold backup is the program
-// cmd/backup, the two of them take the same flags.
+// cmd/backup: the two of them name the deployment with the same flags and
+// the replica has one more for the log it checkpoints.
 package main
 
 import (

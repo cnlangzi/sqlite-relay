@@ -20,7 +20,8 @@
 //	SIGTERM, SIGINT  stop the program
 //
 // The role of the program is the cold backup. The replica is the program
-// cmd/slave, the two of them take the same flags.
+// cmd/slave: the two of them name the deployment with the same flags and
+// the replica has one more for the log it checkpoints.
 package main
 
 import (
@@ -93,7 +94,7 @@ func control(ctx context.Context, peer *backup.Peer) {
 			switch s {
 			case syscall.SIGUSR1:
 				if err := peer.Pause(ctx); err != nil {
-					cli.Logf("backup: the backup is paused, the pause was not confirmed: %v", err)
+					cli.Logf("backup: pause the backup: %v", err)
 					continue
 				}
 				cli.Logf("backup: the backup is paused")

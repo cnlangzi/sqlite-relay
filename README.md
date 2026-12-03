@@ -224,8 +224,8 @@ log grows until the reader is done.
 
 ### The programs of the relay
 
-The repository holds two programs that run the roles of a relay. They take
-the same flags and they differ in the role they play:
+The repository holds two programs that run the roles of a relay. They name
+the deployment with the same flags and they differ in the role they play:
 
 ```bash
 cmd/backup -root /var/lib/relay/backups -token /etc/relay/token \
