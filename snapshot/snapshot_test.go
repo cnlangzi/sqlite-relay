@@ -56,22 +56,51 @@ type capture struct {
 	cond   *sync.Cond
 	active bool
 	busy   bool
+	// stopped ends the capture. The capture ends before the driver is
+	// closed: a scan that runs while the driver closes its connections is
+	// a race.
+	stopped bool
+	// done is closed when the capture goroutine ended.
+	done chan struct{}
 }
 
 // newCapture starts a capture of the primary database.
-func newCapture(d *driver.Driver, sp *spool.Spool) *capture {
-	c := &capture{drv: d, sp: sp, active: true}
+//
+// The capture ends when the test ends. The driver may not be closed while the
+// capture scans it: the driver closes its connections and a scan that uses a
+// connection that is being closed is a race.
+func newCapture(t *testing.T, d *driver.Driver, sp *spool.Spool) *capture {
+	t.Helper()
+	c := &capture{drv: d, sp: sp, active: true, done: make(chan struct{})}
 	c.cond = sync.NewCond(&c.mu)
 	go c.loop()
+	t.Cleanup(c.stop)
 	return c
+}
+
+// stop ends the capture and waits for the goroutine that runs it.
+func (c *capture) stop() {
+	c.mu.Lock()
+	c.stopped = true
+	c.active = false
+	c.cond.Broadcast()
+	c.mu.Unlock()
+	<-c.done
 }
 
 // loop scans the changes of the driver and appends them to the spool.
 func (c *capture) loop() {
+	defer close(c.done)
 	for {
 		c.mu.Lock()
-		for !c.active {
+		for !c.active && !c.stopped {
 			c.cond.Wait()
+		}
+		if c.stopped {
+			c.busy = false
+			c.cond.Broadcast()
+			c.mu.Unlock()
+			return
 		}
 		c.busy = true
 		c.mu.Unlock()
@@ -221,7 +250,7 @@ func waitFor(t *testing.T, cond func() bool) bool {
 func TestTheSnapshotOfADatabaseWithoutAWriteAheadLog(t *testing.T) {
 	d, path := newTestDriver(t)
 	sp := newTestSpool(t, t.TempDir())
-	cap := newCapture(d, sp)
+	cap := newCapture(t, d, sp)
 	createTable(t, d)
 	insert(t, d, "first")
 
@@ -233,6 +262,10 @@ func TestTheSnapshotOfADatabaseWithoutAWriteAheadLog(t *testing.T) {
 		ack, _ := sp.Durable()
 		t.Fatalf("the chain holds the sequence number %d, want at least 2", ack.Seq)
 	}
+
+	// The capture ends before the driver closes: a scan that runs while the
+	// driver closes its connections is a race.
+	cap.stop()
 
 	// The primary database closes: SQLite deletes the log.
 	if err := d.Close(); err != nil {
@@ -270,7 +303,7 @@ func TestTheSnapshotOfADatabaseWithoutAWriteAheadLog(t *testing.T) {
 func TestSnapshotIsBoundToTheLastTransactionOfTheChain(t *testing.T) {
 	d, _ := newTestDriver(t)
 	sp := newTestSpool(t, t.TempDir())
-	cap := newCapture(d, sp)
+	cap := newCapture(t, d, sp)
 	createTable(t, d)
 	insert(t, d, "first")
 
@@ -326,7 +359,7 @@ func TestSnapshotIsBoundToTheLastTransactionOfTheChain(t *testing.T) {
 func TestSnapshotDrainsTheTransactionsOfTheBoundary(t *testing.T) {
 	d, _ := newTestDriver(t)
 	sp := newTestSpool(t, t.TempDir())
-	cap := newCapture(d, sp)
+	cap := newCapture(t, d, sp)
 	createTable(t, d)
 	insert(t, d, "first")
 
@@ -387,7 +420,7 @@ func TestSnapshotOfADatabaseWithoutAChain(t *testing.T) {
 func TestTheFileOfTheSnapshotIsRemovedWhenItIsClosed(t *testing.T) {
 	d, _ := newTestDriver(t)
 	sp := newTestSpool(t, t.TempDir())
-	cap := newCapture(d, sp)
+	cap := newCapture(t, d, sp)
 	createTable(t, d)
 
 	dir := t.TempDir()
