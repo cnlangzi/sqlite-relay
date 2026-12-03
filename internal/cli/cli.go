@@ -111,14 +111,12 @@ func Report[T any](ctx context.Context, path, name string, stats func() T, failu
 		if err := WriteStatus(path, st); err != nil {
 			Logf("%s: write the status: %v", name, err)
 		}
-		switch msg := failure(st); msg {
-		case "":
+		msg := failure(st)
+		if msg == "" {
 			last = ""
-		default:
-			if msg != last {
-				last = msg
-				Logf("%s: the relay failed: %s", name, msg)
-			}
+		} else if msg != last {
+			last = msg
+			Logf("%s: the relay failed: %s", name, msg)
 		}
 		select {
 		case <-ctx.Done():
