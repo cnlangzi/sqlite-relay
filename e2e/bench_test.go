@@ -118,7 +118,7 @@ func newBenchPrimary(b *testing.B, cfg benchConfig) *benchPrimary {
 				TokenFile:  tokenFile,
 				DatabaseID: databaseID,
 				StreamID:   streamID,
-				BackupID:   backupID,
+				PeerID:     peerID,
 			},
 		})
 		if err != nil {

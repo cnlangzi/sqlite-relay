@@ -165,7 +165,7 @@ func waitFor(t *testing.T, cond func() bool) bool {
 	return cond()
 }
 
-// testSink is the sink of a backup that connects to the runtime.
+// testSink is the sink of a peer that connects to the runtime.
 //
 // The sink applies nothing: it is the connection to the runtime that the
 // tests look at.

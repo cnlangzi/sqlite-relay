@@ -340,7 +340,7 @@ func testConfig(t *testing.T, root string) Config {
 			TokenFile:  path,
 			DatabaseID: "app.db",
 			StreamID:   1,
-			BackupID:   "backup-1",
+			PeerID:     "peer-1",
 		},
 	}
 }

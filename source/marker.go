@@ -17,7 +17,7 @@ const markerFile = "peer.json"
 // Errors of the chain of the segments.
 var (
 	// errChainBroken reports that the chain of the segments does not cover
-	// the primary database any more. The backup needs a new baseline.
+	// the primary database any more. The peers need a new baseline.
 	errChainBroken = errors.New("source: the chain of the segments is broken")
 	// errChainIncomplete reports that the chain of the segments does not
 	// end where the capture cursor of the driver ends. The chain may have
@@ -55,7 +55,7 @@ const (
 	// verdictContinuous means that the chain covers the primary database.
 	verdictContinuous
 	// verdictBroken means that the chain does not cover the primary
-	// database and that the backup needs a new baseline.
+	// database and that the peers need a new baseline.
 	verdictBroken
 )
 

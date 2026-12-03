@@ -95,7 +95,7 @@ func (f *fakeSource) setEpoch(epoch uint64) {
 	f.epoch = epoch
 }
 
-// fakeSink records the transactions the backup applied.
+// fakeSink records the transactions the peer applied.
 type fakeSink struct {
 	mu      sync.Mutex
 	applied uint64
@@ -107,7 +107,7 @@ type fakeSink struct {
 	// happened.
 	events []string
 
-	// needsSnapshot tells the backup that it has no baseline yet.
+	// needsSnapshot tells the peer that it has no baseline yet.
 	needsSnapshot bool
 	// snapMeta is the manifest of the snapshot the sink received.
 	snapMeta SnapshotMeta
@@ -227,7 +227,7 @@ func (w *fakeSnapshotWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// fakeProvider produces the snapshot a source sends to a backup.
+// fakeProvider produces the snapshot a source sends to a peer.
 type fakeProvider struct {
 	mu sync.Mutex
 	// meta is the manifest of the snapshot.
@@ -319,7 +319,7 @@ func testConfig(t *testing.T) Config {
 		TokenFile:  path,
 		DatabaseID: "app.db",
 		StreamID:   1,
-		BackupID:   "backup-1",
+		PeerID:     "peer-1",
 	}
 }
 
@@ -332,7 +332,7 @@ func startSource(t *testing.T, cfg Config, src SegmentSource) (string, *Source, 
 }
 
 // startSourceWithSnapshot starts a source that produces the snapshots of the
-// backups that ask for one.
+// peers that ask for one.
 func startSourceWithSnapshot(t *testing.T, cfg Config, src SegmentSource, provider SnapshotProvider) (string, *Source, <-chan error) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -421,7 +421,7 @@ func testHello(t *testing.T, cfg Config, token string) Hello {
 		ProtocolVersion: ProtocolVersion,
 		DatabaseID:      segment.DatabaseID(cfg.DatabaseID),
 		StreamID:        cfg.StreamID,
-		BackupID:        cfg.BackupID,
+		PeerID:          cfg.PeerID,
 		Nonce:           nonce,
 	}
 	return signHello(h, token)
@@ -433,9 +433,18 @@ func signHello(h Hello, token string) Hello {
 	return h
 }
 
+// testHelloOf returns the hello of a peer that proves that the sender knows
+// the token.
+func testHelloOf(t *testing.T, cfg Config, peerID, token string) Hello {
+	t.Helper()
+	h := testHello(t, cfg, token)
+	h.PeerID = peerID
+	return signHello(h, token)
+}
+
 // testServer is a source that a test drives by hand.
 //
-// It answers the hello of the backup and answers a pause with a paused, the
+// It answers the hello of the peer and answers a pause with a paused, the
 // batches are the ones the test sends.
 type testServer struct {
 	t     *testing.T
@@ -455,11 +464,11 @@ type testServer struct {
 	sink *fakeSink
 
 	// closeAfterHello ends the connection right after the hello, it
-	// breaks the connection of the backup.
+	// breaks the connection of the peer.
 	closeAfterHello bool
 }
 
-// newTestServer starts a server that accepts the connections of the backup.
+// newTestServer starts a server that accepts the connections of the peer.
 func newTestServer(t *testing.T, cfg Config) *testServer {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -477,7 +486,7 @@ func (s *testServer) addr() string {
 	return s.ln.Addr().String()
 }
 
-// serve accepts the connections of the backup.
+// serve accepts the connections of the peer.
 func (s *testServer) serve() {
 	for {
 		conn, err := s.ln.Accept()
@@ -491,7 +500,7 @@ func (s *testServer) serve() {
 	}
 }
 
-// handle answers the hello of the backup and reads its messages.
+// handle answers the hello of the peer and reads its messages.
 func (s *testServer) handle(conn net.Conn) {
 	typ, payload, err := ReadFrame(conn, MaxFrameBytes)
 	if err != nil {
@@ -571,21 +580,21 @@ func (s *testServer) write(conn net.Conn, typ MessageType, payload []byte) error
 	return err
 }
 
-// send sends a message to the backup.
+// send sends a message to the peer.
 func (s *testServer) send(m message) {
 	s.t.Helper()
 	s.mu.Lock()
 	conns := append([]net.Conn(nil), s.conns...)
 	s.mu.Unlock()
 	if len(conns) == 0 {
-		s.t.Fatal("the backup did not connect")
+		s.t.Fatal("the peer did not connect")
 	}
 	if err := s.write(conns[len(conns)-1], m.Type(), m.encode()); err != nil {
 		s.t.Fatalf("write: %v", err)
 	}
 }
 
-// closeConns closes the connections of the backup.
+// closeConns closes the connections of the peer.
 func (s *testServer) closeConns() {
 	s.mu.Lock()
 	conns := append([]net.Conn(nil), s.conns...)
@@ -612,7 +621,7 @@ func (s *testServer) lastHello() (Hello, bool) {
 	return s.hellos[len(s.hellos)-1], true
 }
 
-// acks returns the acknowledgements the backup sent.
+// acks returns the acknowledgements the peer sent.
 func (s *testServer) acks() []Ack {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -626,14 +635,14 @@ func (s *testServer) helloTimes() []time.Time {
 	return append([]time.Time(nil), s.times...)
 }
 
-// types returns the messages the backup sent.
+// types returns the messages the peer sent.
 func (s *testServer) types() []MessageType {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]MessageType(nil), s.received...)
 }
 
-// testProxy forwards the traffic of the backup to the source and counts the
+// testProxy forwards the traffic of the peer to the source and counts the
 // bytes that flow through it.
 type testProxy struct {
 	ln    net.Listener
@@ -653,7 +662,7 @@ func newTestProxy(t *testing.T, addr string) *testProxy {
 	return p
 }
 
-// serve forwards the connections of the backup to the source.
+// serve forwards the connections of the peer to the source.
 func (p *testProxy) serve(addr string) {
 	for {
 		c, err := p.ln.Accept()

@@ -50,7 +50,7 @@ type Config struct {
 	Root string
 	// Protocol holds the settings of the connection: the token file, the
 	// name of the database, the number of the stream, the name of the
-	// backup and the timeouts.
+	// peer and the timeouts.
 	Protocol protocol.Config
 	// Verify checks the integrity of the backup database before a
 	// snapshot is installed. It is off by default.
@@ -107,7 +107,7 @@ type Peer struct {
 	dir string
 	app *applier
 	// proto is the connection to the source.
-	proto *protocol.Backup
+	proto *protocol.Peer
 
 	mu sync.Mutex
 	// paused reports that the backup does not touch its database.
@@ -188,7 +188,7 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 			return nil, err
 		}
 	}
-	proto, err := protocol.NewBackup(cfg.Protocol, app)
+	proto, err := protocol.NewPeer(cfg.Protocol, app)
 	if err != nil {
 		return nil, err
 	}

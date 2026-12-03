@@ -265,7 +265,7 @@ Another process that writes to the same database file commits transactions
 the driver does not see in its WAL hook. The periodic scan finds them, but
 the driver cannot tell them apart from the transactions of the own process.
 
-**Consequence**: the capture is not complete. A backup that is built from the
+**Consequence**: the capture is not complete. A peer that is built from the
 increments of the driver alone misses the transactions of the other process.
 
 ### A checkpoint from the outside
@@ -355,7 +355,7 @@ microseconds for a single frame.
 
 ### The delay of an increment
 
-The delay between a commit and the backup that holds it has three parts:
+The delay between a commit and the peer that holds it has three parts:
 
 | Part | Where it comes from | Measured |
 |---|---|---|

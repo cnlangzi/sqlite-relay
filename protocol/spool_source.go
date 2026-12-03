@@ -12,7 +12,7 @@ import (
 //
 // The spool holds the segments that passed the barrier of its mode, a
 // segment that waits for the barrier is not part of the list and is not
-// pushed to the backup.
+// pushed to the peers.
 type SpoolSource struct {
 	spool *spool.Spool
 }

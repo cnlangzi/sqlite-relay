@@ -51,7 +51,7 @@ func TestTheChainIsRebuiltWhenTheLogLostItsTail(t *testing.T) {
 	p2 := startPeer(t, cfg)
 
 	if !waitFor(t, func() bool { return p2.Stats().SnapshotRequired }) {
-		t.Fatalf("the runtime does not report that the backup needs a new baseline: %+v", p2.Stats())
+		t.Fatalf("the runtime does not report that the peers need a new baseline: %+v", p2.Stats())
 	}
 	if got := p2.Stats().Spool.Epoch; got != epoch+1 {
 		t.Errorf("the epoch of the spool is %d, want %d", got, epoch+1)
@@ -66,7 +66,7 @@ func TestTheChainIsRebuiltWhenTheLogLostItsTail(t *testing.T) {
 //
 // The log is gone: the primary database holds the state of the last checkpoint
 // and the generation of the log changed. The chain of the segments may have a
-// hole: the backup needs a new baseline.
+// hole: the peers need a new baseline.
 func TestTheChainIsRebuiltWhenTheLogIsGone(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
@@ -115,7 +115,7 @@ func TestTheChainIsRebuiltWhenTheLogIsGone(t *testing.T) {
 	}
 
 	if !waitFor(t, func() bool { return p2.Stats().SnapshotRequired }) {
-		t.Fatalf("the runtime does not report that the backup needs a new baseline: %+v", p2.Stats())
+		t.Fatalf("the runtime does not report that the peers need a new baseline: %+v", p2.Stats())
 	}
 	if got := p2.Stats().Spool.Epoch; got != epoch+1 {
 		t.Errorf("the epoch of the spool is %d, want %d", got, epoch+1)
@@ -169,7 +169,7 @@ func TestTheChainIsRebuiltWhenTheLogIsCorrupt(t *testing.T) {
 	p2 := startPeer(t, cfg)
 
 	if !waitFor(t, func() bool { return p2.Stats().SnapshotRequired }) {
-		t.Fatalf("the runtime does not report that the backup needs a new baseline: %+v", p2.Stats())
+		t.Fatalf("the runtime does not report that the peers need a new baseline: %+v", p2.Stats())
 	}
 	if got := p2.Stats().Spool.Epoch; got != epoch+1 {
 		t.Errorf("the epoch of the spool is %d, want %d", got, epoch+1)

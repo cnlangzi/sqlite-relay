@@ -54,7 +54,7 @@ func (p *Peer) captureLoop(ctx context.Context) {
 // handleRoundError reacts to the error of a capture round.
 //
 // A chain that the driver could not capture is repaired: the spool starts a
-// new chain and the backup gets a new baseline.
+// new chain and the peers get a new baseline.
 func (p *Peer) handleRoundError(ctx context.Context, err error) {
 	if errors.Is(err, driver.ErrSnapshotRequired) || errors.Is(err, errChainBroken) {
 		if rerr := p.recoverChain(ctx, err); rerr != nil {
@@ -104,7 +104,7 @@ func (p *Peer) captureRound(ctx context.Context) error {
 // appended one by one, the segment is closed, the barrier runs when it is
 // due and the durable acknowledgement of the spool is handed to the driver.
 // The acknowledgement is only handed over when the increments crossed the
-// persistence barrier of the spool: it does not wait for the backup.
+// persistence barrier of the spool: it does not wait for the peers.
 func (p *Peer) round(ctx context.Context) error {
 	// The transactions that did not fit into the spool are written first:
 	// they are older than the ones a new scan brings.
@@ -133,7 +133,7 @@ func (p *Peer) round(ctx context.Context) error {
 	}
 
 	// The segment is closed even when the spool is full: a published
-	// segment can be collected after the backup acknowledged it, an open
+	// segment can be collected after every peer acknowledged it, an open
 	// one can not.
 	if err := p.sp.Flush(ctx); err != nil {
 		return err
@@ -369,7 +369,7 @@ func (p *Peer) setPending(txs []spool.Tx, full bool) {
 // recoverChain brings the chain back after it was broken.
 //
 // The chain of the segments is gone: the spool is reset, the epoch is raised
-// and the sequence numbers start over. The backup needs a new baseline, the
+// and the sequence numbers start over. The peers need a new baseline, the
 // snapshot of the primary database is the baseline of the chain that follows
 // it. Taking the snapshot moves the capture cursor of the driver to the
 // boundary of the snapshot, the capture continues after it.
@@ -397,8 +397,10 @@ func (p *Peer) recoverChain(ctx context.Context, cause error) error {
 	p.mu.Lock()
 	p.snapshotRequired = true
 	p.snapshotReason = cause.Error()
-	// The acknowledgement of the backup belongs to the chain that is gone.
-	p.backupAckSeq = 0
+	// The acknowledgements of the peers belong to the chain that is gone.
+	p.threshold = 0
+	p.ackSeq = map[string]uint64{}
+	p.released = map[string]releasedPeer{}
 	// The position the runtime continued from belongs to the chain that is
 	// gone.
 	p.resumeSet = false

@@ -15,8 +15,8 @@ const (
 	databaseIDSize = 16
 	// checksumSize is the size of the checksum of a snapshot.
 	checksumSize = 32
-	// MaxBackupIDLen is the size of the identifier of a backup.
-	MaxBackupIDLen = 64
+	// MaxPeerIDLen is the size of the identifier of a peer.
+	MaxPeerIDLen = 64
 )
 
 // ErrorCode tells the peer why a connection is ended.
@@ -29,7 +29,7 @@ const (
 	CodeProtocol ErrorCode = 1
 	// CodeAuth reports that the token does not match.
 	CodeAuth ErrorCode = 2
-	// CodeIdentity reports that the backup is not allowed to connect.
+	// CodeIdentity reports that the peer is not allowed to connect.
 	CodeIdentity ErrorCode = 3
 	// CodeVersion reports that the version of the protocol is not supported.
 	CodeVersion ErrorCode = 4
@@ -94,30 +94,29 @@ type message interface {
 
 // Hello opens a connection.
 //
-// The backup sends it. It names the backup, the database and the stream it
-// wants to receive and the sequence number it applied and persisted. The
-// nonce and the message authentication code prove that the backup knows the
-// token.
+// The peer sends it. It names the peer, the database and the stream it wants
+// to receive and the sequence number it applied and persisted. The nonce and
+// the message authentication code prove that the peer knows the token.
 type Hello struct {
-	// ProtocolVersion is the version of the protocol the backup speaks.
+	// ProtocolVersion is the version of the protocol the peer speaks.
 	ProtocolVersion uint32
-	// DatabaseID names the database the backup wants to receive.
+	// DatabaseID names the database the peer wants to receive.
 	DatabaseID [databaseIDSize]byte
-	// StreamID is the number of the stream the backup wants to receive.
+	// StreamID is the number of the stream the peer wants to receive.
 	StreamID uint64
-	// Epoch is the generation of the chain the backup is part of.
+	// Epoch is the generation of the chain the peer is part of.
 	Epoch uint64
-	// NeedsSnapshot reports that the backup has no baseline yet. The source
+	// NeedsSnapshot reports that the peer has no baseline yet. The source
 	// sends a snapshot instead of the segments of the chain.
 	NeedsSnapshot bool
-	// BackupID names the backup.
-	BackupID string
-	// AppliedSeq is the highest sequence number the backup applied and
+	// PeerID names the peer.
+	PeerID string
+	// AppliedSeq is the highest sequence number the peer applied and
 	// persisted.
 	AppliedSeq uint64
-	// Nonce is the challenge of the backup.
+	// Nonce is the challenge of the peer.
 	Nonce [nonceSize]byte
-	// MAC proves that the backup knows the token.
+	// MAC proves that the peer knows the token.
 	MAC [macSize]byte
 }
 
@@ -126,14 +125,14 @@ func (m Hello) Type() MessageType { return MsgHello }
 
 // encode returns the payload of the message.
 func (m Hello) encode() []byte {
-	b := make([]byte, 0, 4+databaseIDSize+8+8+1+2+len(m.BackupID)+8+nonceSize+macSize)
+	b := make([]byte, 0, 4+databaseIDSize+8+8+1+2+len(m.PeerID)+8+nonceSize+macSize)
 	b = binary.BigEndian.AppendUint32(b, m.ProtocolVersion)
 	b = append(b, m.DatabaseID[:]...)
 	b = binary.BigEndian.AppendUint64(b, m.StreamID)
 	b = binary.BigEndian.AppendUint64(b, m.Epoch)
 	b = append(b, boolByte(m.NeedsSnapshot))
-	b = binary.BigEndian.AppendUint16(b, uint16(len(m.BackupID)))
-	b = append(b, m.BackupID...)
+	b = binary.BigEndian.AppendUint16(b, uint16(len(m.PeerID)))
+	b = append(b, m.PeerID...)
 	b = binary.BigEndian.AppendUint64(b, m.AppliedSeq)
 	b = append(b, m.Nonce[:]...)
 	b = append(b, m.MAC[:]...)
@@ -272,15 +271,15 @@ func (m SnapshotData) encode() []byte {
 	return m.Data
 }
 
-// Ack carries the sequence number the backup applied.
+// Ack carries the sequence number the peer applied.
 //
 // The acknowledgement means that the transactions up to the sequence number
 // are applied and that the sequence number is persisted.
 type Ack struct {
-	// AppliedSeq is the highest sequence number the backup applied and
+	// AppliedSeq is the highest sequence number the peer applied and
 	// persisted.
 	AppliedSeq uint64
-	// Epoch is the generation of the chain the backup is part of.
+	// Epoch is the generation of the chain the peer is part of.
 	Epoch uint64
 }
 
@@ -316,7 +315,7 @@ func (m Heartbeat) encode() []byte {
 // FlowControl carries the limit of the bytes the source may have in flight.
 //
 // The limit is absolute: it is the number of bytes the source may have sent
-// and that the backup did not acknowledge yet.
+// and that the peer did not acknowledge yet.
 type FlowControl struct {
 	// MaxUnackedBytes is the limit of the bytes in flight.
 	MaxUnackedBytes uint64
@@ -336,7 +335,7 @@ func (m FlowControl) encode() []byte {
 //
 // The source keeps the connection, it only stops sending segments.
 type Pause struct {
-	// AppliedSeq is the sequence number the backup applied and persisted.
+	// AppliedSeq is the sequence number the peer applied and persisted.
 	AppliedSeq uint64
 }
 
@@ -370,9 +369,9 @@ func (m Paused) encode() []byte {
 
 // Resume tells the source to push again.
 //
-// The source continues after the sequence number the backup names.
+// The source continues after the sequence number the peer names.
 type Resume struct {
-	// AppliedSeq is the sequence number the backup applied and persisted.
+	// AppliedSeq is the sequence number the peer applied and persisted.
 	AppliedSeq uint64
 }
 
@@ -555,7 +554,7 @@ func decodeHello(payload []byte) (Hello, error) {
 	m.StreamID = r.u64()
 	m.Epoch = r.u64()
 	m.NeedsSnapshot = r.u8() == 1
-	m.BackupID = r.str(MaxBackupIDLen)
+	m.PeerID = r.str(MaxPeerIDLen)
 	m.AppliedSeq = r.u64()
 	copy(m.Nonce[:], r.fixed(nonceSize))
 	copy(m.MAC[:], r.fixed(macSize))

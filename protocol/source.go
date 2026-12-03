@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"math"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,29 +28,51 @@ const pollInterval = 50 * time.Millisecond
 // in memory while it sends it.
 const snapshotChunkBytes = 4 << 20
 
-// Source accepts the connections of the backups and pushes the segments of
+// PeerAck is the acknowledgement of a peer.
+//
+// The acknowledgement belongs to the generation of the chain it was made in.
+// It does not count when the chain of the source moved on: the peer has to
+// acknowledge the new chain.
+type PeerAck struct {
+	// ID is the name of the peer.
+	ID string
+	// Seq is the highest sequence number the peer applied and persisted.
+	Seq uint64
+	// Epoch is the generation of the chain the sequence number belongs to.
+	Epoch uint64
+	// UpdatedAt is the time of the last acknowledgement of the peer.
+	UpdatedAt time.Time
+}
+
+// Source accepts the connections of the peers and pushes the segments of
 // the spool.
+//
+// Every peer runs in a session of its own. The peers do not hold each other
+// back: a peer that is slow or that is gone does not stop the others.
 type Source struct {
 	cfg Config
 	src SegmentSource
 
-	// provider produces the snapshot a backup asks for. It is nil when the
+	// provider produces the snapshot a peer asks for. It is nil when the
 	// source cannot produce one.
 	provider SnapshotProvider
 
-	mu      sync.Mutex
-	applied uint64
-	// appliedEpoch is the generation of the chain the acknowledged sequence
-	// number belongs to.
-	appliedEpoch uint64
-	lastErr      error
-	// sess is the session that runs now. It is nil while the source waits
-	// for a connection.
-	sess *sourceSession
+	mu sync.Mutex
+	// peers holds the acknowledgement of every peer that showed up.
+	peers map[string]PeerAck
+	// active holds the sessions that run now.
+	active map[*sourceSession]struct{}
+	// byPeer holds the session of every peer. A peer that comes back takes
+	// over from the session it had.
+	byPeer  map[string]*sourceSession
+	lastErr error
 	// sessions counts the sessions the source accepted.
 	sessions uint64
-	// resyncs counts the resyncs the source asked the backup for.
+	// resyncs counts the resyncs the source asked the peers for.
 	resyncs uint64
+
+	// wg counts the sessions that run now.
+	wg sync.WaitGroup
 }
 
 // NewSource creates a source that pushes the segments of src.
@@ -57,9 +81,9 @@ func NewSource(cfg Config, src SegmentSource) (*Source, error) {
 }
 
 // NewSourceWithSnapshot creates a source that pushes the segments of src and
-// that sends a snapshot to a backup that asks for one.
+// that sends a snapshot to a peer that asks for one.
 //
-// The provider is nil when the source cannot produce a snapshot. A backup
+// The provider is nil when the source cannot produce a snapshot. A peer
 // that asks for one is answered with an error.
 func NewSourceWithSnapshot(cfg Config, src SegmentSource, provider SnapshotProvider) (*Source, error) {
 	cfg = cfg.withDefaults()
@@ -69,26 +93,71 @@ func NewSourceWithSnapshot(cfg Config, src SegmentSource, provider SnapshotProvi
 	if src == nil {
 		return nil, errors.New("protocol: the segment source is nil")
 	}
-	return &Source{cfg: cfg, src: src, provider: provider}, nil
+	return &Source{
+		cfg:      cfg,
+		src:      src,
+		provider: provider,
+		peers:    map[string]PeerAck{},
+		active:   map[*sourceSession]struct{}{},
+		byPeer:   map[string]*sourceSession{},
+	}, nil
 }
 
-// AppliedSeq returns the sequence number the backup acknowledged last.
+// AppliedSeq returns the sequence number every peer acknowledged.
 //
-// It is the highest sequence number the backup applied and persisted. It is
-// zero when the backup did not acknowledge anything yet.
+// It is the lowest sequence number the peers applied and persisted: the chain
+// is caught up when the slowest peer caught up.
 //
-// The number belongs to the chain of the session that acknowledged it. It is
-// zero when the chain of the source was reset since: the number of the old
-// chain says nothing about the segments of the new one and it may not be
-// used to collect them.
+// It is zero when no peer acknowledged anything yet. A peer whose
+// acknowledgement belongs to another generation of the chain counts as zero:
+// the number of the old chain says nothing about the segments of the new one
+// and it may not be used to collect them.
 func (s *Source) AppliedSeq() uint64 {
-	epoch := s.src.Epoch()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.appliedEpoch != epoch {
+	seqs := s.PeerSeqs()
+	if len(seqs) == 0 {
 		return 0
 	}
-	return s.applied
+	min := uint64(math.MaxUint64)
+	for _, seq := range seqs {
+		if seq < min {
+			min = seq
+		}
+	}
+	return min
+}
+
+// PeerSeqs returns the sequence number every peer acknowledged.
+//
+// The key of the map is the name of the peer. The number of a peer whose
+// acknowledgement belongs to another generation of the chain is zero.
+func (s *Source) PeerSeqs() map[string]uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	epoch := s.src.Epoch()
+	out := make(map[string]uint64, len(s.peers))
+	for id, ack := range s.peers {
+		if ack.Epoch != epoch {
+			out[id] = 0
+			continue
+		}
+		out[id] = ack.Seq
+	}
+	return out
+}
+
+// PeerAcks returns the acknowledgement of every peer the source knows.
+//
+// The acknowledgement holds the generation of the chain it was made in: it
+// does not count when the chain of the source moved on.
+func (s *Source) PeerAcks() []PeerAck {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]PeerAck, 0, len(s.peers))
+	for _, ack := range s.peers {
+		out = append(out, ack)
+	}
+	slices.SortFunc(out, func(a, b PeerAck) int { return cmp.Compare(a.ID, b.ID) })
+	return out
 }
 
 // LastError returns the error the last connection ended with.
@@ -98,20 +167,20 @@ func (s *Source) LastError() error {
 	return s.lastErr
 }
 
-// Connected reports whether a backup is on the line.
+// Connected reports whether a peer is on the line.
 //
-// The source serves one connection at a time: the backup is connected while
-// its session runs, the handshake is over and the source pushes the segments
-// of the chain.
+// The source serves every peer that connects: a peer is connected while its
+// session runs, the handshake is over and the source pushes the segments of
+// the chain.
 func (s *Source) Connected() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.sess != nil
+	return len(s.active) > 0
 }
 
 // Sessions returns the number of the sessions the source accepted.
 //
-// A session that failed the handshake is a session as well: the backup was
+// A session that failed the handshake is a session as well: the peer was
 // on the line. The count starts over with every run of the process.
 func (s *Source) Sessions() uint64 {
 	s.mu.Lock()
@@ -119,10 +188,10 @@ func (s *Source) Sessions() uint64 {
 	return s.sessions
 }
 
-// Resyncs returns the number of the resyncs the source asked the backup
+// Resyncs returns the number of the resyncs the source asked the peers
 // for.
 //
-// A resync tells the backup that it needs a new baseline: the chain of the
+// A resync tells the peer that it needs a new baseline: the chain of the
 // segments is not continuous any more.
 func (s *Source) Resyncs() uint64 {
 	s.mu.Lock()
@@ -130,13 +199,19 @@ func (s *Source) Resyncs() uint64 {
 	return s.resyncs
 }
 
-// Serve accepts the connections of the backups.
+// Serve accepts the connections of the peers.
 //
-// It runs one connection at a time. A connection that failed is ended and
+// Every connection runs in a goroutine of its own: a peer that does not move
+// does not hold the other peers back. A connection that failed is ended and
 // the next one is accepted. A connection that needs a new snapshot does not
-// end the serve: the backup asks for a snapshot in the hello of its next
+// end the serve: the peer asks for a snapshot in the hello of its next
 // connection and the source sends it.
+//
+// The serve ends when the context is done or when the listener fails. The
+// sessions that run now end with it.
 func (s *Source) Serve(ctx context.Context, ln net.Listener) error {
+	sctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	stop := make(chan struct{})
 	defer close(stop)
 	go func() {
@@ -149,16 +224,20 @@ func (s *Source) Serve(ctx context.Context, ln net.Listener) error {
 	for {
 		c, err := ln.Accept()
 		if err != nil {
+			cancel()
+			s.wg.Wait()
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			return err
 		}
 		s.noteSession()
-		err = s.serveConn(ctx, c)
-		s.mu.Lock()
-		s.lastErr = err
-		s.mu.Unlock()
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			// The source remembers the error of the session.
+			_ = s.serveConn(sctx, c)
+		}()
 	}
 }
 
@@ -172,7 +251,11 @@ func (s *Source) serveConn(ctx context.Context, c net.Conn) error {
 	}
 	defer s.clearSession(sess)
 	defer func() { _ = sess.conn.Close() }()
-	return sess.run(ctx)
+	err := sess.run(ctx)
+	s.mu.Lock()
+	s.lastErr = err
+	s.mu.Unlock()
+	return err
 }
 
 // noteSession counts a session the source accepted.
@@ -182,48 +265,77 @@ func (s *Source) noteSession() {
 	s.sessions++
 }
 
-// setSession remembers the session that runs now.
+// setSession remembers the session of a peer.
+//
+// The session the peer had before is ended: the peer is on the line once.
 func (s *Source) setSession(sess *sourceSession) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.sess = sess
+	old := s.byPeer[sess.peerID]
+	s.byPeer[sess.peerID] = sess
+	s.active[sess] = struct{}{}
+	s.mu.Unlock()
+	if old != nil {
+		old.end()
+	}
 }
 
 // clearSession forgets the session when it is over.
 func (s *Source) clearSession(sess *sourceSession) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.sess == sess {
-		s.sess = nil
+	delete(s.active, sess)
+	if s.byPeer[sess.peerID] == sess {
+		delete(s.byPeer, sess.peerID)
 	}
 }
 
-// noteResync counts a resync the source asked the backup for.
+// noteResync counts a resync the source asked the peer for.
 func (s *Source) noteResync() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.resyncs++
 }
 
-// allowed reports whether the backup may connect.
-func (s *Source) allowed(backupID string) bool {
-	if len(s.cfg.AllowedBackups) == 0 {
+// allowed reports whether the peer may connect.
+func (s *Source) allowed(peerID string) bool {
+	if len(s.cfg.AllowedPeers) == 0 {
 		return true
 	}
-	return slices.Contains(s.cfg.AllowedBackups, backupID)
+	return slices.Contains(s.cfg.AllowedPeers, peerID)
 }
 
-// setApplied records the sequence number the backup acknowledged.
+// validPeerID reports whether the name of a peer may be used.
+//
+// The name of a peer is the name of the file that holds its acknowledgement:
+// it may not be empty and it may not name a file outside of the directory of
+// the acknowledgements.
+func validPeerID(peerID string) bool {
+	if peerID == "" || peerID == "." || peerID == ".." {
+		return false
+	}
+	return !strings.ContainsAny(peerID, `/\`)
+}
+
+// setAck records the sequence number a peer applied.
 //
 // The epoch is the generation of the chain the sequence number belongs to.
-func (s *Source) setApplied(epoch, seq uint64) {
+// The acknowledgement of a session that a newer session of the same peer took
+// over from is ignored.
+func (s *Source) setAck(sess *sourceSession, epoch, seq uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.applied = seq
-	s.appliedEpoch = epoch
+	if s.byPeer[sess.peerID] != sess {
+		return
+	}
+	s.peers[sess.peerID] = PeerAck{
+		ID:        sess.peerID,
+		Seq:       seq,
+		Epoch:     epoch,
+		UpdatedAt: time.Now(),
+	}
 }
 
-// inflight is a segment the source sent and that the backup did not
+// inflight is a segment the source sent and that the peer did not
 // acknowledge yet.
 type inflight struct {
 	// seqEnd is the last sequence number of the segment.
@@ -236,6 +348,9 @@ type inflight struct {
 type sourceSession struct {
 	src  *Source
 	conn *conn
+
+	// peerID is the name of the peer the session serves.
+	peerID string
 
 	mu        sync.Mutex
 	applied   uint64
@@ -251,7 +366,7 @@ type sourceSession struct {
 	err       error
 	resync    error
 
-	// needsSnapshot tells the send loop that the backup asked for a
+	// needsSnapshot tells the send loop that the peer asked for a
 	// snapshot and that the segments of the chain follow it.
 	needsSnapshot bool
 
@@ -341,10 +456,23 @@ func (sess *sourceSession) errLocked() error {
 	return sess.err
 }
 
-// handshake reads the hello of the backup and answers it.
+// end closes the session.
+//
+// The session of a peer that came back is ended: the peer is on the line
+// once.
+func (sess *sourceSession) end() {
+	sess.mu.Lock()
+	cancel := sess.cancel
+	sess.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// handshake reads the hello of the peer and answers it.
 //
 // Every check that fails ends the connection with an error message, no
-// segment is pushed to a backup that did not prove itself.
+// segment is pushed to a peer that did not prove itself.
 func (sess *sourceSession) handshake() error {
 	t, payload, err := sess.conn.readFrame()
 	if err != nil {
@@ -386,9 +514,13 @@ func (sess *sourceSession) handshake() error {
 		sess.sendError(CodeAuth, "the token does not match")
 		return errors.New("protocol: the token does not match")
 	}
-	if !sess.src.allowed(hello.BackupID) {
-		sess.sendError(CodeIdentity, "the backup is not allowed to connect")
-		return fmt.Errorf("protocol: the backup %q is not allowed to connect", hello.BackupID)
+	if !validPeerID(hello.PeerID) {
+		sess.sendError(CodeIdentity, "the name of the peer is not a valid name")
+		return fmt.Errorf("protocol: the name of the peer %q is not a valid name", hello.PeerID)
+	}
+	if !sess.src.allowed(hello.PeerID) {
+		sess.sendError(CodeIdentity, "the peer is not allowed to connect")
+		return fmt.Errorf("protocol: the peer %q is not allowed to connect", hello.PeerID)
 	}
 	if hello.DatabaseID != segment.DatabaseID(sess.src.cfg.DatabaseID) {
 		sess.sendError(CodeIdentity, "the database does not match")
@@ -399,17 +531,17 @@ func (sess *sourceSession) handshake() error {
 		return errors.New("protocol: the stream does not match")
 	}
 	epoch := sess.src.src.Epoch()
-	// A backup that asks for a snapshot has no chain yet. There is nothing
-	// to compare the epoch and the applied sequence of the backup with, the
+	// A peer that asks for a snapshot has no chain yet. There is nothing
+	// to compare the epoch and the applied sequence of the peer with, the
 	// snapshot carries the epoch of the chain it is bound to.
 	if !hello.NeedsSnapshot {
 		if hello.Epoch != epoch {
 			sess.sendResync(ResyncEpochMismatch, epoch, hello.AppliedSeq)
-			return fmt.Errorf("%w: the epoch of the backup is %d, the epoch of the source is %d", ErrResyncRequired, hello.Epoch, epoch)
+			return fmt.Errorf("%w: the epoch of the peer is %d, the epoch of the source is %d", ErrResyncRequired, hello.Epoch, epoch)
 		}
 		if oldest := sess.src.src.OldestSeq(); oldest > hello.AppliedSeq+1 {
 			sess.sendResync(ResyncGap, epoch, oldest)
-			return fmt.Errorf("%w: the lowest sequence number of the source is %d, the backup applied %d", ErrResyncRequired, oldest, hello.AppliedSeq)
+			return fmt.Errorf("%w: the lowest sequence number of the source is %d, the peer applied %d", ErrResyncRequired, oldest, hello.AppliedSeq)
 		}
 	}
 	nonce, err := newNonce()
@@ -427,6 +559,7 @@ func (sess *sourceSession) handshake() error {
 		return err
 	}
 	sess.mu.Lock()
+	sess.peerID = hello.PeerID
 	sess.applied = hello.AppliedSeq
 	sess.epoch = epoch
 	sess.sent = hello.AppliedSeq
@@ -434,12 +567,20 @@ func (sess *sourceSession) handshake() error {
 	sess.limit = sess.src.cfg.MaxUnackedBytes
 	sess.needsSnapshot = hello.NeedsSnapshot
 	sess.mu.Unlock()
-	// The backup proved itself: it is on the line.
+	// The peer proved itself: it is on the line.
 	sess.src.setSession(sess)
+	// The peer told the source where it is: the acknowledgement of the peer
+	// starts there. A peer that asks for a snapshot has no chain yet: the
+	// sequence number it names belongs to the chain it came from.
+	seq := hello.AppliedSeq
+	if hello.NeedsSnapshot {
+		seq = 0
+	}
+	sess.src.setAck(sess, epoch, seq)
 	return nil
 }
 
-// readLoop reads the messages of the backup.
+// readLoop reads the messages of the peer.
 func (sess *sourceSession) readLoop(ctx context.Context) error {
 	for {
 		if err := ctx.Err(); err != nil {
@@ -490,10 +631,10 @@ func (sess *sourceSession) readLoop(ctx context.Context) error {
 			// an answer would only bounce between them.
 		case MsgError:
 			m, _ := decodeError(payload)
-			return fmt.Errorf("protocol: the backup sent an error: %s", m.Message)
+			return fmt.Errorf("protocol: the peer sent an error: %s", m.Message)
 		case MsgResyncRequired:
 			m, _ := decodeResyncRequired(payload)
-			return fmt.Errorf("%w: the backup asks for a new snapshot: %s", ErrResyncRequired, m.Reason)
+			return fmt.Errorf("%w: the peer asks for a new snapshot: %s", ErrResyncRequired, m.Reason)
 		default:
 			sess.sendError(CodeProtocol, fmt.Sprintf("the message %s is not expected", t))
 			return fmt.Errorf("%w: the message %s is not expected", ErrInvalidFrame, t)
@@ -512,7 +653,7 @@ func (sess *sourceSession) sendLoop(ctx context.Context) error {
 		}
 		// The chain of the source was reset: the segments of the old chain
 		// are gone and the sequence numbers of the new chain start over.
-		// The backup has to ask for a new baseline, the session ends.
+		// The peer has to ask for a new baseline, the session ends.
 		if epoch := sess.src.src.Epoch(); epoch != sess.epoch {
 			sess.mu.Lock()
 			sent := sess.sent
@@ -548,7 +689,7 @@ func (sess *sourceSession) sendLoop(ctx context.Context) error {
 			continue
 		}
 		if reset {
-			// The backup asked the source to continue after a sequence
+			// The peer asked the source to continue after a sequence
 			// number, the segments that were fetched are fetched again.
 			sess.mu.Lock()
 			sess.resetQueue = false
@@ -557,8 +698,8 @@ func (sess *sourceSession) sendLoop(ctx context.Context) error {
 			fetched = sent
 		}
 		if sess.needsSnapshotLocked() {
-			// The snapshot is the baseline of the backup, the segments of
-			// the chain that follow it bring the backup up to date.
+			// The snapshot is the baseline of the peer, the segments of
+			// the chain that follow it bring the peer up to date.
 			if err := sess.sendSnapshot(ctx); err != nil {
 				return err
 			}
@@ -567,7 +708,7 @@ func (sess *sourceSession) sendLoop(ctx context.Context) error {
 			continue
 		}
 
-		// The batch never holds more than the window of the backup
+		// The batch never holds more than the window of the peer
 		// allows, so that the bytes in flight stay below the limit.
 		budget := sess.src.cfg.MaxBatchBytes
 		if room := limit - unacked; room < budget {
@@ -607,10 +748,10 @@ func (sess *sourceSession) sendLoop(ctx context.Context) error {
 	}
 }
 
-// sendSnapshot sends a snapshot to the backup.
+// sendSnapshot sends a snapshot to the peer.
 //
 // The manifest comes first, the bytes of the file follow in parts. The bytes
-// of the snapshot are not bound by the window of the backup: the window
+// of the snapshot are not bound by the window of the peer: the window
 // counts the segments of the chain, a snapshot is a file that is read once
 // from the beginning to the end.
 func (sess *sourceSession) sendSnapshot(ctx context.Context) error {
@@ -673,7 +814,7 @@ func (sess *sourceSession) sendSnapshot(ctx context.Context) error {
 	return nil
 }
 
-// needsSnapshotLocked reports whether the backup asked for a snapshot.
+// needsSnapshotLocked reports whether the peer asked for a snapshot.
 func (sess *sourceSession) needsSnapshotLocked() bool {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
@@ -717,10 +858,10 @@ func (sess *sourceSession) heartbeatLoop(ctx context.Context) error {
 	}
 }
 
-// onAck records the sequence number the backup applied.
+// onAck records the sequence number the peer applied.
 func (sess *sourceSession) onAck(m Ack) {
 	if m.Epoch != sess.epoch {
-		// The backup is part of another generation of the chain, the
+		// The peer is part of another generation of the chain, the
 		// sequence numbers of the two do not mean the same thing.
 		sess.sendResync(ResyncEpochMismatch, m.Epoch, m.AppliedSeq)
 		return
@@ -732,7 +873,7 @@ func (sess *sourceSession) onAck(m Ack) {
 	sess.pending, sess.unacked = dropAcked(sess.pending, sess.unacked, sess.applied)
 	applied := sess.applied
 	sess.mu.Unlock()
-	sess.src.setApplied(sess.epoch, applied)
+	sess.src.setAck(sess, sess.epoch, applied)
 	sess.wakeup()
 }
 

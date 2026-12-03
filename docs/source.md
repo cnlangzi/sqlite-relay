@@ -2,10 +2,10 @@
 
 The source is the primary end of a relay. It holds the primary database, it
 captures the committed transactions of the write-ahead log, it keeps them in a
-local spool and it pushes the segments of the spool to the backup.
+local spool and it pushes the segments of the spool to the peers.
 
-The source never waits for the backup. A business transaction does not wait
-for the network, for the capture acknowledgement or for the backup
+The source never waits for the peers. A business transaction does not wait
+for the network, for the capture acknowledgement or for the peer
 acknowledgement. When the spool is full the capture stands still, the
 increments are not lost and the business keeps writing.
 
@@ -17,30 +17,34 @@ The **primary side** runs the driver, the spool and the source runtime. It
 holds the primary database and the spool of its increments. The driver reads
 the committed transactions out of the write-ahead log, the runtime writes
 them into the spool and the protocol server pushes the published segments to
-the backup.
+the peers.
 
 The **backup side** runs the backup runtime. It holds the backup database,
 a plain SQLite file that is a copy of the primary database. It applies the
 segments of the chain into that file and it acknowledges the sequence number
 it applied. The backup side is described in [docs/backup.md](backup.md).
 
+The primary side serves every peer that connects. A cold backup and a
+read-only replica consume the same chain: each of them has its own
+acknowledgement and each of them resumes at the sequence number it applied.
+
 The two sides share the sequence number and the epoch of the chain.
 
 - The **sequence number** is a number the spool hands out. It counts the
   transactions of the chain, it survives a restart of the source and it is
   the unit of both acknowledgements. On the primary side the sequence number
-  names a transaction of the spool, on the backup side it names a transaction
-  that is applied and persisted in the backup database.
+  names a transaction of the spool, on the peer side it names a transaction
+  that is applied and persisted in the database of the peer.
 - The **epoch** is the generation of the chain. The source raises it when the
-  chain is reset, and the backup adopts the epoch of the baseline it
+  chain is reset, and the peer adopts the epoch of the baseline it
   installed. The two sides only compare sequence numbers of the same epoch:
-  the source refuses a backup that belongs to another generation of the chain
+  the source refuses a peer that belongs to another generation of the chain
   and it answers with a `ResyncRequired`.
 
-A backup that is paused holds the backup database for the business. The
+A peer that is paused holds its database for the business. The
 source keeps capturing the increments of the primary database while the
-backup is paused, it keeps the segments in the spool and it does not push
-them. The backup database is not written while the backup is paused, not by
+peer is paused, it keeps the segments in the spool and it does not push
+them. The database of the peer is not written while the peer is paused, not by
 the relay and not by a restart of the relay. The two sides of a paused relay
 are described in [the pause and the resume](backup.md#the-pause-and-the-resume)
 of the backup documentation.
@@ -61,17 +65,16 @@ p, err := source.Open(ctx, cfg)
 |---|---|
 | `Driver` | the driver of the primary database, opened by the application |
 | `Spool` | the settings of the local spool, the runtime opens the spool |
-| `Protocol` | the settings of the connection to the backup |
-| `PeerID` | the name of the peer the acknowledgement of the backup belongs to, `backup` by default |
+| `Protocol` | the settings of the connection to the peers |
 | `SnapshotDir` | the directory the snapshots are written into |
 | `ScanInterval` | the interval of the periodic scan, one second by default |
-| `GCInterval` | the interval of the poll of the acknowledgement of the backup, five seconds by default |
+| `GCInterval` | the interval of the poll of the acknowledgements of the peers, five seconds by default |
 
 The application opens the driver and it closes it. The runtime opens the
-spool and it closes the spool: the name of the database and the name of the
-peer of the spool are taken from the protocol configuration and from `PeerID`.
+spool and it closes the spool: the name of the database of the spool is taken
+from the protocol configuration.
 
-`Run` serves the listener of the backup and it starts the capture and the
+`Run` serves the listener of the peers and it starts the capture and the
 collection of the segments. The listener is created by the application: the
 protocol does not support an encrypted connection, an application that needs
 one wraps the listener itself.
@@ -134,15 +137,23 @@ A relay has two acknowledgements and they never stand for each other.
 
 The **capture acknowledgement** says that the increments are in the local
 spool. It is handed to the driver as soon as the increments crossed the
-persistence barrier of the spool. It does not wait for the backup: the
+persistence barrier of the spool. It does not wait for the peers: the
 driver may write the frames of the log back into the primary database and the
-WAL does not grow while the backup is away.
+WAL does not grow while the peers are away.
 
-The **backup acknowledgement** says that the backup applied the increments and
-persisted the sequence number. The runtime polls the protocol for it, writes
-it into the spool and collects the segments it covers. The acknowledgement is
-written before the segments are removed: a segment that is removed may not be
-sent again.
+The **peer acknowledgement** says that a peer applied the increments and
+persisted the sequence number. Every peer has an acknowledgement of its own.
+The runtime polls the protocol for them, writes them into the spool and
+collects the segments they all cover. The acknowledgements are written before
+the segments are removed: a segment that is removed may not be sent again.
+
+The segments are collected up to the threshold of the collection: the lowest
+sequence number the peers acknowledged. A peer that is behind holds the
+threshold back and the segments it did not apply stay on the disk. When the
+spool holds more bytes than `WarnBytes`, the runtime lets the peer that is the
+most behind go: it does not hold the threshold back any more and the segments
+it did not apply are collected. The peer does not lose anything, it finds the
+gap when it comes back and it takes a new snapshot.
 
 ## The restart
 
@@ -169,7 +180,7 @@ from the log.
 ## The restart and the continuity
 
 The chain of the segments has to cover the primary database: a transaction
-that the chain does not hold is a transaction the backup does not get. The
+that the chain does not hold is a transaction the peers do not get. The
 write-ahead log is reset when the last connection of the primary database
 closes. A reset starts a new generation of the log: the frame numbers start
 over and the transactions that the chain does not hold are gone.
@@ -182,8 +193,8 @@ waits for the generation of the log: a log that does not exist yet has none.
 - The change counter of the primary database is smaller than the change
   counter of the end of the chain: the primary database is behind the chain,
   it lost transactions that the chain holds. The runtime resets the chain, it
-  takes a snapshot of the primary database and it tells the backup that it
-  needs a new baseline.
+  takes a snapshot of the primary database and it tells the peers that they
+  need a new baseline.
 - The generation of the durable acknowledgement is the generation of the log
   and the log holds the frames of the chain: the log was not reset, the
   runtime continues where the chain ended.
@@ -197,8 +208,8 @@ waits for the generation of the log: a log that does not exist yet has none.
   continues across the generation.
 - The generation of the log is another one and the marker describes another
   chain or there is none: the chain may have a hole. The runtime resets the
-  chain, it takes a snapshot of the primary database and it tells the backup
-  that it needs a new baseline.
+  chain, it takes a snapshot of the primary database and it tells the peers
+  that they need a new baseline.
 
 The marker is the file `<root of the spool>/<database id>/peer.json`. It
 holds the sequence number and the position of the end of the chain. The
@@ -228,18 +239,18 @@ needed and the runtime repairs the chain:
 2. A snapshot of the primary database is taken. It moves the capture cursor of
    the driver to the boundary of the snapshot, the capture continues after
    it.
-3. The runtime reports that the backup needs a new baseline.
+3. The runtime reports that the peers need a new baseline.
 
-The session of the backup ends with the reset: the segments of the old chain
+The session of a peer ends with the reset: the segments of the old chain
 are gone and the sequence numbers of the new chain start over, a session that
-waited for the segments of the old chain would wait for ever. The backup
+waited for the segments of the old chain would wait for ever. The peer
 connects again, the source tells it that a new baseline is needed and the
-backup asks for a snapshot in the hello of its next connection. The source
-produces one and the backup installs it over the old database.
+peer asks for a snapshot in the hello of its next connection. The source
+produces one and the peer installs it over the old database.
 
-The acknowledgement of the backup belongs to the chain it was given in. The
+The acknowledgement of a peer belongs to the chain it was given in. The
 source does not report the sequence number of a chain that was reset: it
-would collect the segments of the new chain before the backup applied them.
+would collect the segments of the new chain before the peers applied them.
 
 A log that was reset while the runtime was down breaks the chain as well: the
 runtime judges the chain when it starts, see
@@ -306,15 +317,16 @@ losses within one generation of the log.
 | `Driver` | the state of the driver: the generation of the log, the capture cursor, the acknowledged position, the checkpoint and the reclaim |
 | `Spool` | the state of the spool: the segments, the bytes, the durable sequence, the acknowledged sequence, the age of the backlog and the warnings |
 | `CapturedSeq` | the highest sequence number that is durable in the spool |
-| `BackupSeq` | the highest sequence number the backup acknowledged |
-| `LagSeq` | the number of the sequence numbers the backup did not acknowledge yet |
-| `Lag` | the time since the last acknowledgement of the backup |
-| `LastAck` | the time of the last acknowledgement of the backup |
-| `Connected` | a backup is on the line |
+| `PeerSeq` | the highest sequence number every peer acknowledged, the threshold of the collection |
+| `LagSeq` | the number of the sequence numbers the peers did not acknowledge yet |
+| `Lag` | the time since the last acknowledgement of the peer that is the most behind among the peers that hold the threshold back |
+| `LastAck` | the time of the last acknowledgement of the peer that is the most behind among the peers that hold the threshold back |
+| `Peers` | the state of every peer: the sequence number it applied, the time of its last acknowledgement and whether it was released |
+| `Connected` | a peer is on the line |
 | `Sessions` | the number of the sessions the source accepted since it started |
-| `Resyncs` | the number of the resyncs the source asked the backup for since it started |
+| `Resyncs` | the number of the resyncs the source asked the peers for since it started |
 | `SpoolFull` | the spool reached its limit and the capture stands still |
-| `SnapshotRequired` | the chain is broken and the backup needs a new baseline |
+| `SnapshotRequired` | the chain is broken and the peers need a new baseline |
 | `SnapshotReason` | why the chain is broken |
 | `LastError` | the description of the last failure |
 
@@ -541,12 +553,7 @@ fatal: the captured increments cannot be trusted any more.
 The chain of the segments has to cover the primary database when the runtime
 closes. A transaction that is committed after the runtime closed is not in
 the chain and the write-ahead log that holds it is reset when the driver
-closes. The runtime cannot see it: the backup needs a new baseline.
-
-### More than one backup per database
-
-The protocol serves one backup at a time. The distribution of the segments of
-the chain among several backups is not part of the protocol.
+closes. The runtime cannot see it: the peers need a new baseline.
 
 ### An encrypted connection
 

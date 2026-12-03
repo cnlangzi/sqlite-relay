@@ -11,12 +11,12 @@ func TestConfigValidation(t *testing.T) {
 	if _, err := NewSource(cfg, &fakeSource{}); err != nil {
 		t.Fatalf("NewSource: %v", err)
 	}
-	if _, err := NewBackup(cfg, &fakeSink{}); err != nil {
-		t.Fatalf("NewBackup: %v", err)
+	if _, err := NewPeer(cfg, &fakeSink{}); err != nil {
+		t.Fatalf("NewPeer: %v", err)
 	}
 
 	// The token file and the database have no default, a source and a
-	// backup without them cannot work.
+	// peer without them cannot work.
 	cfg = testConfig(t)
 	cfg.TokenFile = ""
 	if _, err := NewSource(cfg, &fakeSource{}); err == nil {
@@ -24,8 +24,8 @@ func TestConfigValidation(t *testing.T) {
 	}
 	cfg = testConfig(t)
 	cfg.DatabaseID = ""
-	if _, err := NewBackup(cfg, &fakeSink{}); err == nil {
-		t.Error("a backup without a database was accepted")
+	if _, err := NewPeer(cfg, &fakeSink{}); err == nil {
+		t.Error("a peer without a database was accepted")
 	}
 
 	// A connection that dies before the first heartbeat is not a
@@ -37,11 +37,11 @@ func TestConfigValidation(t *testing.T) {
 		t.Error("a source with an idle timeout below the heartbeat interval was accepted")
 	}
 
-	// A name of a backup that does not fit into the hello is refused
+	// A name of a peer that does not fit into the hello is refused
 	// instead of being cut.
 	cfg = testConfig(t)
-	cfg.BackupID = string(bytes.Repeat([]byte("b"), MaxBackupIDLen+1))
-	if _, err := NewBackup(cfg, &fakeSink{}); err == nil {
-		t.Error("a backup with a long name was accepted")
+	cfg.PeerID = string(bytes.Repeat([]byte("b"), MaxPeerIDLen+1))
+	if _, err := NewPeer(cfg, &fakeSink{}); err == nil {
+		t.Error("a peer with a long name was accepted")
 	}
 }

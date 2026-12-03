@@ -2,26 +2,28 @@
 //
 // The source owns the primary database and the spool of its increments. It
 // captures the committed transactions of the write-ahead log, it writes them
-// into the spool and it pushes the segments of the spool to the backup.
+// into the spool and it pushes the segments of the spool to the peers.
 //
 // The two acknowledgements of a relay are separate. The capture
 // acknowledgement says that the increments are in the local spool: it does
 // not wait for the network and it lets the driver write the frames of the
-// log back into the database. The backup acknowledgement says that the
-// backup applied the increments: it lets the source collect the segments
-// that the backup does not need any more.
+// log back into the database. The peer acknowledgement says that the peers
+// applied the increments: it lets the source collect the segments that the
+// peers do not need any more.
 //
 // The source never blocks the business. A business transaction does not
-// wait for the network, for the capture acknowledgement or for the backup
+// wait for the network, for the capture acknowledgement or for the peer
 // acknowledgement. When the spool is full the capture stands still and the
 // increments are captured again as soon as the spool has room again.
 package source
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -35,7 +37,6 @@ import (
 const (
 	defaultScanInterval = time.Second
 	defaultGCInterval   = 5 * time.Second
-	defaultPeerID       = "backup"
 )
 
 // closeTimeout bounds the time the runtime spends on the chain of the
@@ -48,31 +49,25 @@ type Config struct {
 	// and hands it over, the runtime does not close it.
 	Driver *driver.Driver
 	// Spool holds the settings of the local spool. The runtime opens the
-	// spool itself: the name of the database and the name of the peer of
-	// the spool are taken from the protocol configuration and from PeerID.
+	// spool itself: the name of the database of the spool is taken from the
+	// protocol configuration.
 	Spool spool.Config
-	// Protocol holds the settings of the connection to the backup: the
+	// Protocol holds the settings of the connection to the peers: the
 	// token file, the name of the database, the number of the stream and
-	// the backups that may connect.
+	// the peers that may connect.
 	Protocol protocol.Config
-	// PeerID is the name of the peer the acknowledgement of the backup
-	// belongs to. The default is "backup".
-	PeerID string
 	// SnapshotDir is the directory the snapshots are written into.
 	SnapshotDir string
 	// ScanInterval is the interval of the periodic scan. The default is one
 	// second.
 	ScanInterval time.Duration
-	// GCInterval is the interval of the poll of the acknowledgement of the
-	// backup. The default is five seconds.
+	// GCInterval is the interval of the poll of the acknowledgements of the
+	// peers. The default is five seconds.
 	GCInterval time.Duration
 }
 
 // withDefaults returns the configuration with the defaults filled in.
 func (c Config) withDefaults() Config {
-	if c.PeerID == "" {
-		c.PeerID = defaultPeerID
-	}
 	if c.ScanInterval <= 0 {
 		c.ScanInterval = defaultScanInterval
 	}
@@ -80,6 +75,25 @@ func (c Config) withDefaults() Config {
 		c.GCInterval = defaultGCInterval
 	}
 	return c
+}
+
+// PeerStat is the state of one peer.
+type PeerStat struct {
+	// ID is the name of the peer.
+	ID string
+	// AppliedSeq is the highest sequence number the peer applied and
+	// persisted.
+	AppliedSeq uint64
+	// LastAck is the time of the last acknowledgement of the peer.
+	LastAck time.Time
+	// Lag is the time since the last acknowledgement of the peer.
+	Lag time.Duration
+	// LagSeq is the number of the sequence numbers the peer did not apply.
+	LagSeq uint64
+	// Released reports that the peer does not hold the threshold of the
+	// garbage collection back: the source let it go when the spool grew
+	// too large.
+	Released bool
 }
 
 // Stats is a snapshot of the state of the runtime.
@@ -91,28 +105,33 @@ type Stats struct {
 	// CapturedSeq is the highest sequence number that is durable in the
 	// spool.
 	CapturedSeq uint64
-	// BackupSeq is the highest sequence number the backup acknowledged.
-	BackupSeq uint64
-	// LagSeq is the number of the sequence numbers the backup did not
+	// PeerSeq is the highest sequence number every peer acknowledged. It
+	// is the threshold of the garbage collection.
+	PeerSeq uint64
+	// LagSeq is the number of the sequence numbers the peers did not
 	// acknowledge yet.
 	LagSeq uint64
-	// Lag is the time since the last acknowledgement of the backup.
+	// Lag is the time since the last acknowledgement of the peer that is
+	// the most behind among the peers that hold the threshold back.
 	Lag time.Duration
-	// LastAck is the time of the last acknowledgement of the backup.
+	// LastAck is the time of the last acknowledgement of the peer that is
+	// the most behind among the peers that hold the threshold back.
 	LastAck time.Time
-	// Connected reports that a backup is on the line.
+	// Peers holds the state of every peer the runtime knows.
+	Peers []PeerStat
+	// Connected reports that a peer is on the line.
 	Connected bool
 	// Sessions is the number of the sessions the source accepted since it
 	// started.
 	Sessions uint64
-	// Resyncs is the number of the resyncs the source asked the backup
+	// Resyncs is the number of the resyncs the source asked the peers
 	// for since it started.
 	Resyncs uint64
 	// SpoolFull reports that the spool reached its limit and that the
 	// capture stands still.
 	SpoolFull bool
-	// SnapshotRequired reports that the chain is broken and that the backup
-	// needs a new baseline.
+	// SnapshotRequired reports that the chain is broken and that the peers
+	// need a new baseline.
 	SnapshotRequired bool
 	// SnapshotReason explains why the chain is broken.
 	SnapshotReason string
@@ -123,8 +142,8 @@ type Stats struct {
 // Peer is the primary end of a relay.
 //
 // The peer captures the increments of the primary database, it writes them
-// into the spool, it serves the segments of the spool to the backup and it
-// collects the segments the backup acknowledged.
+// into the spool, it serves the segments of the spool to the peers and it
+// collects the segments the peers acknowledged.
 type Peer struct {
 	cfg   Config
 	drv   *driver.Driver
@@ -155,11 +174,15 @@ type Peer struct {
 	snapshotReason string
 	// lastErr is the error of the last failure.
 	lastErr error
-	// backupAckSeq is the sequence number that was written into the
-	// acknowledgement of the spool.
-	backupAckSeq uint64
-	// lastAck is the time of the last acknowledgement of the backup.
-	lastAck time.Time
+	// ackSeq holds the sequence number that was written into the
+	// acknowledgement of every peer of the spool.
+	ackSeq map[string]uint64
+	// released holds the peers that do not hold the threshold of the
+	// garbage collection back.
+	released map[string]releasedPeer
+	// threshold is the sequence number every peer that is not released
+	// acknowledged.
+	threshold uint64
 	// appliedSeen is the sequence number the protocol reported the last
 	// time it was read.
 	appliedSeen uint64
@@ -206,7 +229,6 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 
 	// The segments of the spool belong to the database of the protocol.
 	cfg.Spool.DatabaseID = cfg.Protocol.DatabaseID
-	cfg.Spool.PeerID = cfg.PeerID
 
 	sp, err := spool.Open(ctx, cfg.Spool)
 	broken := ""
@@ -215,7 +237,7 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 			return nil, err
 		}
 		// The chain of the segments has a hole. It is of no use any more:
-		// the spool starts a new chain and the backup needs a new
+		// the spool starts a new chain and the peers need a new
 		// baseline.
 		broken = err.Error()
 		if err := sp.Reset(ctx); err != nil {
@@ -229,7 +251,13 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 		}
 	}
 
-	p := &Peer{cfg: cfg, drv: cfg.Driver, sp: sp}
+	p := &Peer{
+		cfg:      cfg,
+		drv:      cfg.Driver,
+		sp:       sp,
+		ackSeq:   map[string]uint64{},
+		released: map[string]releasedPeer{},
+	}
 	prod, err := snapshot.New(snapshot.Config{
 		Dir:        cfg.SnapshotDir,
 		DatabaseID: cfg.Protocol.DatabaseID,
@@ -264,12 +292,17 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 		p.snapshotRequired = true
 		p.snapshotReason = broken
 	}
+	// The threshold of the garbage collection starts at the sequence number
+	// the peers acknowledged before the runtime started.
+	if threshold, err := p.gcThreshold(); err == nil {
+		p.threshold = threshold
+	}
 
 	p.ctx, p.cancel = context.WithCancel(ctx)
 	return p, nil
 }
 
-// Run serves the backup and captures the increments of the primary database.
+// Run serves the peers and captures the increments of the primary database.
 //
 // The run ends when the context is done or when the listener fails. The
 // server closes the listener when the context is done, the caller may close
@@ -310,11 +343,10 @@ func (p *Peer) Run(ctx context.Context, ln net.Listener) error {
 func (p *Peer) Stats() Stats {
 	p.mu.Lock()
 	st := Stats{
-		BackupSeq:        p.backupAckSeq,
+		PeerSeq:          p.threshold,
 		SpoolFull:        p.spoolFull,
 		SnapshotRequired: p.snapshotRequired,
 		SnapshotReason:   p.snapshotReason,
-		LastAck:          p.lastAck,
 	}
 	if p.lastErr != nil {
 		st.LastError = p.lastErr.Error()
@@ -327,13 +359,68 @@ func (p *Peer) Stats() Stats {
 	st.Sessions = p.proto.Sessions()
 	st.Resyncs = p.proto.Resyncs()
 	st.CapturedSeq = st.Spool.DurableSeq
-	if st.CapturedSeq > st.BackupSeq {
-		st.LagSeq = st.CapturedSeq - st.BackupSeq
+	st.Peers = p.peerStats()
+	for i := range st.Peers {
+		if st.CapturedSeq > st.Peers[i].AppliedSeq {
+			st.Peers[i].LagSeq = st.CapturedSeq - st.Peers[i].AppliedSeq
+		}
+		if !st.Peers[i].LastAck.IsZero() {
+			st.Peers[i].Lag = time.Since(st.Peers[i].LastAck)
+		}
+	}
+	// The peers that were released do not hold the chain back: the lag of
+	// the runtime is the lag of the peers that count.
+	for _, peer := range st.Peers {
+		if peer.Released || peer.LastAck.IsZero() {
+			continue
+		}
+		if st.LastAck.IsZero() || peer.LastAck.Before(st.LastAck) {
+			st.LastAck = peer.LastAck
+		}
+	}
+	if st.CapturedSeq > st.PeerSeq {
+		st.LagSeq = st.CapturedSeq - st.PeerSeq
 	}
 	if !st.LastAck.IsZero() {
 		st.Lag = time.Since(st.LastAck)
 	}
 	return st
+}
+
+// peerStats returns the state of every peer the runtime knows.
+//
+// The peers of the protocol are the ones that are on the line, the peers of
+// the spool are the ones that consumed the chain before the runtime started.
+func (p *Peer) peerStats() []PeerStat {
+	epoch := p.sp.Epoch()
+	states := map[string]*PeerStat{}
+	if acks, err := p.sp.PeerAcks(); err == nil {
+		for _, a := range acks {
+			states[a.ID] = &PeerStat{
+				ID:         a.ID,
+				AppliedSeq: effectiveSeq(a.Epoch, a.Seq, epoch),
+				LastAck:    a.UpdatedAt,
+			}
+		}
+	}
+	for _, a := range p.proto.PeerAcks() {
+		st, ok := states[a.ID]
+		if !ok {
+			st = &PeerStat{ID: a.ID}
+			states[a.ID] = st
+		}
+		st.AppliedSeq = effectiveSeq(a.Epoch, a.Seq, epoch)
+		st.LastAck = a.UpdatedAt
+	}
+	out := make([]PeerStat, 0, len(states))
+	for _, st := range states {
+		if p.isReleased(st.ID) {
+			st.Released = true
+		}
+		out = append(out, *st)
+	}
+	slices.SortFunc(out, func(a, b PeerStat) int { return cmp.Compare(a.ID, b.ID) })
+	return out
 }
 
 // Close stops the runtime and releases the spool.

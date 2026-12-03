@@ -275,13 +275,14 @@ func TestCaptureStandsStillWhenTheSpoolIsFull(t *testing.T) {
 		t.Errorf("the driver acknowledged %v while the spool was full, want %v", got, ack)
 	}
 
-	// The backup acknowledges the segments of the spool: the space is
+	// The peer acknowledges the segments of the spool: the space is
 	// released and the capture continues.
 	ctx := context.Background()
-	if err := p.sp.SetBackupAck(ctx, p.Stats().Spool.DurableSeq); err != nil {
-		t.Fatalf("set the backup ack: %v", err)
+	seq := p.Stats().Spool.DurableSeq
+	if err := p.sp.SetPeerAck(ctx, "peer-1", seq); err != nil {
+		t.Fatalf("set the peer ack: %v", err)
 	}
-	if _, err := p.sp.GC(ctx); err != nil {
+	if _, err := p.sp.GC(ctx, seq); err != nil {
 		t.Fatalf("collect the segments: %v", err)
 	}
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq > st.CapturedSeq }) {
@@ -358,7 +359,7 @@ func TestCaptureResumesAfterARestart(t *testing.T) {
 //
 // The driver hands out the increments of a round only once. A transaction
 // that could not be written has to be kept, otherwise the chain continues
-// without it and the backup diverges from the primary database.
+// without it and the peers diverge from the primary database.
 func TestCaptureKeepsTheTransactionsThatCouldNotBeWritten(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
@@ -485,8 +486,8 @@ func TestStatsReportTheStateOfTheRuntime(t *testing.T) {
 	}
 
 	st := p.Stats()
-	if st.BackupSeq != 0 {
-		t.Errorf("the backup acknowledged %d transactions, want 0", st.BackupSeq)
+	if st.PeerSeq != 0 {
+		t.Errorf("the peers acknowledged %d transactions, want 0", st.PeerSeq)
 	}
 	if st.LagSeq != st.CapturedSeq {
 		t.Errorf("the runtime lags %d transactions, want %d", st.LagSeq, st.CapturedSeq)
@@ -522,7 +523,7 @@ func TestTheRuntimeRepairsABrokenChain(t *testing.T) {
 		t.Errorf("the epoch of the spool is %d, want %d", st.Spool.Epoch, epoch+1)
 	}
 	if !st.SnapshotRequired {
-		t.Error("the runtime does not report that the backup needs a new baseline")
+		t.Error("the runtime does not report that the peers need a new baseline")
 	}
 	if st.CapturedSeq != 0 {
 		t.Errorf("the spool holds %d transactions, want 0", st.CapturedSeq)
@@ -589,10 +590,10 @@ func TestTheRuntimeFillsTheSpoolDirectory(t *testing.T) {
 	p.Stats()
 }
 
-// TestTheStatsReportTheConnectionOfTheBackup checks that the statistics of
-// the runtime tell whether a backup is on the line and how many sessions it
+// TestTheStatsReportTheConnectionOfThePeer checks that the statistics of
+// the runtime tell whether a peer is on the line and how many sessions it
 // accepted.
-func TestTheStatsReportTheConnectionOfTheBackup(t *testing.T) {
+func TestTheStatsReportTheConnectionOfThePeer(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
@@ -601,33 +602,35 @@ func TestTheStatsReportTheConnectionOfTheBackup(t *testing.T) {
 
 	p, addr := startPeerAt(t, cfg)
 	if p.Stats().Connected {
-		t.Error("the runtime is connected before a backup showed up")
+		t.Error("the runtime is connected before a peer showed up")
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	b, err := protocol.NewBackup(cfg.Protocol, &testSink{epoch: p.Stats().Spool.Epoch})
+	pcfg := cfg.Protocol
+	pcfg.PeerID = "peer-1"
+	b, err := protocol.NewPeer(pcfg, &testSink{epoch: p.Stats().Spool.Epoch})
 	if err != nil {
-		t.Fatalf("NewBackup: %v", err)
+		t.Fatalf("NewPeer: %v", err)
 	}
 	go b.Run(ctx, addr)
 
 	if !waitFor(t, func() bool { return p.Stats().Connected }) {
-		t.Fatal("the runtime does not see the backup")
+		t.Fatal("the runtime does not see the peer")
 	}
 	if p.Stats().Sessions != 1 {
 		t.Errorf("the runtime accepted %d sessions, want 1", p.Stats().Sessions)
 	}
 
-	// The backup goes away.
+	// The peer goes away.
 	cancel()
 	if !waitFor(t, func() bool { return !p.Stats().Connected }) {
-		t.Fatal("the runtime still sees the backup")
+		t.Fatal("the runtime still sees the peer")
 	}
 }
 
 // TestTheStatsCountTheResyncsOfTheRuntime checks that the statistics of the
-// runtime count the resyncs the source asked the backup for.
+// runtime count the resyncs the source asked the peers for.
 func TestTheStatsCountTheResyncsOfTheRuntime(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
@@ -637,13 +640,15 @@ func TestTheStatsCountTheResyncsOfTheRuntime(t *testing.T) {
 
 	p, addr := startPeerAt(t, cfg)
 
-	// The backup belongs to another generation of the chain: the source
+	// The peer belongs to another generation of the chain: the source
 	// asks it for a new baseline.
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	b, err := protocol.NewBackup(cfg.Protocol, &testSink{epoch: p.Stats().Spool.Epoch + 1})
+	pcfg := cfg.Protocol
+	pcfg.PeerID = "peer-1"
+	b, err := protocol.NewPeer(pcfg, &testSink{epoch: p.Stats().Spool.Epoch + 1})
 	if err != nil {
-		t.Fatalf("NewBackup: %v", err)
+		t.Fatalf("NewPeer: %v", err)
 	}
 	go b.Run(ctx, addr)
 

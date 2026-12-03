@@ -390,7 +390,7 @@ func TestTheChainContinuesAcrossAGenerationChange(t *testing.T) {
 // a new chain when the log was reset and the marker of the last clean close
 // is gone.
 //
-// The chain may have a hole: the backup needs a new baseline.
+// The chain may have a hole: the peers need a new baseline.
 func TestTheChainIsRebuiltWhenTheMarkerIsMissing(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
@@ -422,7 +422,7 @@ func TestTheChainIsRebuiltWhenTheMarkerIsMissing(t *testing.T) {
 
 	insert(t, d2, "b")
 	if !waitFor(t, func() bool { return p2.Stats().SnapshotRequired }) {
-		t.Fatal("the runtime does not report that the backup needs a new baseline")
+		t.Fatal("the runtime does not report that the peers need a new baseline")
 	}
 	st := p2.Stats()
 	if st.Spool.Epoch != epoch+1 {
@@ -502,7 +502,7 @@ func TestTheChainIsRebuiltWhenTheMarkerIsStale(t *testing.T) {
 
 	insert(t, d3, "c")
 	if !waitFor(t, func() bool { return p3.Stats().SnapshotRequired }) {
-		t.Fatal("the runtime does not report that the backup needs a new baseline")
+		t.Fatal("the runtime does not report that the peers need a new baseline")
 	}
 	if got := p3.Stats().Spool.Epoch; got != epoch+1 {
 		t.Errorf("the epoch of the spool is %d, want %d", got, epoch+1)

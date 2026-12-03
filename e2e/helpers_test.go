@@ -69,8 +69,8 @@ const (
 	databaseID = "primary.db"
 	// streamID is the number of the stream of the relay.
 	streamID = 1
-	// backupID is the name of the backup of the relay.
-	backupID = "backup-1"
+	// peerID is the name of the peer of the relay.
+	peerID = "peer-1"
 	// token is the shared token of the relay.
 	token = "the shared token of the end-to-end tests"
 )
@@ -1096,7 +1096,7 @@ func runBackup() {
 			TokenFile:  filepath.Join(dir, tokenName),
 			DatabaseID: databaseID,
 			StreamID:   streamID,
-			BackupID:   backupID,
+			PeerID:     peerID,
 		},
 	})
 	if err != nil {
@@ -1299,7 +1299,7 @@ func (r *relay) waitCatchUp() {
 	if !waitFor(catchUpTimeout, func() bool {
 		src := r.sourceStats()
 		bck := r.backupStats()
-		if src.CapturedSeq != bck.AppliedSeq || src.BackupSeq != src.CapturedSeq || src.SpoolFull {
+		if src.CapturedSeq != bck.AppliedSeq || src.PeerSeq != src.CapturedSeq || src.SpoolFull {
 			since = time.Time{}
 			return false
 		}
@@ -1325,7 +1325,7 @@ func (r *relay) waitCatchUp() {
 		src := r.sourceStats()
 		bck := r.backupStats()
 		r.t.Fatalf("the backup did not catch up: the source captured %d, the backup applied %d, the source holds the acknowledgement %d, the spool is full: %t",
-			src.CapturedSeq, bck.AppliedSeq, src.BackupSeq, src.SpoolFull)
+			src.CapturedSeq, bck.AppliedSeq, src.PeerSeq, src.SpoolFull)
 	}
 }
 

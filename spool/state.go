@@ -1,11 +1,15 @@
 package spool
 
 import (
+	"cmp"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -45,7 +49,7 @@ type walState struct {
 
 // ackState is the content of peers/<peer-id>.ack.
 //
-// It holds the sequence number the backup applied.
+// It holds the sequence number the peer applied.
 type ackState struct {
 	Seq       uint64    `json:"seq"`
 	Epoch     uint64    `json:"epoch"`
@@ -64,10 +68,10 @@ func (s *Spool) capturePath() string {
 	return filepath.Join(s.stateDir, "capture.json")
 }
 
-// ackPath returns the path of the file that holds the acknowledgement of the
-// backup.
-func (s *Spool) ackPath() string {
-	return filepath.Join(s.peerDir, s.cfg.PeerID+".ack")
+// ackPath returns the path of the file that holds the acknowledgement of a
+// peer.
+func (s *Spool) ackPath(peerID string) string {
+	return filepath.Join(s.peerDir, peerID+".ack")
 }
 
 // readStreamState reads the state of the stream.
@@ -161,12 +165,12 @@ func (s *Spool) readCaptureState() (*captureState, error) {
 	return &st, nil
 }
 
-// readAckState reads the acknowledgement of the backup.
+// readAckState reads the acknowledgement of a peer.
 //
 // A missing or a broken acknowledgement file counts as no acknowledgement:
-// the backup did not confirm anything and the segments are all kept.
-func (s *Spool) readAckState() (*ackState, error) {
-	b, err := os.ReadFile(s.ackPath())
+// the peer did not confirm anything and the segments are all kept.
+func (s *Spool) readAckState(peerID string) (*ackState, error) {
+	b, err := os.ReadFile(s.ackPath(peerID))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -180,21 +184,21 @@ func (s *Spool) readAckState() (*ackState, error) {
 	return &st, nil
 }
 
-// writeAckState writes the acknowledgement of the backup.
-func (s *Spool) writeAckState(seq uint64) error {
+// writeAckState writes the acknowledgement of a peer.
+func (s *Spool) writeAckState(peerID string, seq uint64) error {
 	st := ackState{Seq: seq, Epoch: s.epoch, UpdatedAt: time.Now()}
 	b, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return fmt.Errorf("spool: encode the acknowledgement: %w", err)
 	}
-	return s.writeFileAtomic(s.ackPath(), b)
+	return s.writeFileAtomic(s.ackPath(peerID), b)
 }
 
-// backupAckLocked returns the sequence number the backup acknowledged.
+// peerAckSeqLocked returns the sequence number a peer acknowledged.
 //
 // The caller holds the lock of the spool.
-func (s *Spool) backupAckLocked() (uint64, error) {
-	state, err := s.readAckState()
+func (s *Spool) peerAckSeqLocked(peerID string) (uint64, error) {
+	state, err := s.readAckState(peerID)
 	if err != nil {
 		return 0, err
 	}
@@ -202,6 +206,76 @@ func (s *Spool) backupAckLocked() (uint64, error) {
 		return 0, nil
 	}
 	return state.Seq, nil
+}
+
+// peerAcksLocked returns the acknowledgement of every peer the spool knows.
+//
+// The caller holds the lock of the spool.
+func (s *Spool) peerAcksLocked() ([]PeerAck, error) {
+	entries, err := os.ReadDir(s.peerDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("spool: read the peers directory: %w", err)
+	}
+	var out []PeerAck
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".ack") {
+			continue
+		}
+		id := strings.TrimSuffix(e.Name(), ".ack")
+		// A file whose name is not the name of a peer is not one: the name
+		// may not name a file outside of the peers directory.
+		if err := validName("the peer ID", id); err != nil {
+			continue
+		}
+		state, err := s.readAckState(id)
+		if err != nil {
+			return nil, err
+		}
+		if state == nil {
+			// The file of the peer is broken: the peer is known and it
+			// acknowledged nothing. The segments are all kept.
+			out = append(out, PeerAck{ID: id, Epoch: s.epoch})
+			continue
+		}
+		out = append(out, PeerAck{
+			ID:        id,
+			Seq:       state.Seq,
+			Epoch:     state.Epoch,
+			UpdatedAt: state.UpdatedAt,
+		})
+	}
+	slices.SortFunc(out, func(a, b PeerAck) int { return cmp.Compare(a.ID, b.ID) })
+	return out, nil
+}
+
+// peerAckSeqAllLocked returns the sequence number every peer acknowledged.
+//
+// The acknowledgement of a peer that belongs to another generation of the
+// chain counts as zero.
+//
+// The caller holds the lock of the spool.
+func (s *Spool) peerAckSeqAllLocked() (uint64, error) {
+	acks, err := s.peerAcksLocked()
+	if err != nil {
+		return 0, err
+	}
+	if len(acks) == 0 {
+		return 0, nil
+	}
+	min := uint64(math.MaxUint64)
+	for _, a := range acks {
+		seq := a.Seq
+		if a.Epoch != s.epoch {
+			seq = 0
+		}
+		if seq < min {
+			min = seq
+		}
+	}
+	return min, nil
 }
 
 // writeFileAtomic replaces the file at path with the given content.
