@@ -411,7 +411,7 @@ func readCounter(db *sql.DB) (int, int, error) {
 func readState(t *testing.T, path string) *state {
 	t.Helper()
 	st := &state{}
-	if _, err := relay.ReadState(path, st); err != nil {
+	if err := relay.ReadState(path, st); err != nil {
 		t.Fatalf("read the state: %v", err)
 	}
 	return st
@@ -421,15 +421,21 @@ func readState(t *testing.T, path string) *state {
 // was restarted does.
 func restartApplier(t *testing.T, dir, databaseID string) *applier {
 	t.Helper()
-	dbPath := filepath.Join(dir, dbName)
-	statePath := filepath.Join(dir, stateName)
-	st := newState(databaseID, 1, dbPath)
-	if _, err := relay.ReadState(statePath, st); err != nil {
-		t.Fatalf("read the state: %v", err)
-	}
-	app, err := openApplier(Config{}, dir, dbPath, statePath, st)
+	app, err := openApplierForTest(dir, databaseID)
 	if err != nil {
 		t.Fatalf("open the applier: %v", err)
 	}
 	return app
+}
+
+// openApplierForTest opens the applier of a replica again and reports the
+// failure of the restart.
+func openApplierForTest(dir, databaseID string) (*applier, error) {
+	dbPath := filepath.Join(dir, dbName)
+	statePath := filepath.Join(dir, stateName)
+	st := newState(databaseID, 1, dbPath)
+	if err := relay.ReadState(statePath, st); err != nil {
+		return nil, err
+	}
+	return openApplier(Config{}, dir, dbPath, statePath, st)
 }

@@ -12,6 +12,11 @@
 //
 // A new baseline replaces the database of the replica and the log next to
 // it. The readers of the replica have to open it again when that happens.
+//
+// The business opens the replica read-only. A connection that writes to the
+// replica checkpoints the log when it closes and removes it: the increments
+// of the chain would be lost. The applier notices that the database of the
+// replica was written by another process and stops.
 package slave
 
 import (
@@ -146,7 +151,7 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 	statePath := filepath.Join(dir, stateName)
 
 	st := newState(cfg.Protocol.DatabaseID, cfg.Protocol.StreamID, dbPath)
-	if _, err := relay.ReadState(statePath, st); err != nil {
+	if err := relay.ReadState(statePath, st); err != nil {
 		return nil, err
 	}
 	if st.DatabaseID != "" && st.DatabaseID != cfg.Protocol.DatabaseID {
@@ -195,6 +200,10 @@ func openApplier(cfg Config, dir, dbPath, statePath string, st *state) (*applier
 		return nil, err
 	}
 	if st.Phase == relay.PhaseReady {
+		// The log on the disk has to be the log that the state names.
+		if err := app.checkGeneration(); err != nil {
+			return nil, err
+		}
 		if err := app.openLog(); err != nil {
 			return nil, err
 		}

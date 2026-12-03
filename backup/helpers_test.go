@@ -37,7 +37,7 @@ func readState(path string) (*state, error) {
 		return nil, err
 	}
 	st := &state{}
-	if _, err := relay.ReadState(path, st); err != nil {
+	if err := relay.ReadState(path, st); err != nil {
 		return nil, err
 	}
 	return st, nil

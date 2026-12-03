@@ -70,25 +70,24 @@ type State interface {
 
 // ReadState reads the state file of a relay into st.
 //
-// It reports whether the state file exists. A state file that does not
-// exist is not an error: st is left alone and the relay has no baseline
-// yet. A state file that cannot be parsed is an error: the relay does not
-// know what it holds and it may not overwrite it.
-func ReadState(path string, st State) (bool, error) {
+// A state file that does not exist is not an error: st is left alone and the
+// relay has no baseline yet. A state file that cannot be parsed is an error:
+// the relay does not know what it holds and it may not overwrite it.
+func ReadState(path string, st State) error {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return false, nil
+			return nil
 		}
-		return false, fmt.Errorf("relay: read the state: %w", err)
+		return fmt.Errorf("relay: read the state: %w", err)
 	}
 	if err := json.Unmarshal(b, st); err != nil {
-		return false, fmt.Errorf("relay: the state file is malformed: %w", err)
+		return fmt.Errorf("relay: the state file is malformed: %w", err)
 	}
 	if st.Shared().Version != Version {
-		return false, fmt.Errorf("relay: the state file has the version %d, want %d", st.Shared().Version, Version)
+		return fmt.Errorf("relay: the state file has the version %d, want %d", st.Shared().Version, Version)
 	}
-	return true, nil
+	return nil
 }
 
 // WriteState writes the state file of a relay.
