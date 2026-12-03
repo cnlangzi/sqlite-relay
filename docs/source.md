@@ -27,6 +27,7 @@ it applied. The backup side is described in [docs/backup.md](backup.md).
 The primary side serves every peer that connects. A cold backup and a
 read-only replica consume the same chain: each of them has its own
 acknowledgement and each of them resumes at the sequence number it applied.
+The replica is described in [docs/slave.md](slave.md).
 
 The two sides share the sequence number and the epoch of the chain.
 

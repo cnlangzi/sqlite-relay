@@ -236,6 +236,12 @@ it to `GC`: the collection itself does not know the peers. The source side
 takes the lowest acknowledgement of the peers it knows, so that a segment that
 one peer did not apply stays on the disk.
 
+The set of the peers is not declared in the configuration: it is the set of
+the peers that connected. The source writes the acknowledgement of a peer
+into `peers/<peer-id>.ack` and the collection looks at the files that are
+there. A peer that never connected does not hold the threshold back, and a
+peer that is gone holds it back until the spool runs out of room.
+
 The capture acknowledgement never removes a segment. The data of a segment
 that no peer applied is still needed.
 

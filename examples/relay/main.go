@@ -1,9 +1,11 @@
 // Command relay shows how an application uses SQLiteRelay.
 //
 // The program opens a primary database, attaches the source runtime to it,
-// connects a backup to the runtime, writes rows, waits for the backup to
-// catch up, pauses the backup, reads the database of the backup while it is
-// paused and resumes the backup.
+// connects a replica to the runtime, writes rows and reads them from the
+// replica while the relay writes to it.
+//
+// The replica is a SQLite database in the write-ahead log mode: the business
+// reads it with a read-only connection and it never sees half a transaction.
 //
 // Run it with:
 //
@@ -27,9 +29,9 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/cnlangzi/sqlite-relay/backup"
 	"github.com/cnlangzi/sqlite-relay/driver"
 	"github.com/cnlangzi/sqlite-relay/protocol"
+	"github.com/cnlangzi/sqlite-relay/slave"
 	"github.com/cnlangzi/sqlite-relay/source"
 	"github.com/cnlangzi/sqlite-relay/spool"
 
@@ -43,7 +45,7 @@ const (
 	// streamID is the number of the stream of the relay.
 	streamID = 1
 	// peerID is the name of the peer of the relay.
-	peerID = "peer-1"
+	peerID = "replica-1"
 	// token is the shared token of the two sides of the relay.
 	token = "the shared token of the example"
 )
@@ -51,22 +53,23 @@ const (
 // schema is the schema of the primary database.
 const schema = "CREATE TABLE accounts(id INTEGER PRIMARY KEY, name TEXT NOT NULL, balance INTEGER NOT NULL)"
 
-// catchUpTimeout is the time the example waits for the backup.
+// catchUpTimeout is the time the example waits for the replica.
 const catchUpTimeout = 30 * time.Second
 
 // The transactions of the chain and the rows of the business.
 //
-// The schema of the primary database is one transaction of the chain and
-// every row the business writes is a transaction of its own. The sequence
-// numbers of the chain count them.
+// The schema of the primary database is one transaction of the chain, every
+// row the business writes is a transaction of its own and the rows of the
+// second batch are one transaction. The sequence numbers of the chain count
+// them.
 const (
 	// schemaSeq is the sequence number of the transaction of the schema.
 	schemaSeq = 1
 	// firstRows is the number of the rows the business writes before the
-	// backup is paused.
+	// reader opens the replica.
 	firstRows = 100
 	// secondRows is the number of the rows the business writes while the
-	// backup is paused.
+	// reader holds the replica open.
 	secondRows = 50
 )
 
@@ -113,7 +116,8 @@ func run() error {
 	}
 
 	// The relay: the source runtime captures the increments of the primary
-	// database, it keeps them in its spool and it pushes them to the backup.
+	// database, it keeps them in its spool and it pushes them to the
+	// replica.
 	peer, err := source.Open(ctx, source.Config{
 		Driver: drv,
 		Spool: spool.Config{
@@ -142,10 +146,10 @@ func run() error {
 	runErr := make(chan error, 2)
 	go func() { runErr <- peer.Run(ctx, ln) }()
 
-	// The backup side of the relay. It has no baseline when it connects:
+	// The replica side of the relay. It has no baseline when it connects:
 	// it asks the source for a snapshot of the primary database.
-	bpeer, err := backup.Open(ctx, backup.Config{
-		Root: filepath.Join(root, "backups"),
+	speer, err := slave.Open(ctx, slave.Config{
+		Root: filepath.Join(root, "replicas"),
 		Protocol: protocol.Config{
 			TokenFile:  tokenFile,
 			DatabaseID: databaseID,
@@ -154,71 +158,53 @@ func run() error {
 		},
 	})
 	if err != nil {
-		return fmt.Errorf("open the backup: %w", err)
+		return fmt.Errorf("open the replica: %w", err)
 	}
-	go func() { runErr <- bpeer.Run(ctx, ln.Addr().String()) }()
+	go func() { runErr <- speer.Run(ctx, ln.Addr().String()) }()
 
 	// The business writes. The relay does not hold the transaction up: it
 	// captures the increment in the background.
 	if err := insert(drv.DB(), firstRows, 0); err != nil {
 		return err
 	}
-	if err := waitForCatchUp(peer, bpeer, schemaSeq+firstRows, runErr); err != nil {
+	if err := waitForCatchUp(peer, speer, schemaSeq+firstRows, runErr); err != nil {
 		return err
 	}
-	fmt.Println("the backup caught up with the primary")
+	fmt.Println("the replica caught up with the primary")
 
-	// The backup is paused: the file of the backup database belongs to the
-	// business until the backup is resumed.
-	if err := bpeer.Pause(ctx); err != nil {
-		return fmt.Errorf("pause the backup: %w", err)
-	}
-	primaryRows, err := countRows(drv.DB())
+	// The business reads the replica. The connection is read-only: the relay
+	// is the only writer of the replica and it writes the log next to it
+	// while the reader holds the database open.
+	reader, err := openReplica(root)
 	if err != nil {
 		return err
 	}
-	backupRows, err := countBackupRows(root)
+	defer func() { _ = reader.Close() }()
+	rows, err := countRows(reader)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("the primary holds %d rows, the backup holds %d rows\n", primaryRows, backupRows)
+	fmt.Printf("the replica holds %d rows\n", rows)
+	if rows != firstRows {
+		return fmt.Errorf("the replica holds %d rows, want %d", rows, firstRows)
+	}
 
-	// The business writes while the backup is paused. The backup does not
-	// touch its database in that time.
-	if err := insert(drv.DB(), secondRows, firstRows); err != nil {
+	// The business writes a transaction of its own while the reader holds
+	// the replica open. The rows of the transaction reach the replica
+	// together: the reader never sees half a transaction.
+	if err := insertTx(drv.DB(), secondRows, firstRows); err != nil {
 		return err
 	}
-	backupRows, err = countBackupRows(root)
+	seen, err := readUntil(reader, firstRows+secondRows)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("the backup holds %d rows while it is paused\n", backupRows)
-
-	// The backup is resumed: it applies the increments of the chain that
-	// were written while it was paused.
-	if err := bpeer.Resume(ctx); err != nil && !errors.Is(err, backup.ErrSnapshotRequired) {
-		return fmt.Errorf("resume the backup: %w", err)
+	for _, n := range seen {
+		if n != firstRows && n != firstRows+secondRows {
+			return fmt.Errorf("the reader saw the replica hold %d rows, want %d or %d", n, firstRows, firstRows+secondRows)
+		}
 	}
-	if err := waitForCatchUp(peer, bpeer, schemaSeq+firstRows+secondRows, runErr); err != nil {
-		return err
-	}
-	fmt.Println("the backup caught up with the primary again")
-
-	// The relay writes the database of the backup itself while the backup
-	// is in sync: the business reads the copy of the database while the
-	// backup is paused.
-	if err := bpeer.Pause(ctx); err != nil {
-		return fmt.Errorf("pause the backup: %w", err)
-	}
-	primaryRows, err = countRows(drv.DB())
-	if err != nil {
-		return err
-	}
-	backupRows, err = countBackupRows(root)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("the primary holds %d rows, the backup holds %d rows\n", primaryRows, backupRows)
+	fmt.Printf("the reader saw the replica hold %v rows\n", seen)
 	return nil
 }
 
@@ -256,6 +242,29 @@ func insert(db *sql.DB, n, first int) error {
 	return nil
 }
 
+// insertTx writes n rows into the accounts table in one transaction.
+//
+// The rows of a transaction reach the replica together: a reader of the
+// replica sees all of them or none of them.
+func insertTx(db *sql.DB, n, first int) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	for i := range n {
+		id := first + i
+		if _, err := tx.Exec("INSERT INTO accounts(name, balance) VALUES(?, ?)",
+			fmt.Sprintf("account-%d", id), id*100); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("write the row %d: %w", id, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return nil
+}
+
 // countRows returns the number of the rows of the accounts table.
 func countRows(db *sql.DB) (int, error) {
 	var n int
@@ -265,30 +274,57 @@ func countRows(db *sql.DB) (int, error) {
 	return n, nil
 }
 
-// countBackupRows returns the number of the rows of the accounts table of
-// the database of the backup.
+// readUntil counts the rows of the replica until it holds the wanted number
+// of them.
 //
-// The business opens the database of the backup while the backup is paused:
-// the relay does not write the file in that time.
-func countBackupRows(root string) (int, error) {
-	path := filepath.Join(root, "backups", databaseID, "backup.db")
-	db, err := sql.Open("sqlite3", "file:"+path+"?mode=ro&_busy_timeout=5000")
-	if err != nil {
-		return 0, fmt.Errorf("open the database of the backup: %w", err)
+// It returns the numbers of the rows it saw. The rows of a transaction reach
+// the replica together: the count stands at the number of the rows before the
+// transaction or at the number of the rows after it, never in between.
+func readUntil(db *sql.DB, want int) ([]int, error) {
+	var seen []int
+	deadline := time.Now().Add(catchUpTimeout)
+	for {
+		n, err := countRows(db)
+		if err != nil {
+			return nil, err
+		}
+		if len(seen) == 0 || seen[len(seen)-1] != n {
+			seen = append(seen, n)
+		}
+		if n == want {
+			return seen, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("the replica holds %d rows, want %d", n, want)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-	defer func() { _ = db.Close() }()
-	return countRows(db)
 }
 
-// waitForCatchUp waits until the backup holds every increment of the primary.
+// openReplica opens the replica for the business.
+//
+// The business reads the replica while the relay writes to it: the
+// connection is read-only and it holds the log of the replica open.
+func openReplica(root string) (*sql.DB, error) {
+	path := filepath.Join(root, "replicas", databaseID, "replica.db")
+	db, err := sql.Open("sqlite3", "file:"+path+"?mode=ro&_busy_timeout=5000")
+	if err != nil {
+		return nil, fmt.Errorf("open the replica: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	return db, nil
+}
+
+// waitForCatchUp waits until the replica holds every increment of the
+// primary.
 //
 // The condition has to hold for a moment: the capture of the source runs
 // after the commit of the business and a sample may be taken before the last
 // transaction reached the spool.
 //
 // A side of the relay that ends ends the wait: the error it reports is the
-// reason the backup does not catch up.
-func waitForCatchUp(peer *source.Peer, bpeer *backup.Peer, seq uint64, runErr <-chan error) error {
+// reason the replica does not catch up.
+func waitForCatchUp(peer *source.Peer, speer *slave.Peer, seq uint64, runErr <-chan error) error {
 	deadline := time.Now().Add(catchUpTimeout)
 	var since time.Time
 	for {
@@ -301,7 +337,7 @@ func waitForCatchUp(peer *source.Peer, bpeer *backup.Peer, seq uint64, runErr <-
 		default:
 		}
 		captured := peer.Stats().CapturedSeq
-		applied := bpeer.Stats().AppliedSeq
+		applied := speer.Stats().AppliedSeq
 		if captured >= seq && applied >= captured {
 			if since.IsZero() {
 				since = time.Now()
@@ -312,7 +348,7 @@ func waitForCatchUp(peer *source.Peer, bpeer *backup.Peer, seq uint64, runErr <-
 			since = time.Time{}
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("the backup applied %d of the %d transactions of the primary in %s",
+			return fmt.Errorf("the replica applied %d of the %d transactions of the primary in %s",
 				applied, captured, catchUpTimeout)
 		}
 		time.Sleep(10 * time.Millisecond)
