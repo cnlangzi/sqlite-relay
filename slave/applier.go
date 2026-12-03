@@ -27,8 +27,11 @@ var (
 	// write-ahead log mode.
 	ErrNotWALMode = errors.New("slave: the replica database is not in the write-ahead log mode")
 	// ErrForeignWrite reports that the replica database was written by
-	// another process.
+	// another process. The replica may only be opened read-only.
 	ErrForeignWrite = errors.New("slave: the replica database was written by another process")
+	// ErrForeignLog reports that the log of the replica was written by
+	// another process. The replica may only be opened read-only.
+	ErrForeignLog = errors.New("slave: the log of the replica was written by another process")
 )
 
 // applier applies the increments of the chain to the replica database.
@@ -155,6 +158,10 @@ func (a *applier) applyTx(tx segment.Tx) error {
 			commit = tx.CommitPages
 		}
 		if err := a.writer.WriteFrame(p.Pgno, p.Data, commit); err != nil {
+			// The writer keeps the failure of a write. The log is opened
+			// again so that the next transaction can be written: the
+			// transaction that failed is applied again after the restart.
+			_ = a.openLog()
 			return fmt.Errorf("slave: write the frame of the page %d: %w", p.Pgno, err)
 		}
 	}
@@ -190,6 +197,13 @@ func (a *applier) Flush(ctx context.Context) error {
 			return fmt.Errorf("slave: sync the log of the replica: %w", err)
 		}
 	}
+	// The index of the log does not know the frames that were written. It
+	// is invalidated before the state is written: a relay that dies in
+	// between applies the transaction again and the frames are in the log
+	// either way.
+	if err := a.invalidateIndex(); err != nil {
+		return err
+	}
 	a.st.AppliedSeq = a.pending
 	a.st.WALSalt1 = a.salt1
 	a.st.WALSalt2 = a.salt2
@@ -198,10 +212,6 @@ func (a *applier) Flush(ctx context.Context) error {
 	}
 	a.applied = a.pending
 	a.dirty = false
-	// The index of the log does not know the frames that were written.
-	if err := a.invalidateIndex(); err != nil {
-		return err
-	}
 	return a.checkpoint()
 }
 
@@ -282,8 +292,11 @@ func (a *applier) logSizeLocked() int64 {
 // disk.
 //
 // A checkpoint that empties the log writes a new header with a new salt. The
-// writer has to follow the log on the disk, the frames it writes would not
-// be read otherwise.
+// applier opens the log again after its own checkpoint, the writer follows
+// the log on the disk.
+//
+// A log of another generation is the log of another writer: the applier is
+// the only writer of the replica.
 func (a *applier) continueLog() error {
 	hdr, err := wal.ReadHeader(a.walPath)
 	if err != nil {
@@ -296,7 +309,44 @@ func (a *applier) continueLog() error {
 	if hdr.Salt1 == a.salt1 && hdr.Salt2 == a.salt2 {
 		return nil
 	}
-	return a.openLog()
+	return fmt.Errorf("%w: the log of the replica holds the generation %d and %d, the applier writes the generation %d and %d",
+		ErrForeignLog, hdr.Salt1, hdr.Salt2, a.salt1, a.salt2)
+}
+
+// checkGeneration checks that the log on the disk is the log that the state
+// names.
+//
+// The applier is the only writer of the replica. The state names the
+// generation of the log that the applier wrote: a log that holds the frames
+// of another generation does not belong to the replica.
+//
+// The caller holds the lock of the applier.
+func (a *applier) checkGeneration() error {
+	if a.st.WALSalt1 == 0 && a.st.WALSalt2 == 0 {
+		// The applier never flushed, the log holds the frames of the
+		// transactions that were applied before the restart.
+		return nil
+	}
+	info, err := os.Stat(a.walPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("slave: stat the log of the replica: %w", err)
+	}
+	if info.Size() <= wal.HeaderSize {
+		// The log holds no frame, a new generation starts.
+		return nil
+	}
+	hdr, err := wal.ReadHeader(a.walPath)
+	if err != nil {
+		return fmt.Errorf("slave: read the header of the log of the replica: %w", err)
+	}
+	if hdr.Salt1 != a.st.WALSalt1 || hdr.Salt2 != a.st.WALSalt2 {
+		return fmt.Errorf("%w: the log of the replica holds the generation %d and %d, the state names %d and %d",
+			ErrForeignLog, hdr.Salt1, hdr.Salt2, a.st.WALSalt1, a.st.WALSalt2)
+	}
+	return nil
 }
 
 // openLog opens the log of the replica and prepares the writer that appends
@@ -308,9 +358,9 @@ func (a *applier) continueLog() error {
 //
 // The caller holds the lock of the applier.
 func (a *applier) openLog() error {
-	if err := a.closeLog(); err != nil {
-		return err
-	}
+	// The failure of the close does not matter: the log is opened again
+	// and the writer continues at the end of the last valid frame.
+	_ = a.closeLog()
 	f, err := os.OpenFile(a.walPath, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return fmt.Errorf("slave: open the log of the replica: %w", err)

@@ -11,6 +11,7 @@ import (
 
 	"github.com/cnlangzi/sqlite-relay/internal/wal"
 	"github.com/cnlangzi/sqlite-relay/protocol"
+	"github.com/cnlangzi/sqlite-relay/relay"
 )
 
 // TestApplierWritesTheChainIntoTheLog checks that the transactions of the
@@ -490,5 +491,142 @@ func TestTheApplierRefusesPagesOfAnotherSize(t *testing.T) {
 	tx.Pages[0].Data = tx.Pages[0].Data[:testPageSize-1]
 	if err := app.Apply(context.Background(), tx); !errors.Is(err, ErrPageSize) {
 		t.Fatalf("the applier reported %v, want ErrPageSize", err)
+	}
+}
+
+// TestOpenRemovesTheLogOfAnInterruptedInstallation checks that the log of
+// the generation that was replaced does not survive the installation of a
+// new baseline.
+//
+// The frames of the old generation would be read with the new baseline: the
+// two generations would be mixed and the replica would hold the rows of the
+// old one.
+func TestOpenRemovesTheLogOfAnInterruptedInstallation(t *testing.T) {
+	dir := t.TempDir()
+	primary := newTestDatabase(t, dir, "primary.db", true)
+	other := newTestDatabase(t, dir, "other.db", true)
+	write(t, other, "other")
+
+	app := newTestApplier(t, dir, "app.db")
+	installSnapshot(t, app, primary, "app.db", 3, 10)
+
+	// The applier writes a transaction into the log of the replica.
+	write(t, primary, "second")
+	if err := app.Apply(context.Background(), transaction(t, primary, 11)); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if err := app.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	// The relay is killed while the new baseline is on its way: the state
+	// says that the installation is not finished and the temporary file of
+	// the snapshot is on the disk.
+	meta := snapshotMeta(t, other, "app.db", 5, 20)
+	w, err := app.BeginSnapshot(context.Background(), meta)
+	if err != nil {
+		t.Fatalf("BeginSnapshot: %v", err)
+	}
+	b, err := os.ReadFile(other)
+	if err != nil {
+		t.Fatalf("read the database: %v", err)
+	}
+	if _, err := w.Write(b); err != nil {
+		t.Fatalf("write the snapshot: %v", err)
+	}
+	st := readState(t, app.statePath)
+	st.Phase = relay.PhaseInstalling
+	if err := relay.WriteState(app.statePath, st); err != nil {
+		t.Fatalf("write the state: %v", err)
+	}
+
+	// The relay starts again and finishes the installation.
+	restartApplier(t, dir, "app.db")
+
+	// The replica holds the rows of the new baseline and not the rows of
+	// the generation that was replaced.
+	rows := query(t, app.dbPath)
+	want := []string{"first", "other"}
+	if len(rows) != len(want) {
+		t.Fatalf("the table holds %v, want %v", rows, want)
+	}
+	for i := range want {
+		if rows[i] != want[i] {
+			t.Errorf("the row %d is %q, want %q", i, rows[i], want[i])
+		}
+	}
+}
+
+// TestTheApplierRefusesALogOfAnotherGeneration checks that the applier stops
+// when the log of the replica was written by another process.
+func TestTheApplierRefusesALogOfAnotherGeneration(t *testing.T) {
+	dir := t.TempDir()
+	primary := newTestDatabase(t, dir, "primary.db", true)
+	app := newTestApplier(t, dir, "app.db")
+	installSnapshot(t, app, primary, "app.db", 3, 10)
+
+	write(t, primary, "second")
+	if err := app.Apply(context.Background(), transaction(t, primary, 11)); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if err := app.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	// Another process wrote the log of the replica.
+	foreignLog(t, app.walPath, testPageSize)
+
+	// The relay starts again: the log on the disk is not the log that the
+	// state names.
+	if _, err := openApplierForTest(dir, "app.db"); !errors.Is(err, ErrForeignLog) {
+		t.Fatalf("the restart reported %v, want ErrForeignLog", err)
+	}
+}
+
+// foreignLog replaces the log of the replica with a log of another
+// generation.
+func foreignLog(t *testing.T, path string, pageSize uint32) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatalf("open %s: %v", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	w, err := wal.NewWriter(f, pageSize)
+	if err != nil {
+		t.Fatalf("wal.NewWriter: %v", err)
+	}
+	if err := w.WriteFrame(1, make([]byte, pageSize), 1); err != nil {
+		t.Fatalf("wal.WriteFrame: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("wal.Close: %v", err)
+	}
+}
+
+// TestTheApplierWritesAfterAFailedWrite checks that the applier writes the
+// next transaction after the write of a frame failed.
+//
+// The writer of the log keeps the failure of a write: the applier opens the
+// log again so that the next transaction can be written.
+func TestTheApplierWritesAfterAFailedWrite(t *testing.T) {
+	dir := t.TempDir()
+	primary := newTestDatabase(t, dir, "primary.db", true)
+	app := newTestApplier(t, dir, "app.db")
+	installSnapshot(t, app, primary, "app.db", 3, 10)
+
+	// The log cannot be written any more.
+	if err := app.file.Close(); err != nil {
+		t.Fatalf("close the log: %v", err)
+	}
+	write(t, primary, "second")
+	if err := app.Apply(context.Background(), transaction(t, primary, 11)); err == nil {
+		t.Fatal("the applier did not report the failure of the write")
+	}
+
+	// The applier writes the next transaction.
+	write(t, primary, "third")
+	if err := app.Apply(context.Background(), transaction(t, primary, 12)); err != nil {
+		t.Fatalf("Apply: %v", err)
 	}
 }

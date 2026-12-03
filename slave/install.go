@@ -62,8 +62,7 @@ func (a *applier) CommitSnapshot(ctx context.Context) error {
 // log mode.
 //
 // The replica has to stay in that mode: SQLite only reads the log next to
-// the database when the header of the database says so. The snapshot comes
-// from a primary database that is in that mode, its header says so as well.
+// the database when the header of the database says so.
 func (a *applier) prepareSnapshot(f *os.File, meta protocol.SnapshotMeta) error {
 	var head [headerSize]byte
 	if _, err := f.ReadAt(head[:], 0); err != nil {

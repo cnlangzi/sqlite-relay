@@ -213,6 +213,10 @@ transaction. The business opens the database read-only:
 db, err := sql.Open("sqlite3", "file:/var/lib/relay/replicas/app.db/replica.db?mode=ro")
 ```
 
+A connection that writes to the replica checkpoints the log when it closes
+and removes it: the increments of the chain would be lost. The relay notices
+that the database of the replica was written by another process and stops.
+
 The relay checkpoints the log when it grew past
 `slave.Config.WALCheckpointBytes`. A reader that holds the database keeps the
 log from being emptied: the replica reports that in `CheckpointBusy` and the
