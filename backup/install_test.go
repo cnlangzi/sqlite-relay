@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/cnlangzi/sqlite-relay/relay"
 )
 
 func TestInstallRefusesASnapshotThatDoesNotMatchTheManifest(t *testing.T) {
@@ -58,16 +60,18 @@ func TestOpenFinishesAnInterruptedInstallation(t *testing.T) {
 	copyFile(t, old, filepath.Join(backupDir, dbName))
 	copyFile(t, primary, filepath.Join(backupDir, dbName+".new"))
 	st := &state{
-		Version:        stateVersion,
-		Phase:          PhaseInstalling,
-		DatabaseID:     "app.db",
-		StreamID:       1,
-		Epoch:          3,
-		AppliedSeq:     10,
-		PageSize:       testPageSize,
-		DBPath:         filepath.Join(backupDir, dbName),
-		SnapshotBytes:  uint64(len(mustRead(t, primary))),
-		SnapshotSHA256: checksum(t, primary),
+		Common: relay.Common{
+			Version:        stateVersion,
+			Phase:          PhaseInstalling,
+			DatabaseID:     "app.db",
+			StreamID:       1,
+			Epoch:          3,
+			AppliedSeq:     10,
+			PageSize:       testPageSize,
+			DBPath:         filepath.Join(backupDir, dbName),
+			SnapshotBytes:  uint64(len(mustRead(t, primary))),
+			SnapshotSHA256: checksum(t, primary),
+		},
 	}
 	if err := writeState(filepath.Join(backupDir, stateName), st); err != nil {
 		t.Fatalf("writeState: %v", err)
@@ -103,16 +107,18 @@ func TestOpenFinishesAnInstallationWhoseRenameHappened(t *testing.T) {
 	primary := newTestDatabase(t, dir, "primary.db", true)
 	copyFile(t, primary, filepath.Join(backupDir, dbName))
 	st := &state{
-		Version:        stateVersion,
-		Phase:          PhaseInstalling,
-		DatabaseID:     "app.db",
-		StreamID:       1,
-		Epoch:          3,
-		AppliedSeq:     10,
-		PageSize:       testPageSize,
-		DBPath:         filepath.Join(backupDir, dbName),
-		SnapshotBytes:  uint64(len(mustRead(t, primary))),
-		SnapshotSHA256: checksum(t, primary),
+		Common: relay.Common{
+			Version:        stateVersion,
+			Phase:          PhaseInstalling,
+			DatabaseID:     "app.db",
+			StreamID:       1,
+			Epoch:          3,
+			AppliedSeq:     10,
+			PageSize:       testPageSize,
+			DBPath:         filepath.Join(backupDir, dbName),
+			SnapshotBytes:  uint64(len(mustRead(t, primary))),
+			SnapshotSHA256: checksum(t, primary),
+		},
 	}
 	if err := writeState(filepath.Join(backupDir, stateName), st); err != nil {
 		t.Fatalf("writeState: %v", err)
@@ -231,13 +237,19 @@ func TestOpenRecoversAnInstallationWhoseRenameHappened(t *testing.T) {
 		dbPath:    filepath.Join(backupDir, dbName),
 		statePath: filepath.Join(backupDir, stateName),
 		st: &state{
-			Version:    stateVersion,
-			Phase:      PhaseEmpty,
-			DatabaseID: "app.db",
-			StreamID:   1,
-			DBPath:     filepath.Join(backupDir, dbName),
+			Common: relay.Common{
+				Version:    stateVersion,
+				Phase:      PhaseEmpty,
+				DatabaseID: "app.db",
+				StreamID:   1,
+				DBPath:     filepath.Join(backupDir, dbName),
+			},
 		},
 	}
+	app.installer = relay.NewInstaller(backupDir, app.dbPath, app.statePath, app.st, relay.Options{
+		Prepare: app.prepareSnapshot,
+		Cleanup: app.closeFile,
+	})
 	installSnapshot(t, app, primary, "app.db", 3, 10)
 
 	// The process was killed between the rename and the state that says

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cnlangzi/sqlite-relay/relay"
 	"github.com/cnlangzi/sqlite-relay/segment"
 )
 
@@ -16,7 +17,7 @@ import (
 var (
 	// ErrSnapshotRequired reports that the backup has no baseline and
 	// that it needs a snapshot of the primary database.
-	ErrSnapshotRequired = errors.New("backup: a snapshot is required")
+	ErrSnapshotRequired = relay.ErrSnapshotRequired
 	// ErrClosed reports that the file of the backup database is closed.
 	ErrClosed = errors.New("backup: the backup database is closed")
 	// ErrPageSize reports that the pages of a transaction do not fit the
@@ -59,6 +60,8 @@ type applier struct {
 
 	// st is the state of the backup.
 	st *state
+	// installer installs the baseline of the backup.
+	installer *relay.Installer
 
 	// file is the file of the backup database. It is nil while the
 	// backup is paused or while it has no baseline.
@@ -84,8 +87,6 @@ type applier struct {
 	// epoch is the generation of the chain the source is part of. It is
 	// zero while the peer does not know it.
 	epoch uint64
-	// snap is the snapshot that is on its way to the backup.
-	snap *snapshotInstall
 	// snapshotAt is the time of the last snapshot that was installed.
 	snapshotAt time.Time
 	// snapshotBytes is the size of the last snapshot that was installed.
@@ -448,31 +449,6 @@ func (a *applier) requireSnapshot() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.needsSnapshot = true
-}
-
-// normalizeHeader rewrites the header of page 1 of the backup database.
-//
-// The pages of the primary database carry the flags of the write-ahead log.
-// The backup database is a plain database with a rollback journal: it leaves
-// no -wal and no -shm file behind and a reader of the backup does not
-// interfere with the writes of the relay. The size of the database in the
-// header has to match the size of the file.
-func normalizeHeader(f *os.File, pages uint32) error {
-	var head [headerSize]byte
-	if _, err := f.ReadAt(head[:], 0); err != nil {
-		return fmt.Errorf("backup: read the header of the backup database: %w", err)
-	}
-	head[headerWriteVersion] = 1
-	head[headerReadVersion] = 1
-	binary.BigEndian.PutUint32(head[headerPageCount:headerPageCount+4], pages)
-	// The size of the database in the header is only read when the change
-	// counter and the number that tells it is valid are the same.
-	binary.BigEndian.PutUint32(head[headerVersionValidFor:headerVersionValidFor+4],
-		binary.BigEndian.Uint32(head[headerChangeCounter:headerChangeCounter+4]))
-	if _, err := f.WriteAt(head[:], 0); err != nil {
-		return fmt.Errorf("backup: write the header of the backup database: %w", err)
-	}
-	return nil
 }
 
 // checkSize checks that the file of the backup database holds the pages the
