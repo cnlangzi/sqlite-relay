@@ -235,6 +235,9 @@ func (s *Spool) peerAcksLocked() ([]PeerAck, error) {
 			return nil, err
 		}
 		if state == nil {
+			// The file of the peer is broken: the peer is known and it
+			// acknowledged nothing. The segments are all kept.
+			out = append(out, PeerAck{ID: id, Epoch: s.epoch})
 			continue
 		}
 		out = append(out, PeerAck{

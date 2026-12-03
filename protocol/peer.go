@@ -50,10 +50,17 @@ type Peer struct {
 }
 
 // NewPeer creates a peer that applies the segments of the source.
+//
+// The peer needs a name: the source writes the acknowledgement of the peer
+// into a file of its name and it checks the name against the list of the
+// peers that may connect.
 func NewPeer(cfg Config, sink SegmentSink) (*Peer, error) {
 	cfg = cfg.withDefaults()
 	if err := cfg.validate(); err != nil {
 		return nil, err
+	}
+	if !validPeerID(cfg.PeerID) {
+		return nil, fmt.Errorf("protocol: the name of the peer %q is not a valid name", cfg.PeerID)
 	}
 	if sink == nil {
 		return nil, errors.New("protocol: the segment sink is nil")

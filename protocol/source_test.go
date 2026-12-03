@@ -914,6 +914,40 @@ func TestTheSourceIgnoresTheAppliedSequenceOfAPeerThatAsksForASnapshot(t *testin
 	}
 }
 
+// TestTheSourceRejectsAPeerWithoutAUsableName checks that the source refuses
+// a peer whose name may not be used.
+//
+// The name of a peer is the name of the file that holds its acknowledgement:
+// a peer that does not name itself may not consume the chain.
+func TestTheSourceRejectsAPeerWithoutAUsableName(t *testing.T) {
+	for _, peerID := range []string{"", ".", "..", "a/b", `a\b`} {
+		t.Run(peerID, func(t *testing.T) {
+			cfg := testConfig(t)
+			src := &fakeSource{}
+			addr, _, _ := startSource(t, cfg, src)
+
+			cl := dialClient(t, addr)
+			h := testHello(t, cfg, testToken)
+			h.PeerID = peerID
+			cl.write(signHello(h, testToken))
+			typ, payload, err := cl.read()
+			if err != nil {
+				t.Fatalf("read: %v", err)
+			}
+			if typ != MsgError {
+				t.Fatalf("the message is %s, want ERROR", typ)
+			}
+			m, err := decodeError(payload)
+			if err != nil {
+				t.Fatalf("decodeError: %v", err)
+			}
+			if m.Code != CodeIdentity {
+				t.Errorf("the code is %s, want %s", m.Code, CodeIdentity)
+			}
+		})
+	}
+}
+
 // TestTheSourceCountsItsSessions checks that the source tells whether a
 // peer is on the line and how many sessions it accepted.
 func TestTheSourceCountsItsSessions(t *testing.T) {

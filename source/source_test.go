@@ -607,7 +607,9 @@ func TestTheStatsReportTheConnectionOfThePeer(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	b, err := protocol.NewPeer(cfg.Protocol, &testSink{epoch: p.Stats().Spool.Epoch})
+	pcfg := cfg.Protocol
+	pcfg.PeerID = "peer-1"
+	b, err := protocol.NewPeer(pcfg, &testSink{epoch: p.Stats().Spool.Epoch})
 	if err != nil {
 		t.Fatalf("NewPeer: %v", err)
 	}
@@ -642,7 +644,9 @@ func TestTheStatsCountTheResyncsOfTheRuntime(t *testing.T) {
 	// asks it for a new baseline.
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	b, err := protocol.NewPeer(cfg.Protocol, &testSink{epoch: p.Stats().Spool.Epoch + 1})
+	pcfg := cfg.Protocol
+	pcfg.PeerID = "peer-1"
+	b, err := protocol.NewPeer(pcfg, &testSink{epoch: p.Stats().Spool.Epoch + 1})
 	if err != nil {
 		t.Fatalf("NewPeer: %v", err)
 	}

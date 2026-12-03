@@ -94,8 +94,16 @@ func (p *Peer) checkBaseline() {
 //
 // The acknowledgement of a peer is written after the peer applied and
 // persisted the segments up to that sequence number.
+//
+// The acknowledgement of a peer that belongs to another generation of the
+// chain is not written: the number of the old chain says nothing about the
+// segments of the new one and it may not be used to collect them.
 func (p *Peer) storeAcks(ctx context.Context) error {
+	epoch := p.sp.Epoch()
 	for _, ack := range p.proto.PeerAcks() {
+		if ack.Epoch != epoch {
+			continue
+		}
 		p.mu.Lock()
 		written, ok := p.ackSeq[ack.ID]
 		p.mu.Unlock()

@@ -67,6 +67,9 @@ type Config struct {
 	StreamID uint64
 	// PeerID is the name of the peer. The source checks the name against
 	// the list of the peers that may connect.
+	//
+	// A peer needs a name: the source writes the acknowledgement of the
+	// peer into a file of its name. The source itself does not need one.
 	PeerID string
 	// AllowedPeers holds the identifiers of the peers that may connect.
 	// An empty list allows every peer that knows the token.

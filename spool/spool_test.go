@@ -1048,3 +1048,52 @@ func TestThePeerIDMayNotNameAFileOutsideOfThePeersDirectory(t *testing.T) {
 		t.Errorf("the spool knows %d peers, want 0", len(acks))
 	}
 }
+
+// TestTheBrokenAcknowledgementOfAPeerHoldsTheThresholdBack checks that a
+// peer whose acknowledgement file is broken holds the threshold back.
+//
+// The peer did not confirm anything: the segments it did not apply are kept.
+func TestTheBrokenAcknowledgementOfAPeerHoldsTheThresholdBack(t *testing.T) {
+	cfg := Config{Root: t.TempDir(), DatabaseID: "app.db", Mode: ModeFull}
+	s := newTestSpool(t, cfg)
+	for i := range 2 {
+		appendTx(t, s, testTx(uint64(i+1), 1))
+		if err := s.Flush(context.Background()); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+	}
+	if err := s.SetPeerAck(context.Background(), "peer-1", 2); err != nil {
+		t.Fatalf("SetPeerAck: %v", err)
+	}
+	if err := s.SetPeerAck(context.Background(), "peer-2", 2); err != nil {
+		t.Fatalf("SetPeerAck: %v", err)
+	}
+	// The file of the first peer is broken.
+	path := filepath.Join(cfg.Root, cfg.DatabaseID, "peers", "peer-1.ack")
+	if err := os.WriteFile(path, []byte(`{"seq": 2, "epo`), 0o644); err != nil {
+		t.Fatalf("write the acknowledgement: %v", err)
+	}
+
+	acks, err := s.PeerAcks()
+	if err != nil {
+		t.Fatalf("PeerAcks: %v", err)
+	}
+	if len(acks) != 2 {
+		t.Fatalf("the spool knows %d peers, want 2", len(acks))
+	}
+	if acks[0].ID != "peer-1" || acks[0].Seq != 0 {
+		t.Errorf("the acknowledgement of the first peer is %+v, want peer-1 at 0", acks[0])
+	}
+	// The threshold is the sequence number every peer acknowledged: the
+	// broken file holds the threshold back.
+	if st := s.Stats(); st.PeerAckSeq != 0 {
+		t.Errorf("the threshold is %d, want 0", st.PeerAckSeq)
+	}
+	res, err := s.GC(context.Background(), 0)
+	if err != nil {
+		t.Fatalf("GC: %v", err)
+	}
+	if res.Segments != 0 {
+		t.Errorf("the collection removed %d segments, want 0", res.Segments)
+	}
+}

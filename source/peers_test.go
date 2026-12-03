@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cnlangzi/sqlite-relay/driver"
 	"github.com/cnlangzi/sqlite-relay/protocol"
 	"github.com/cnlangzi/sqlite-relay/segment"
 )
@@ -57,8 +58,9 @@ func (s *peerSink) Epoch() uint64 {
 
 // startTestPeer opens a peer that connects to the runtime.
 //
-// The returned channel holds the error the peer ended with.
-func startTestPeer(t *testing.T, cfg Config, peerID string, sink protocol.SegmentSink, addr string) <-chan error {
+// The returned function stops the peer and the returned channel holds the
+// error the peer ended with.
+func startTestPeer(t *testing.T, cfg Config, peerID string, sink protocol.SegmentSink, addr string) (func(), <-chan error) {
 	t.Helper()
 	pcfg := cfg.Protocol
 	pcfg.PeerID = peerID
@@ -70,7 +72,7 @@ func startTestPeer(t *testing.T, cfg Config, peerID string, sink protocol.Segmen
 	t.Cleanup(cancel)
 	errCh := make(chan error, 1)
 	go func() { errCh <- p.Run(ctx, addr) }()
-	return errCh
+	return func() { cancel() }, errCh
 }
 
 // peerOf returns the state of a peer in the statistics of the runtime.
@@ -196,7 +198,7 @@ func TestTheRuntimeReleasesThePeerThatIsBehind(t *testing.T) {
 	// The second peer applies nothing.
 	second := &peerSink{}
 	startTestPeer(t, cfg, "peer-1", first, addr)
-	errCh := startTestPeer(t, cfg, "peer-2", second, addr)
+	_, errCh := startTestPeer(t, cfg, "peer-2", second, addr)
 
 	// The peer that is behind does not hold the segments of the spool for
 	// ever: it is released.
@@ -284,5 +286,45 @@ func TestTheRuntimeKeepsTheAcknowledgementsOfThePeersAfterARestart(t *testing.T)
 	}
 	if peer.AppliedSeq != before.Seq {
 		t.Errorf("the peer applied %d transactions after the restart, want %d", peer.AppliedSeq, before.Seq)
+	}
+}
+
+// TestTheRuntimeDoesNotCollectTheChainOfTheOldAcknowledgements checks that
+// the acknowledgements of the peers of a chain that was reset say nothing
+// about the segments of the new chain.
+//
+// The source keeps the acknowledgement of a peer that went away. The number
+// of the old chain may not be used to collect the segments of the new one.
+func TestTheRuntimeDoesNotCollectTheChainOfTheOldAcknowledgements(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+	insert(t, d, "a")
+	insert(t, d, "b")
+
+	src, addr := startPeerAt(t, cfg)
+	stop, _ := startTestPeer(t, cfg, "peer-1", &peerSink{limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool { return src.Stats().PeerSeq > 0 }) {
+		t.Fatalf("the peer did not acknowledge the chain: %+v", src.Stats().Peers)
+	}
+	// The peer goes away: the source keeps its acknowledgement.
+	stop()
+	time.Sleep(100 * time.Millisecond)
+
+	// The chain of the spool is reset.
+	if err := src.recoverChain(context.Background(), driver.ErrSnapshotRequired); err != nil {
+		t.Fatalf("recoverChain: %v", err)
+	}
+	if !waitFor(t, func() bool {
+		acks, err := src.sp.PeerAcks()
+		return err == nil && len(acks) == 0
+	}) {
+		acks, _ := src.sp.PeerAcks()
+		t.Fatalf("the spool holds the acknowledgements %+v of the old chain", acks)
+	}
+	if got := src.Stats().PeerSeq; got != 0 {
+		t.Errorf("the threshold is %d after the reset, want 0", got)
 	}
 }

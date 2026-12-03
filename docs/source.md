@@ -319,8 +319,8 @@ losses within one generation of the log.
 | `CapturedSeq` | the highest sequence number that is durable in the spool |
 | `PeerSeq` | the highest sequence number every peer acknowledged, the threshold of the collection |
 | `LagSeq` | the number of the sequence numbers the peers did not acknowledge yet |
-| `Lag` | the time since the last acknowledgement of the peer that is the most behind |
-| `LastAck` | the time of the last acknowledgement of the peer that is the most behind |
+| `Lag` | the time since the last acknowledgement of the peer that is the most behind among the peers that hold the threshold back |
+| `LastAck` | the time of the last acknowledgement of the peer that is the most behind among the peers that hold the threshold back |
 | `Peers` | the state of every peer: the sequence number it applied, the time of its last acknowledgement and whether it was released |
 | `Connected` | a peer is on the line |
 | `Sessions` | the number of the sessions the source accepted since it started |

@@ -223,7 +223,7 @@ The backup database of the backup side, below `backup.Config.Root`:
 |---|---|---|
 | `source.Peer.Stats()` | `PeerSeq` | the highest sequence number every peer acknowledged |
 | `source.Peer.Stats()` | `LagSeq` | the sequence numbers the peers did not acknowledge yet |
-| `source.Peer.Stats()` | `Lag` | the time since the last acknowledgement of the peer that is the most behind |
+| `source.Peer.Stats()` | `Lag` | the time since the last acknowledgement of the slowest peer that holds the threshold back |
 | `source.Peer.Stats()` | `Peers` | the state of every peer: the sequence number it applied, the time of its last acknowledgement and whether it was released |
 | `source.Peer.Stats()` | `SpoolFull` | the spool reached its limit and the capture stands still |
 | `source.Peer.Stats()` | `SnapshotRequired` | the chain is broken and the peers need a new baseline |

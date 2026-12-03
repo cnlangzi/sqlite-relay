@@ -112,10 +112,10 @@ type Stats struct {
 	// acknowledge yet.
 	LagSeq uint64
 	// Lag is the time since the last acknowledgement of the peer that is
-	// the most behind.
+	// the most behind among the peers that hold the threshold back.
 	Lag time.Duration
 	// LastAck is the time of the last acknowledgement of the peer that is
-	// the most behind.
+	// the most behind among the peers that hold the threshold back.
 	LastAck time.Time
 	// Peers holds the state of every peer the runtime knows.
 	Peers []PeerStat
@@ -367,9 +367,15 @@ func (p *Peer) Stats() Stats {
 		if !st.Peers[i].LastAck.IsZero() {
 			st.Peers[i].Lag = time.Since(st.Peers[i].LastAck)
 		}
-		// The peer that is the most behind holds the chain back.
-		if st.LastAck.IsZero() || st.Peers[i].LastAck.Before(st.LastAck) {
-			st.LastAck = st.Peers[i].LastAck
+	}
+	// The peers that were released do not hold the chain back: the lag of
+	// the runtime is the lag of the peers that count.
+	for _, peer := range st.Peers {
+		if peer.Released || peer.LastAck.IsZero() {
+			continue
+		}
+		if st.LastAck.IsZero() || peer.LastAck.Before(st.LastAck) {
+			st.LastAck = peer.LastAck
 		}
 	}
 	if st.CapturedSeq > st.PeerSeq {

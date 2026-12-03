@@ -115,9 +115,11 @@ The source checks the following, in this order:
    error that carries the code `version`.
 2. The message authentication code. A hello that does not match is answered
    with an error that carries the code `authentication`.
-3. The identifier of the peer. A peer that is not on the list of the peers
-   that may connect is answered with an error that carries the code
-   `identity`.
+3. The identifier of the peer. A name that may not be used and a peer that
+   is not on the list of the peers that may connect are answered with an
+   error that carries the code `identity`. The name of a peer is the name of
+   the file that holds its acknowledgement: it may not be empty and it may
+   not hold a path separator.
 4. The identifier of the database and the number of the stream. A hello that
    names another database or another stream is answered with an error that
    carries the code `identity`.
@@ -409,7 +411,7 @@ move does not hold the other peers back.
 | `TokenFile` | | the file that holds the shared token |
 | `DatabaseID` | | the name of the database the segments belong to |
 | `StreamID` | | the number of the stream |
-| `PeerID` | | the name of the peer, the source checks it against its list |
+| `PeerID` | | the name of the peer, the source checks it against its list. A peer needs one |
 | `AllowedPeers` | | the peers that may connect, every peer when the list is empty |
 | `HeartbeatInterval` | 5s | the time between two heartbeats |
 | `IdleTimeout` | 30s | the time a connection may stay silent |

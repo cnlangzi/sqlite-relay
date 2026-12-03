@@ -10,6 +10,7 @@ import (
 	"math"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -303,6 +304,18 @@ func (s *Source) allowed(peerID string) bool {
 	return slices.Contains(s.cfg.AllowedPeers, peerID)
 }
 
+// validPeerID reports whether the name of a peer may be used.
+//
+// The name of a peer is the name of the file that holds its acknowledgement:
+// it may not be empty and it may not name a file outside of the directory of
+// the acknowledgements.
+func validPeerID(peerID string) bool {
+	if peerID == "" || peerID == "." || peerID == ".." {
+		return false
+	}
+	return !strings.ContainsAny(peerID, `/\`)
+}
+
 // setAck records the sequence number a peer applied.
 //
 // The epoch is the generation of the chain the sequence number belongs to.
@@ -500,6 +513,10 @@ func (sess *sourceSession) handshake() error {
 	if !macEqual(hello.MAC, clientMAC(token, hello.Nonce, hello.macPrefix())) {
 		sess.sendError(CodeAuth, "the token does not match")
 		return errors.New("protocol: the token does not match")
+	}
+	if !validPeerID(hello.PeerID) {
+		sess.sendError(CodeIdentity, "the name of the peer is not a valid name")
+		return fmt.Errorf("protocol: the name of the peer %q is not a valid name", hello.PeerID)
 	}
 	if !sess.src.allowed(hello.PeerID) {
 		sess.sendError(CodeIdentity, "the peer is not allowed to connect")
