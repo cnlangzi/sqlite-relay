@@ -227,7 +227,13 @@ func (i *Installer) Recover() error {
 	tmp := i.dbPath + ".new"
 	if _, err := os.Stat(tmp); err == nil {
 		// The rename did not happen, the temporary file is the new
-		// database.
+		// database. The files that belong to the old database are removed
+		// first: they would be read with the new baseline.
+		if i.opts.Cleanup != nil {
+			if err := i.opts.Cleanup(); err != nil {
+				return err
+			}
+		}
 		if err := os.Rename(tmp, i.dbPath); err != nil {
 			return fmt.Errorf("relay: install the snapshot: %w", err)
 		}
@@ -288,7 +294,7 @@ func fileChecksum(path string) ([]byte, error) {
 
 // checkIntegrity verifies that a file is a valid database.
 func checkIntegrity(path string) error {
-	db, err := sql.Open("sqlite3", "file:"+path+"?_busy_timeout=5000")
+	db, err := sql.Open("sqlite3", "file:"+path+"?mode=ro&immutable=1")
 	if err != nil {
 		return fmt.Errorf("relay: open the database: %w", err)
 	}
