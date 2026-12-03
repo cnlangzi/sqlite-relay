@@ -317,6 +317,29 @@ The source keeps serving after a resync. The peer that needs a new
 baseline asks for one in the hello of its next connection, the source sends
 it and the peer installs it over the database it had.
 
+## The peers of a source
+
+A source serves every peer that connects to it. The peers of a source are
+independent of each other:
+
+- Every peer resumes at the sequence number it applied and persisted. A peer
+  that is behind does not hold the other peers back: the source sends it the
+  segments that follow its own position.
+- Every peer acknowledges on its own. The acknowledgement of a peer names
+  the sequence number that peer applied and the epoch of the chain it
+  belongs to.
+- Every peer has a connection of its own. A peer that does not move does not
+  hold the other peers back.
+
+The name of a peer identifies it: it is the name of the file that holds its
+acknowledgement and the name the source checks against `AllowedPeers`. A list
+that is empty allows every peer that knows the token.
+
+The source collects the segments of its spool when every peer acknowledged
+them. The lowest acknowledgement of the peers is the threshold of the
+collection, so that a segment that one peer did not apply stays on the disk.
+See [docs/spool.md](spool.md).
+
 ## The state of the connection
 
 Both sides tell whether the peer is on the line and how often they met.

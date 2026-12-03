@@ -14,7 +14,50 @@ The backup has no baseline when it starts: it asks the source for a snapshot
 of the primary database, it installs it and the increments of the chain that
 follow the baseline of the snapshot bring it up to date.
 
-The primary side of a relay is described in [docs/source.md](source.md).
+The primary side of a relay is described in [docs/source.md](source.md), the
+replica in [docs/slave.md](slave.md).
+
+## The program
+
+The program `cmd/backup` is the deployment form of the cold backup:
+
+```bash
+cmd/backup -root /var/lib/relay/backups -token /etc/relay/token \
+    -database app.db -stream 1 -peer-id backup-1 -addr 10.0.0.5:9000
+```
+
+| Flag | Meaning |
+|---|---|
+| `-root` | the directory of the backup: the database, its state and the status of the program live below it |
+| `-token` | the path of the file that holds the shared token |
+| `-database` | the name of the database of the deployment, the identity of the chain |
+| `-stream` | the number of the stream of the deployment |
+| `-peer-id` | the name of the peer: the source tells the peers of a deployment apart by it |
+| `-addr` | the address of the source, `host:port` |
+| `-verify` | check the integrity of the backup database before a snapshot is installed, off by default |
+
+The program writes its status into `<root>/<database>/status.json` and its
+log into the standard error. The status is the JSON of the statistics of the
+backup: it holds the sequence number the backup applied, the age of its last
+acknowledgement and the state of the backup, `syncing` or `paused`. The
+durations in it are nanoseconds. It is a live snapshot of the running
+program, it is rewritten every second and it does not have to survive a
+crash.
+
+The signals of the program:
+
+| Signal | Meaning |
+|---|---|
+| `SIGUSR1` | pause the backup: the business may read the backup database |
+| `SIGUSR2` | resume the backup |
+| `SIGTERM`, `SIGINT` | stop the program |
+
+The program reconnects on its own with a growing backoff, so that it
+survives a source that is not there for a moment.
+
+The flags of the program are the flags of the replica program `cmd/slave`,
+apart from the one that belongs to the replica alone: the replica produces a
+log and it checkpoints it, the cold backup does not.
 
 ## The directory layout
 
@@ -23,6 +66,7 @@ The primary side of a relay is described in [docs/source.md](source.md).
   backup.db       # the backup database
   backup.db.new   # the snapshot that is on its way
   state.json      # the state of the backup
+  status.json     # the status of the program
 ```
 
 The directory of a database is `<Root>/<DatabaseID>`. The name of the database
@@ -30,7 +74,8 @@ is also its identity: the identifier of the database is the first sixteen
 bytes of the SHA-256 of its name.
 
 `backup.db` is the backup database. It is a plain SQLite file, there is no
-second format and no auxiliary file beside `backup.db.new` and `state.json`.
+second format and no auxiliary file beside `backup.db.new`, `state.json` and
+`status.json`.
 
 `backup.db.new` holds the snapshot that is being received. It is not a
 database until the installation is finished.

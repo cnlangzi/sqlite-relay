@@ -40,7 +40,7 @@ func TestTheBackupHoldsTheDataOfThePrimary(t *testing.T) {
 	root := t.TempDir()
 	d, path := newTestDriver(t)
 	sp := newTestSpool(t, root)
-	cap := newCapture(d, sp)
+	cap := newCapture(t, d, sp)
 	createTable(t, d)
 	insert(t, d, "first")
 

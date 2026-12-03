@@ -222,6 +222,25 @@ The relay checkpoints the log when it grew past
 log from being emptied: the replica reports that in `CheckpointBusy` and the
 log grows until the reader is done.
 
+### The programs of the relay
+
+The repository holds two programs that run the roles of a relay. They name
+the deployment with the same flags and they differ in the role they play:
+
+```bash
+cmd/backup -root /var/lib/relay/backups -token /etc/relay/token \
+    -database app.db -stream 1 -peer-id backup-1 -addr 10.0.0.5:9000
+
+cmd/slave -root /var/lib/relay/replicas -token /etc/relay/token \
+    -database app.db -stream 1 -peer-id replica-1 -addr 10.0.0.5:9000
+```
+
+`cmd/backup` is the cold backup: the business reads the file of the backup
+database while the program is paused. `cmd/slave` is the replica: the
+business reads the database of the replica while the program writes to it.
+Both of them write their status into `<root>/<database>/status.json` and
+their log into the standard error.
+
 ### Pause and resume
 
 The backup is paused before another program reads the file of the backup
@@ -259,6 +278,7 @@ The backup database of the backup side, below `backup.Config.Root`:
   backup.db       # the backup database
   backup.db.new   # the snapshot that is on its way
   state.json      # the state of the backup
+  status.json     # the status of the program
 ```
 
 The replica database of the replica side, below `slave.Config.Root`:
@@ -270,6 +290,7 @@ The replica database of the replica side, below `slave.Config.Root`:
   replica.db-shm   # the shared memory of the replica
   replica.db.new   # the snapshot that is on its way
   state.json       # the state of the replica
+  status.json      # the status of the program
 ```
 
 ## Operations and monitoring
@@ -365,6 +386,8 @@ driver in the meantime, so the frames of the write-ahead log stay in the log.
   acknowledgements, the restart and the continuity of the chain.
 - [docs/backup.md](docs/backup.md) — the backup side: the installation of a
   snapshot, the pause and the resume, the state file.
+- [docs/slave.md](docs/slave.md) — the replica side: the log of the replica,
+  the lag, the checkpoint and the state file.
 - [docs/protocol.md](docs/protocol.md) — the wire protocol: the handshake,
   the frames, the messages and the reconnection.
 - [docs/spool.md](docs/spool.md) — the durable file queue: the segment

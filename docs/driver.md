@@ -248,16 +248,29 @@ The driver relies on being the only one that touches the primary database.
 The following are outside of the contract. They are not intercepted, they
 are not detected in time and they break the continuity of the increments.
 
-### A connection of your own
+### A write connection of your own
 
-A connection to the primary database that the driver did not open is not
-managed. It has no WAL hook, it holds no invariant and the driver does not
-know about it.
+A connection to the primary database that the driver did not open and that
+writes to it is not managed. It has no WAL hook, it holds no invariant and
+the driver does not know about it.
 
 **Consequence**: the driver cannot tell that the database was checkpointed
 by that connection. The driver notices when the number of frames SQLite
 wrote back grows without the driver asking for it and stops with an error
 that names `nBackfill`. The increments that were not acknowledged are lost.
+
+Every write of the application goes through the driver: `drv.DB()` is the
+only handle that may write to the primary database.
+
+### A read-only connection of your own
+
+A connection that only reads the primary database writes nothing and it
+checkpoints nothing. It does not break the invariants of the driver: the
+frames of the log stay in the log until the driver writes them back.
+
+A reader of the primary holds the log open. The reclaim of the driver may
+not empty the log while the reader is there, and the space of the log is
+given back when the reader is gone.
 
 ### Another process on the same database file
 

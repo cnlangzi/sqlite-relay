@@ -167,6 +167,10 @@ type relay struct {
 	primary *child
 	// backup is the process of the backup side.
 	backup *child
+	// coldBackup is the process of the cold backup program.
+	coldBackup *child
+	// replica is the process of the replica program.
+	replica *child
 }
 
 // newRelay creates the work directory of a test.
@@ -199,7 +203,7 @@ func newRelay(t testing.TB) *relay {
 
 // stopAll kills the processes that are still running.
 func (r *relay) stopAll() {
-	for _, c := range []*child{r.primary, r.backup} {
+	for _, c := range []*child{r.primary, r.backup, r.coldBackup, r.replica} {
 		if c != nil {
 			c.kill()
 		}
@@ -533,6 +537,18 @@ func (c *child) crash() error {
 		return fmt.Errorf("signal the process: %w", err)
 	}
 	return c.waitFor()
+}
+
+// signal sends a signal to the process.
+//
+// The programs of the relay pause and resume the cold backup when they are
+// sent a signal.
+func (c *child) signal(sig syscall.Signal) error {
+	c.t.Helper()
+	if err := c.cmd.Process.Signal(sig); err != nil {
+		return fmt.Errorf("signal the process: %w", err)
+	}
+	return nil
 }
 
 // kill ends the process if it is still running.
