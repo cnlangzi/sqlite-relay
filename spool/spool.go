@@ -1,7 +1,7 @@
 // Package spool is a durable file queue for the increments of one database.
 //
 // The spool sits between the driver that captures the increments of a primary
-// database and the transport that carries them to a backup. It writes the
+// database and the transport that carries them to a peer. It writes the
 // increments into immutable segment files, publishes the segments that
 // passed the persistence barrier of the configured mode and holds the
 // durable capture acknowledgement, so that the driver may write the frames
@@ -89,7 +89,6 @@ const (
 	defaultSyncInterval    = time.Second
 	defaultSyncBytes       = 4 << 20
 	defaultSegmentMaxBytes = 8 << 20
-	defaultPeerID          = "backup"
 )
 
 // Config configures a Spool.
@@ -115,12 +114,9 @@ type Config struct {
 	MaxBytes int64
 	// WarnBytes is the size the spool warns about. Zero means no warning.
 	WarnBytes int64
-	// Retention is the time a segment is kept after the backup
+	// Retention is the time a segment is kept after every peer
 	// acknowledged it.
 	Retention time.Duration
-	// PeerID is the name of the peer the backup acknowledgement belongs
-	// to. The default is "backup".
-	PeerID string
 }
 
 // withDefaults returns the configuration with the defaults filled in.
@@ -133,9 +129,6 @@ func (c Config) withDefaults() Config {
 	}
 	if c.SegmentMaxBytes <= 0 {
 		c.SegmentMaxBytes = defaultSegmentMaxBytes
-	}
-	if c.PeerID == "" {
-		c.PeerID = defaultPeerID
 	}
 	return c
 }
@@ -171,6 +164,22 @@ type Tx struct {
 	CommitPages uint32
 	// Pages holds the pages the transaction changed.
 	Pages []Page
+}
+
+// PeerAck is the acknowledgement of a peer.
+//
+// The acknowledgement belongs to the generation of the chain it was made in.
+// It does not count when the chain of the spool moved on: the peer has to
+// acknowledge the new chain.
+type PeerAck struct {
+	// ID is the name of the peer.
+	ID string
+	// Seq is the highest sequence number the peer applied and persisted.
+	Seq uint64
+	// Epoch is the generation of the chain the sequence number belongs to.
+	Epoch uint64
+	// UpdatedAt is the time the acknowledgement was written.
+	UpdatedAt time.Time
 }
 
 // Ack is the durable capture acknowledgement of the spool.
@@ -213,15 +222,16 @@ type Stats struct {
 	// DurableSeq is the sequence number of the durable capture
 	// acknowledgement.
 	DurableSeq uint64
-	// BackupAckSeq is the sequence number the backup acknowledged.
-	BackupAckSeq uint64
-	// UnackedSegments is the number of the published segments the backup
-	// did not acknowledge.
+	// PeerAckSeq is the sequence number every peer acknowledged. The segments
+	// below it may be removed.
+	PeerAckSeq uint64
+	// UnackedSegments is the number of the published segments that no peer
+	// acknowledged.
 	UnackedSegments int
 	// UnackedBytes is the number of bytes those segments hold.
 	UnackedBytes int64
-	// UnackedAge is the age of the oldest segment the backup did not
-	// acknowledge.
+	// UnackedAge is the age of the oldest segment that no peer
+	// acknowledged.
 	UnackedAge time.Duration
 	// Warn reports that the spool holds more bytes than it should.
 	Warn bool
@@ -339,9 +349,6 @@ func Open(ctx context.Context, cfg Config) (*Spool, error) {
 		return nil, errors.New("spool: the database ID is empty")
 	}
 	if err := validName("the database ID", cfg.DatabaseID); err != nil {
-		return nil, err
-	}
-	if err := validName("the peer ID", cfg.PeerID); err != nil {
 		return nil, err
 	}
 	switch cfg.Mode {
@@ -736,7 +743,7 @@ func (s *Spool) Durable() (Ack, error) {
 // Segments returns the segments that are published and durable.
 //
 // A segment that waits for the barrier is not part of the list, it may not
-// be sent to the backup and it may not be acknowledged.
+// be sent to a peer and it may not be acknowledged.
 func (s *Spool) Segments() ([]SegmentRef, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -794,14 +801,20 @@ func (s *Spool) due() bool {
 	return time.Since(s.lastBarrier) >= s.cfg.SyncInterval
 }
 
-// SetBackupAck records the sequence number the backup applied.
+// SetPeerAck records the sequence number a peer applied.
 //
-// The acknowledgement may only be written after the backup applied the
+// The acknowledgement may only be written after the peer applied the
 // segments up to that sequence number and persisted the sequence number. The
 // segments that the acknowledgement covers may be removed by a garbage
 // collection.
-func (s *Spool) SetBackupAck(ctx context.Context, seq uint64) error {
+//
+// The name of the peer is the name of the file of its acknowledgement: it
+// may not hold a path separator.
+func (s *Spool) SetPeerAck(ctx context.Context, peerID string, seq uint64) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := validName("the peer ID", peerID); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -812,26 +825,40 @@ func (s *Spool) SetBackupAck(ctx context.Context, seq uint64) error {
 	if s.closed {
 		return errClosed
 	}
-	return s.writeAckState(seq)
+	return s.writeAckState(peerID, seq)
 }
 
-// BackupAck returns the sequence number the backup acknowledged.
+// PeerAckSeq returns the sequence number a peer acknowledged.
 //
-// The acknowledgement of a chain that was reset does not count, the backup
+// The acknowledgement of a chain that was reset does not count, the peer
 // has to acknowledge the new chain.
-func (s *Spool) BackupAck() (uint64, error) {
+func (s *Spool) PeerAckSeq(peerID string) (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.backupAckLocked()
+	return s.peerAckSeqLocked(peerID)
 }
 
-// GC removes the segments the backup acknowledged.
+// PeerAcks returns the acknowledgement of every peer the spool knows.
 //
-// A segment is removed when the backup acknowledged it and when it is older
+// The acknowledgements are ordered by the name of the peer. A file of the
+// peers directory whose name is not the name of a peer is not one: it is
+// left out.
+func (s *Spool) PeerAcks() ([]PeerAck, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.peerAcksLocked()
+}
+
+// GC removes the segments below the threshold.
+//
+// A segment is removed when it is below the threshold and when it is older
 // than the retention of the configuration. The capture acknowledgement never
-// removes a segment: the data of a segment that the backup did not apply is
-// still needed.
-func (s *Spool) GC(ctx context.Context) (GCResult, error) {
+// removes a segment: the data of a segment that no peer applied is still
+// needed.
+//
+// The threshold is the sequence number every peer acknowledged. The caller
+// decides which peers hold it back.
+func (s *Spool) GC(ctx context.Context, threshold uint64) (GCResult, error) {
 	if err := ctx.Err(); err != nil {
 		return GCResult{}, err
 	}
@@ -844,15 +871,11 @@ func (s *Spool) GC(ctx context.Context) (GCResult, error) {
 		return GCResult{}, errClosed
 	}
 
-	ack, err := s.backupAckLocked()
-	if err != nil {
-		return GCResult{}, err
-	}
 	now := time.Now()
 	var res GCResult
 	keep := make([]SegmentRef, 0, len(s.segs))
 	for _, seg := range s.segs {
-		if seg.SeqEnd > ack || now.Sub(seg.CreatedAt) < s.cfg.Retention {
+		if seg.SeqEnd > threshold || now.Sub(seg.CreatedAt) < s.cfg.Retention {
 			keep = append(keep, seg)
 			continue
 		}
@@ -875,7 +898,7 @@ func (s *Spool) GC(ctx context.Context) (GCResult, error) {
 //
 // The segments and the temporary files are removed, the epoch is raised, the
 // sequence numbers start over and the acknowledgements are cleared. The chain
-// that was reset is gone, the backup needs a new snapshot.
+// that was reset is gone, the peers need a new snapshot.
 func (s *Spool) Reset(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -903,8 +926,8 @@ func (s *Spool) Reset(ctx context.Context) error {
 	s.durable = Ack{}
 	s.bytesSinceBarrier = 0
 
-	if err := os.Remove(s.ackPath()); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("spool: remove the acknowledgement: %w", err)
+	if err := s.removeFiles(s.peerDir); err != nil {
+		return err
 	}
 	if s.cfg.Mode.syncs() {
 		if err := s.syncDir(s.segDir); err != nil {
@@ -955,12 +978,12 @@ func (s *Spool) Stats() Stats {
 		Broken:        s.broken,
 		BrokenReason:  s.reason,
 	}
-	if ack, err := s.backupAckLocked(); err == nil {
-		st.BackupAckSeq = ack
+	if ack, err := s.peerAckSeqAllLocked(); err == nil {
+		st.PeerAckSeq = ack
 	}
 	oldest := time.Time{}
 	for _, seg := range s.segs {
-		if seg.SeqEnd > st.BackupAckSeq {
+		if seg.SeqEnd > st.PeerAckSeq {
 			st.UnackedSegments++
 			st.UnackedBytes += seg.Bytes
 			if oldest.IsZero() || seg.CreatedAt.Before(oldest) {

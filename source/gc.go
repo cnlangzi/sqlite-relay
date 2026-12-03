@@ -2,10 +2,20 @@ package source
 
 import (
 	"context"
+	"math"
 	"time"
 )
 
-// gcLoop collects the segments the backup acknowledged.
+// releasedPeer is a peer that does not hold the threshold of the garbage
+// collection back.
+//
+// A peer is in the map of the released peers as long as it is behind.
+type releasedPeer struct {
+	// seq is the sequence number the peer had when it was released.
+	seq uint64
+}
+
+// gcLoop collects the segments every peer acknowledged.
 func (p *Peer) gcLoop(ctx context.Context) {
 	ticker := time.NewTicker(p.cfg.GCInterval)
 	defer ticker.Stop()
@@ -24,66 +34,208 @@ func (p *Peer) gcLoop(ctx context.Context) {
 	}
 }
 
-// collect writes the acknowledgement of the backup into the spool and
-// collects the segments it covers.
+// collect writes the acknowledgements of the peers into the spool and
+// collects the segments they all acknowledged.
 //
-// The acknowledgement is written before the segments are removed: a segment
+// The acknowledgements are written before the segments are removed: a segment
 // that is removed may not be sent again.
+//
+// The spool is not allowed to grow for ever: a peer that is the most behind
+// does not hold the threshold back when the spool holds more bytes than it
+// should. The peer finds the gap when it comes back and it takes a new
+// snapshot.
 func (p *Peer) collect(ctx context.Context) error {
-	ack := p.appliedSeq()
-	stored, err := p.sp.BackupAck()
-	if err != nil {
+	p.checkBaseline()
+	if err := p.storeAcks(ctx); err != nil {
 		return err
 	}
-	if stored > ack {
-		ack = stored
+	p.rejoinCaughtUp()
+	for {
+		threshold, err := p.gcThreshold()
+		if err != nil {
+			return err
+		}
+		p.mu.Lock()
+		p.threshold = threshold
+		p.mu.Unlock()
+		if _, err := p.sp.GC(ctx, threshold); err != nil {
+			return err
+		}
+		if !p.sp.Stats().Warn {
+			return nil
+		}
+		if !p.releaseLaggard() {
+			return nil
+		}
 	}
-	if ack == p.backupSeq() {
-		return nil
-	}
-	if err := p.sp.SetBackupAck(ctx, ack); err != nil {
-		return err
-	}
-	p.setBackupSeq(ack)
-	_, err = p.sp.GC(ctx)
-	return err
 }
 
-// appliedSeq returns the sequence number the backup acknowledged.
+// checkBaseline clears the demand for a new baseline when the peers applied
+// the increments of the chain of the spool.
 //
-// The protocol reports the number of the chain it serves. It is zero when
-// the chain of the spool was reset: the number of the old chain says
-// nothing about the segments of the new one and it may not be used to
-// collect them.
-func (p *Peer) appliedSeq() uint64 {
+// The chain of the spool was reset: the peers have to take a new snapshot.
+// The demand is over when they apply the increments that follow the new
+// baseline.
+func (p *Peer) checkBaseline() {
 	seq := p.proto.AppliedSeq()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if seq != p.appliedSeen {
-		p.appliedSeen = seq
-		if seq > 0 {
-			p.lastAck = time.Now()
-			// The backup applies the increments of the chain of the spool:
-			// it holds the new baseline.
-			p.snapshotRequired = false
-			p.snapshotReason = ""
+	if seq == p.appliedSeen {
+		return
+	}
+	p.appliedSeen = seq
+	if seq > 0 {
+		p.snapshotRequired = false
+		p.snapshotReason = ""
+	}
+}
+
+// storeAcks writes the acknowledgements of the peers into the spool.
+//
+// The acknowledgement of a peer is written after the peer applied and
+// persisted the segments up to that sequence number.
+func (p *Peer) storeAcks(ctx context.Context) error {
+	for _, ack := range p.proto.PeerAcks() {
+		p.mu.Lock()
+		written, ok := p.ackSeq[ack.ID]
+		p.mu.Unlock()
+		if ok && written == ack.Seq {
+			continue
+		}
+		if err := p.sp.SetPeerAck(ctx, ack.ID, ack.Seq); err != nil {
+			return err
+		}
+		p.mu.Lock()
+		p.ackSeq[ack.ID] = ack.Seq
+		p.mu.Unlock()
+	}
+	return nil
+}
+
+// gcThreshold returns the sequence number every peer that is not released
+// acknowledged.
+//
+// A peer whose acknowledgement belongs to another generation of the chain
+// counts as zero: it has to acknowledge the chain of the source again.
+//
+// The threshold never names a sequence number that no peer acknowledged: the
+// segments at the end of the chain are needed by the peers that are on the
+// line.
+func (p *Peer) gcThreshold() (uint64, error) {
+	acks, err := p.sp.PeerAcks()
+	if err != nil {
+		return 0, err
+	}
+	epoch := p.sp.Epoch()
+	min := uint64(math.MaxUint64)
+	max := uint64(0)
+	for _, a := range acks {
+		seq := effectiveSeq(a.Epoch, a.Seq, epoch)
+		if seq > max {
+			max = seq
+		}
+		if p.isReleased(a.ID) {
+			continue
+		}
+		if seq < min {
+			min = seq
 		}
 	}
-	return seq
+	if min == math.MaxUint64 {
+		// Every peer was released: the threshold is the sequence number the
+		// peers of the chain confirmed last.
+		return max, nil
+	}
+	return min, nil
 }
 
-// setBackupSeq remembers the sequence number that was written into the
-// acknowledgement of the spool.
-func (p *Peer) setBackupSeq(seq uint64) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.backupAckSeq = seq
+// effectiveSeq returns the sequence number a peer acknowledged.
+//
+// The acknowledgement of a peer that belongs to another generation of the
+// chain counts as zero.
+func effectiveSeq(ackEpoch, ackSeq, epoch uint64) uint64 {
+	if ackEpoch != epoch {
+		return 0
+	}
+	return ackSeq
 }
 
-// backupSeq returns the sequence number that was written into the
-// acknowledgement of the spool.
-func (p *Peer) backupSeq() uint64 {
+// releaseLaggard releases the peer that is the most behind.
+//
+// The peer does not hold the threshold back any more: the segments it did
+// not apply may be collected. The report tells whether a peer was released.
+func (p *Peer) releaseLaggard() bool {
+	acks, err := p.sp.PeerAcks()
+	if err != nil {
+		return false
+	}
+	epoch := p.sp.Epoch()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.backupAckSeq
+	max := uint64(0)
+	for _, a := range acks {
+		if seq := effectiveSeq(a.Epoch, a.Seq, epoch); seq > max {
+			max = seq
+		}
+	}
+	var laggard string
+	lag := uint64(math.MaxUint64)
+	for _, a := range acks {
+		if _, ok := p.released[a.ID]; ok {
+			continue
+		}
+		seq := effectiveSeq(a.Epoch, a.Seq, epoch)
+		// A peer that is not behind any other peer does not hold the
+		// threshold back: it is not released.
+		if seq >= max {
+			continue
+		}
+		if seq < lag {
+			lag = seq
+			laggard = a.ID
+		}
+	}
+	if laggard == "" {
+		return false
+	}
+	p.released[laggard] = releasedPeer{seq: lag}
+	return true
+}
+
+// rejoinCaughtUp releases the hold of the peers that caught up.
+//
+// A peer that was released and that acknowledged the sequence number of the
+// chain again holds the threshold back.
+func (p *Peer) rejoinCaughtUp() {
+	acks, err := p.sp.PeerAcks()
+	if err != nil {
+		return
+	}
+	epoch := p.sp.Epoch()
+	max := uint64(0)
+	for _, a := range acks {
+		if seq := effectiveSeq(a.Epoch, a.Seq, epoch); seq > max {
+			max = seq
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, a := range acks {
+		rel, ok := p.released[a.ID]
+		if !ok {
+			continue
+		}
+		seq := effectiveSeq(a.Epoch, a.Seq, epoch)
+		if seq > rel.seq && seq >= max {
+			delete(p.released, a.ID)
+		}
+	}
+}
+
+// isReleased reports whether the peer does not hold the threshold back.
+func (p *Peer) isReleased(peerID string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, ok := p.released[peerID]
+	return ok
 }

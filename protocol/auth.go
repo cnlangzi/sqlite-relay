@@ -11,8 +11,11 @@ import (
 )
 
 // The labels that separate the two challenges of the handshake.
+//
+// The literals are part of the bytes the message authentication code covers:
+// they do not change with the name of the peer.
 const (
-	backupHelloLabel = "backup-hello"
+	peerHelloLabel   = "backup-hello"
 	sourceHelloLabel = "source-hello"
 )
 
@@ -35,11 +38,11 @@ func LoadToken(path string) ([]byte, error) {
 
 // clientMAC computes the message authentication code of a hello.
 //
-// The code covers the label of the challenge, the nonce of the backup and
+// The code covers the label of the challenge, the nonce of the peer and
 // the bytes of the hello that come before the code itself.
 func clientMAC(token []byte, nonce [nonceSize]byte, prefix []byte) [macSize]byte {
 	h := hmac.New(sha256.New, token)
-	h.Write([]byte(backupHelloLabel))
+	h.Write([]byte(peerHelloLabel))
 	h.Write(nonce[:])
 	h.Write(prefix)
 	var mac [macSize]byte
@@ -49,7 +52,7 @@ func clientMAC(token []byte, nonce [nonceSize]byte, prefix []byte) [macSize]byte
 
 // serverMAC computes the message authentication code of a hello answer.
 //
-// The code covers the label of the challenge, the nonce of the backup, the
+// The code covers the label of the challenge, the nonce of the peer, the
 // nonce of the source and the bytes of the answer that come before the code
 // itself.
 func serverMAC(token []byte, clientNonce, serverNonce [nonceSize]byte, prefix []byte) [macSize]byte {

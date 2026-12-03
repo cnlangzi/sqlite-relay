@@ -1,7 +1,7 @@
 # Spool
 
 The spool is the durable queue between the driver that captures the increments
-of a primary database and the transport that carries them to a backup. It
+of a primary database and the transport that carries them to a peer. It
 writes the increments into immutable segment files, publishes the segments
 that passed the persistence barrier and holds the durable capture
 acknowledgement, so that the driver may write the frames of the write-ahead
@@ -24,7 +24,7 @@ to be merged and it runs the barrier when it wants them to be durable.
   tmp/%016d.tmp              # the segments that wait for the barrier
   state/stream.json          # the identity of the database, the epoch, the next seq
   state/capture.json         # the durable capture acknowledgement: seq and WAL position
-  peers/<peer-id>.ack        # the acknowledgement of the backup: seq and epoch
+  peers/<peer-id>.ack        # the acknowledgement of a peer: seq and epoch
 ```
 
 The directory of a database is `<Root>/<DatabaseID>`. The name of the
@@ -67,7 +67,7 @@ database after the commit is kept per transaction, a segment may hold a
 transaction that shrinks the database and one that grows it again.
 
 The package `segment` reads and writes the format. The transport and the
-backup read the segments with it.
+peers read the segments with it.
 
 ## The modes
 
@@ -98,7 +98,7 @@ publishes them as one batch: every file of the batch is synced, the files are
 renamed into `segments/` and the directory is synced once. The capture
 acknowledgement only moves after the whole batch passed the barrier. A
 segment that was written but not published is not visible to the transport
-and may not be acknowledged by the backup.
+and may not be acknowledged by a peer.
 
 The consumer runs the barrier when it wants the increments to be durable.
 `Pending` reports when the thresholds of the configuration say that the
@@ -177,14 +177,14 @@ There are two acknowledgements:
   says that the increments up to a sequence number are on the disk and that
   the driver may write the frames of the log back. It is derived from the
   segments and never from a file.
-- The **backup acknowledgement** says that the backup applied the segments up
-  to a sequence number and persisted that number. It is the only thing that
-  lets the source side remove a segment. It is written to
-  `peers/<peer-id>.ack`.
+- The **peer acknowledgement** says that a peer applied the segments up to a
+  sequence number and persisted that number. It is the only thing that lets
+  the source side remove a segment. Every peer has an acknowledgement of its
+  own and it is written to `peers/<peer-id>.ack`.
 
-A backup acknowledgement that goes back costs a repeated transmission and
-nothing else. The source side never removes a segment the backup did not
-acknowledge.
+A peer acknowledgement that goes back costs a repeated transmission and
+nothing else. The source side never removes a segment that no peer
+acknowledged.
 
 ## The recovery
 
@@ -224,24 +224,33 @@ used to look at the state and to reset the chain.
 
 ## The garbage collection
 
-`GC` removes the segments the backup acknowledged:
+`GC` removes the segments below the threshold:
 
 - the sequence number of the last transaction of the segment is at or below
-  the backup acknowledgement, and
+  the threshold, and
 - the segment is at least `Retention` old. The age of a segment is counted
   from the creation time in its header.
 
-The capture acknowledgement never removes a segment. The data of a segment
-the backup did not apply is still needed.
+The threshold is the sequence number every peer acknowledged. The caller hands
+it to `GC`: the collection itself does not know the peers. The source side
+takes the lowest acknowledgement of the peers it knows, so that a segment that
+one peer did not apply stays on the disk.
 
-A backup that is paused or that lost the network stops the acknowledgement.
-The segments that are not acknowledged stay on the disk and the spool runs
-into its limit. That is the price of not losing an increment.
+The capture acknowledgement never removes a segment. The data of a segment
+that no peer applied is still needed.
+
+A peer that is paused or that lost the network stops its acknowledgement. The
+segments that are not acknowledged stay on the disk and the spool runs into
+its limit. That is the price of not losing an increment. When the spool holds
+more bytes than `WarnBytes`, the source side lets the peer that is the most
+behind go: the peer does not hold the threshold back any more and the
+segments it did not apply are collected. The peer does not lose anything: it
+finds the gap when it comes back and it takes a new snapshot.
 
 `Reset` empties the spool: it removes the segments and the temporary files,
 raises the epoch, starts the sequence numbers over and clears the
-acknowledgements. The chain that was reset is gone, the backup needs a new
-snapshot.
+acknowledgements of the peers. The chain that was reset is gone, the peers
+need a new snapshot.
 
 `Reset` is also the way out of a broken chain: the spool that comes with the
 error of `Open` may be reset, the epoch of the broken chain is raised above
@@ -250,7 +259,7 @@ it and the spool is usable again.
 A collection that removed every segment takes the durable acknowledgement with
 it: the segments are the truth and there is none of them left, so the
 acknowledgement starts at zero again after a restart. The increments of the
-segments that were collected are applied by the backup and are not captured
+segments that were collected are applied by the peers and are not captured
 again.
 
 ## The capacity and the monitoring
@@ -273,9 +282,9 @@ on its own is written into a segment of its own, so that it cannot block the
 queue.
 
 `Stats` reports the mode, the epoch, the number of the published segments,
-the number of bytes on the disk, the durable sequence number, the backup
-acknowledgement, the number and the size of the segments the backup did not
-acknowledge, the age of the oldest of them, the warning, the bytes that are
+the number of bytes on the disk, the durable sequence number, the peer
+acknowledgement, the number and the size of the segments that no peer
+acknowledged, the age of the oldest of them, the warning, the bytes that are
 left on the file system and whether the chain is broken.
 
 `Pending` reports the segments that wait for the barrier, their size, the
@@ -289,12 +298,6 @@ The high water mark of the write-ahead log is not part of the spool. It comes
 from the statistics of the driver.
 
 ## Not supported
-
-### More than one peer
-
-The directory of the spool holds the acknowledgement of one peer. The
-acknowledgements of several peers are not merged, and the garbage collection
-does not wait for all of them.
 
 ### A segment that is changed after it was published
 
@@ -318,7 +321,7 @@ any barrier.
 
 The spool holds the pages of the increments. It does not hold the database
 file, it does not apply anything and it does not know what the pages mean.
-The backup applies the segments itself.
+The peers apply the segments themselves.
 
 ## Benchmarks
 

@@ -1,0 +1,288 @@
+package source
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/cnlangzi/sqlite-relay/protocol"
+	"github.com/cnlangzi/sqlite-relay/segment"
+)
+
+// peerSink is the sink of a peer that connects to the runtime.
+//
+// The sink applies the transactions up to its limit and fails the ones that
+// come after it. A peer whose sink fails does not move: it stays behind the
+// other peers.
+type peerSink struct {
+	mu      sync.Mutex
+	applied uint64
+	epoch   uint64
+	// limit is the highest sequence number the sink applies. A limit of
+	// zero fails every transaction.
+	limit uint64
+}
+
+// Apply applies a transaction of the chain.
+func (s *peerSink) Apply(ctx context.Context, tx segment.Tx) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if tx.Seq > s.limit {
+		return errors.New("the sink does not accept the transaction")
+	}
+	s.applied = tx.Seq
+	return nil
+}
+
+// AppliedSeq returns the sequence number the sink applied.
+func (s *peerSink) AppliedSeq(ctx context.Context) (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.applied, nil
+}
+
+// Epoch returns the generation of the chain the sink is part of.
+func (s *peerSink) Epoch() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.epoch
+}
+
+// startTestPeer opens a peer that connects to the runtime.
+//
+// The returned channel holds the error the peer ended with.
+func startTestPeer(t *testing.T, cfg Config, peerID string, sink protocol.SegmentSink, addr string) <-chan error {
+	t.Helper()
+	pcfg := cfg.Protocol
+	pcfg.PeerID = peerID
+	p, err := protocol.NewPeer(pcfg, sink)
+	if err != nil {
+		t.Fatalf("NewPeer: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	errCh := make(chan error, 1)
+	go func() { errCh <- p.Run(ctx, addr) }()
+	return errCh
+}
+
+// peerOf returns the state of a peer in the statistics of the runtime.
+func peerOf(st Stats, id string) (PeerStat, bool) {
+	for _, peer := range st.Peers {
+		if peer.ID == id {
+			return peer, true
+		}
+	}
+	return PeerStat{}, false
+}
+
+// TestTheRuntimeServesSeveralPeers checks that the runtime serves the peers
+// that connect at the same time and that it keeps the acknowledgement of
+// every peer apart.
+func TestTheRuntimeServesSeveralPeers(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+	insert(t, d, "a")
+	insert(t, d, "b")
+
+	src, addr := startPeerAt(t, cfg)
+	first := &peerSink{limit: math.MaxUint64}
+	second := &peerSink{limit: math.MaxUint64}
+	startTestPeer(t, cfg, "peer-1", first, addr)
+	startTestPeer(t, cfg, "peer-2", second, addr)
+
+	// The peers applied the increments of the chain.
+	if !waitFor(t, func() bool {
+		st := src.Stats()
+		return len(st.Peers) == 2 && st.PeerSeq == st.CapturedSeq && st.CapturedSeq > 0
+	}) {
+		t.Fatalf("the peers applied %+v, want every peer at the captured sequence number", src.Stats().Peers)
+	}
+
+	// The acknowledgement of every peer is in the file of the peer.
+	peers := filepath.Join(dir, "spool", testDatabaseID, "peers")
+	for _, id := range []string{"peer-1", "peer-2"} {
+		if _, err := os.Stat(filepath.Join(peers, id+".ack")); err != nil {
+			t.Errorf("the acknowledgement of %s is missing: %v", id, err)
+		}
+	}
+}
+
+// TestTheStatsShowThePeers checks that the statistics of the runtime name
+// every peer and tell how far each of them is.
+func TestTheStatsShowThePeers(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+	insert(t, d, "a")
+	insert(t, d, "b")
+
+	src, addr := startPeerAt(t, cfg)
+	first := &peerSink{limit: math.MaxUint64}
+	second := &peerSink{limit: 1}
+	startTestPeer(t, cfg, "peer-1", first, addr)
+	startTestPeer(t, cfg, "peer-2", second, addr)
+
+	if !waitFor(t, func() bool {
+		st := src.Stats()
+		one, ok1 := peerOf(st, "peer-1")
+		_, ok2 := peerOf(st, "peer-2")
+		return ok1 && ok2 && st.CapturedSeq > 0 && one.AppliedSeq == st.CapturedSeq
+	}) {
+		t.Fatalf("the statistics do not name the peers: %+v", src.Stats().Peers)
+	}
+
+	st := src.Stats()
+	if len(st.Peers) != 2 {
+		t.Fatalf("the statistics name %d peers, want 2", len(st.Peers))
+	}
+	// The peer that applies everything is at the end of the chain, the
+	// other one is behind.
+	one, _ := peerOf(st, "peer-1")
+	two, _ := peerOf(st, "peer-2")
+	if one.AppliedSeq != st.CapturedSeq {
+		t.Errorf("the first peer applied %d transactions, want %d", one.AppliedSeq, st.CapturedSeq)
+	}
+	if two.AppliedSeq >= one.AppliedSeq {
+		t.Errorf("the second peer applied %d transactions, want less than %d", two.AppliedSeq, one.AppliedSeq)
+	}
+	if one.LastAck.IsZero() || two.LastAck.IsZero() {
+		t.Errorf("the statistics hold no time of the last acknowledgement: %+v", st.Peers)
+	}
+	if one.LagSeq != 0 {
+		t.Errorf("the first peer lags %d transactions, want 0", one.LagSeq)
+	}
+	if two.LagSeq != st.CapturedSeq-two.AppliedSeq {
+		t.Errorf("the second peer lags %d transactions, want %d", two.LagSeq, st.CapturedSeq-two.AppliedSeq)
+	}
+}
+
+// TestTheRuntimeReleasesThePeerThatIsBehind checks that the runtime lets a
+// peer that is behind go when the spool grows too large and that the peer
+// has to take a new baseline when it comes back.
+func TestTheRuntimeReleasesThePeerThatIsBehind(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	// The spool warns about every byte it holds.
+	cfg.Spool.WarnBytes = 1
+	// Every transaction is a segment of its own: the collection may remove
+	// the segments one by one.
+	cfg.Spool.SegmentMaxBytes = 1
+	// The peer that comes back opens the connection again right away.
+	cfg.Protocol.BackoffMin = 50 * time.Millisecond
+	cfg.Protocol.BackoffMax = 100 * time.Millisecond
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+	for i := range 4 {
+		insert(t, d, fmt.Sprintf("row-%d", i))
+	}
+
+	src, addr := startPeerAt(t, cfg)
+	// The first peer applies the first segment and fails on the next one.
+	first := &peerSink{limit: 1}
+	// The second peer applies nothing.
+	second := &peerSink{}
+	startTestPeer(t, cfg, "peer-1", first, addr)
+	errCh := startTestPeer(t, cfg, "peer-2", second, addr)
+
+	// The peer that is behind does not hold the segments of the spool for
+	// ever: it is released.
+	if !waitFor(t, func() bool {
+		peer, ok := peerOf(src.Stats(), "peer-2")
+		return ok && peer.Released
+	}) {
+		t.Fatalf("the runtime did not release the peer that was behind: %+v", src.Stats().Peers)
+	}
+	// The peer that keeps up is not released.
+	if peer, ok := peerOf(src.Stats(), "peer-1"); ok && peer.Released {
+		t.Errorf("the runtime released the peer that kept up: %+v", peer)
+	}
+
+	// The peer that was released missed the segments of the chain: it gets
+	// a new baseline when it comes back.
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, protocol.ErrResyncRequired) {
+			t.Fatalf("the peer ended with %v, want %v", err, protocol.ErrResyncRequired)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the peer did not get a new baseline")
+	}
+}
+
+// TestTheRuntimeKeepsTheAcknowledgementsOfThePeersAfterARestart checks that
+// the acknowledgements of the peers are read back when the runtime starts
+// again.
+func TestTheRuntimeKeepsTheAcknowledgementsOfThePeersAfterARestart(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+	insert(t, d, "a")
+
+	src, addr := startPeerAt(t, cfg)
+	startTestPeer(t, cfg, "peer-1", &peerSink{limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool { return src.Stats().PeerSeq > 0 }) {
+		t.Fatalf("the peer did not acknowledge the chain: %+v", src.Stats().Peers)
+	}
+	// The runtime stops: the acknowledgement of the peer is on the disk and
+	// nothing writes it any more.
+	src.Close()
+
+	path := filepath.Join(dir, "spool", testDatabaseID, "peers", "peer-1.ack")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read the acknowledgement: %v", err)
+	}
+	var before struct {
+		Seq uint64 `json:"seq"`
+	}
+	if err := json.Unmarshal(b, &before); err != nil {
+		t.Fatalf("the acknowledgement is not a complete file: %v", err)
+	}
+	if before.Seq == 0 {
+		t.Fatal("the acknowledgement of the peer is empty")
+	}
+
+	// The runtime starts again on the same spool.
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	again, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { again.Close() })
+
+	acks, err := again.sp.PeerAcks()
+	if err != nil {
+		t.Fatalf("PeerAcks: %v", err)
+	}
+	if len(acks) != 1 || acks[0].ID != "peer-1" || acks[0].Seq != before.Seq {
+		t.Errorf("the acknowledgements are %+v, want peer-1 at %d", acks, before.Seq)
+	}
+	st := again.Stats()
+	if st.PeerSeq != before.Seq {
+		t.Errorf("the threshold is %d after the restart, want %d", st.PeerSeq, before.Seq)
+	}
+	peer, ok := peerOf(st, "peer-1")
+	if !ok {
+		t.Fatalf("the statistics do not name the peer: %+v", st.Peers)
+	}
+	if peer.AppliedSeq != before.Seq {
+		t.Errorf("the peer applied %d transactions after the restart, want %d", peer.AppliedSeq, before.Seq)
+	}
+}

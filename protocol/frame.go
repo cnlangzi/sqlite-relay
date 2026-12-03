@@ -25,13 +25,13 @@ type MessageType uint8
 
 // The messages of the protocol.
 const (
-	// MsgHello opens a connection. The backup sends it.
+	// MsgHello opens a connection. The peer sends it.
 	MsgHello MessageType = 1
 	// MsgHelloAck answers a hello. The source sends it.
 	MsgHelloAck MessageType = 2
 	// MsgBatch carries the segments the source pushes.
 	MsgBatch MessageType = 3
-	// MsgAck carries the sequence number the backup applied.
+	// MsgAck carries the sequence number the peer applied.
 	MsgAck MessageType = 4
 	// MsgHeartbeat keeps a connection alive.
 	MsgHeartbeat MessageType = 5

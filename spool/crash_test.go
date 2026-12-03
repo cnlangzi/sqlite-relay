@@ -122,23 +122,23 @@ func TestCrashDuringTheAckUpdateLeavesABrokenAckFile(t *testing.T) {
 	cfg := Config{Root: root, DatabaseID: "app.db", Mode: ModeFull}
 	s := newTestSpool(t, cfg)
 	fillSpool(t, s, 2)
-	if err := s.SetBackupAck(context.Background(), 2); err != nil {
-		t.Fatalf("SetBackupAck: %v", err)
+	if err := s.SetPeerAck(context.Background(), "peer-1", 2); err != nil {
+		t.Fatalf("SetPeerAck: %v", err)
 	}
 
-	path := filepath.Join(root, "app.db", "peers", "backup.ack")
+	path := filepath.Join(root, "app.db", "peers", "peer-1.ack")
 	if err := os.WriteFile(path, []byte(`{"seq": 2, "epo`), 0o644); err != nil {
 		t.Fatalf("write the acknowledgement: %v", err)
 	}
 	s2 := reopen(t, s, cfg)
-	ack, err := s2.BackupAck()
+	ack, err := s2.PeerAckSeq("peer-1")
 	if err != nil {
-		t.Fatalf("BackupAck: %v", err)
+		t.Fatalf("PeerAckSeq: %v", err)
 	}
 	if ack != 0 {
 		t.Errorf("the acknowledgement is %d, want 0", ack)
 	}
-	res, err := s2.GC(context.Background())
+	res, err := s2.GC(context.Background(), ack)
 	if err != nil {
 		t.Fatalf("GC: %v", err)
 	}

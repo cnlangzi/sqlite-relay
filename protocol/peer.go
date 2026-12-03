@@ -14,12 +14,12 @@ import (
 	"github.com/cnlangzi/sqlite-relay/segment"
 )
 
-// Backup dials the source and applies the segments it pushes.
+// Peer dials the source and applies the segments it pushes.
 //
-// The backup starts the connection, because the durable applied sequence and
+// The peer starts the connection, because the durable applied sequence and
 // the pause live on its side. A connection that breaks is opened again with
 // a growing delay until it succeeds.
-type Backup struct {
+type Peer struct {
 	cfg  Config
 	sink SegmentSink
 
@@ -28,13 +28,13 @@ type Backup struct {
 	snapSink SnapshotSink
 
 	mu       sync.Mutex
-	sess     *backupSession
+	sess     *peerSession
 	paused   bool
 	pauseAck bool
 	pauseSeq uint64
 	lastErr  error
 
-	// attempts counts the connections the backup opened.
+	// attempts counts the connections the peer opened.
 	attempts uint64
 	// corruptSegments counts the segments that did not hold what they
 	// said.
@@ -43,14 +43,14 @@ type Backup struct {
 	// sourceEpoch is the generation of the chain the source is part of.
 	sourceEpoch uint64
 
-	// lastAck is the time of the last acknowledgement the backup sent.
+	// lastAck is the time of the last acknowledgement the peer sent.
 	lastAck time.Time
 
 	pauseMu sync.Mutex
 }
 
-// NewBackup creates a backup that applies the segments of the source.
-func NewBackup(cfg Config, sink SegmentSink) (*Backup, error) {
+// NewPeer creates a peer that applies the segments of the source.
+func NewPeer(cfg Config, sink SegmentSink) (*Peer, error) {
 	cfg = cfg.withDefaults()
 	if err := cfg.validate(); err != nil {
 		return nil, err
@@ -58,7 +58,7 @@ func NewBackup(cfg Config, sink SegmentSink) (*Backup, error) {
 	if sink == nil {
 		return nil, errors.New("protocol: the segment sink is nil")
 	}
-	b := &Backup{cfg: cfg, sink: sink}
+	b := &Peer{cfg: cfg, sink: sink}
 	if s, ok := sink.(SnapshotSink); ok {
 		b.snapSink = s
 	}
@@ -68,10 +68,10 @@ func NewBackup(cfg Config, sink SegmentSink) (*Backup, error) {
 // Run dials the source and applies the segments it pushes until the context
 // is done.
 //
-// The backup opens the connection again when it breaks. The delay grows
+// The peer opens the connection again when it breaks. The delay grows
 // with every attempt and is capped at the maximum of the configuration. A
 // connection that needs a new snapshot ends the run with ErrResyncRequired.
-func (b *Backup) Run(ctx context.Context, addr string) error {
+func (b *Peer) Run(ctx context.Context, addr string) error {
 	attempt := 0
 	for {
 		if err := ctx.Err(); err != nil {
@@ -104,60 +104,60 @@ func (b *Backup) Run(ctx context.Context, addr string) error {
 
 // Epoch returns the generation of the chain the source is part of.
 //
-// It is zero when the source did not tell the epoch yet. The backup belongs
+// It is zero when the source did not tell the epoch yet. The peer belongs
 // to the epoch of the applied sequence of its sink, the caller keeps both
 // together.
-func (b *Backup) Epoch() uint64 {
+func (b *Peer) Epoch() uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.sourceEpoch
 }
 
 // setSourceEpoch records the generation of the chain the source is part of.
-func (b *Backup) setSourceEpoch(epoch uint64) {
+func (b *Peer) setSourceEpoch(epoch uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.sourceEpoch = epoch
 }
 
 // setLastAck records the time of the last acknowledgement.
-func (b *Backup) setLastAck(t time.Time) {
+func (b *Peer) setLastAck(t time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.lastAck = t
 }
 
 // LastError returns the error the last connection ended with.
-func (b *Backup) LastError() error {
+func (b *Peer) LastError() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.lastErr
 }
 
-// LastAck returns the time of the last acknowledgement the backup sent.
+// LastAck returns the time of the last acknowledgement the peer sent.
 //
-// It is the time the source received the last sequence number of the backup.
-func (b *Backup) LastAck() time.Time {
+// It is the time the source received the last sequence number of the peer.
+func (b *Peer) LastAck() time.Time {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.lastAck
 }
 
-// Connected reports whether the backup is on the line with the source.
+// Connected reports whether the peer is on the line with the source.
 //
-// The backup is connected while its session runs: the handshake is over and
+// The peer is connected while its session runs: the handshake is over and
 // the source pushes the segments of the chain.
-func (b *Backup) Connected() bool {
+func (b *Peer) Connected() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.sess != nil
 }
 
-// Attempts returns the number of the connections the backup opened.
+// Attempts returns the number of the connections the peer opened.
 //
 // Every dial is an attempt, a connection that fails the handshake as well.
 // The count starts over with every run of the process.
-func (b *Backup) Attempts() uint64 {
+func (b *Peer) Attempts() uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.attempts
@@ -167,40 +167,40 @@ func (b *Backup) Attempts() uint64 {
 // they said.
 //
 // A segment that does not hold its content ends the session: the chain of
-// the segments is not continuous any more and the backup needs a new
+// the segments is not continuous any more and the peer needs a new
 // baseline.
-func (b *Backup) CorruptSegments() uint64 {
+func (b *Peer) CorruptSegments() uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.corruptSegments
 }
 
-// noteAttempt counts a connection the backup opened.
-func (b *Backup) noteAttempt() {
+// noteAttempt counts a connection the peer opened.
+func (b *Peer) noteAttempt() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.attempts++
 }
 
 // noteCorruptSegment counts a segment that did not hold what it said.
-func (b *Backup) noteCorruptSegment() {
+func (b *Peer) noteCorruptSegment() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.corruptSegments++
 }
 
-// isPaused reports whether the backup is paused.
-func (b *Backup) isPaused() bool {
+// isPaused reports whether the peer is paused.
+func (b *Peer) isPaused() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.paused
 }
 
-// needsSnapshot reports whether the backup asks for a snapshot.
+// needsSnapshot reports whether the peer asks for a snapshot.
 //
-// A backup without a baseline asks for one, the source sends it instead of
+// A peer without a baseline asks for one, the source sends it instead of
 // the segments of the chain.
-func (b *Backup) needsSnapshot() bool {
+func (b *Peer) needsSnapshot() bool {
 	return b.snapSink != nil && b.snapSink.NeedsSnapshot()
 }
 
@@ -208,17 +208,17 @@ func (b *Backup) needsSnapshot() bool {
 //
 // The call waits for the answer of the source. A pause that is already
 // running returns without an error. A pause that is asked for while the
-// backup is not connected is remembered, the source is paused again as soon
+// peer is not connected is remembered, the source is paused again as soon
 // as the connection is open.
 //
-// The backup stops applying the segments it receives as soon as the pause is
+// The peer stops applying the segments it receives as soon as the pause is
 // asked for: the segments that arrive while the pause runs are skipped and
 // the source sends them again after the resume.
 //
-// A pause that the source does not answer leaves the backup paused. The
-// segments that were skipped are sent again after the resume, the backup
+// A pause that the source does not answer leaves the peer paused. The
+// segments that were skipped are sent again after the resume, the peer
 // does not lose them.
-func (b *Backup) Pause(ctx context.Context, appliedSeq uint64) error {
+func (b *Peer) Pause(ctx context.Context, appliedSeq uint64) error {
 	b.pauseMu.Lock()
 	defer b.pauseMu.Unlock()
 	b.mu.Lock()
@@ -244,10 +244,10 @@ func (b *Backup) Pause(ctx context.Context, appliedSeq uint64) error {
 
 // Resume tells the source to push segments again.
 //
-// The source continues after the sequence number the backup names. A resume
-// that is asked for while the backup is not connected clears the pause, the
+// The source continues after the sequence number the peer names. A resume
+// that is asked for while the peer is not connected clears the pause, the
 // source pushes again with the connection that is opened next.
-func (b *Backup) Resume(ctx context.Context, appliedSeq uint64) error {
+func (b *Peer) Resume(ctx context.Context, appliedSeq uint64) error {
 	b.pauseMu.Lock()
 	defer b.pauseMu.Unlock()
 	b.mu.Lock()
@@ -265,13 +265,13 @@ func (b *Backup) Resume(ctx context.Context, appliedSeq uint64) error {
 // runSession opens a connection and runs the session on it.
 //
 // It reports whether the handshake succeeded.
-func (b *Backup) runSession(ctx context.Context, addr string) (bool, error) {
+func (b *Peer) runSession(ctx context.Context, addr string) (bool, error) {
 	b.noteAttempt()
 	c, err := net.Dial("tcp", addr)
 	if err != nil {
 		return false, err
 	}
-	sess := &backupSession{
+	sess := &peerSession{
 		b:        b,
 		conn:     newConn(c, b.cfg.MaxFrameBytes, b.cfg.IdleTimeout),
 		pausedCh: make(chan Paused, 1),
@@ -309,7 +309,7 @@ func (b *Backup) runSession(ctx context.Context, addr string) (bool, error) {
 	}()
 
 	// The source is paused again when the connection was opened while the
-	// backup was paused.
+	// peer was paused.
 	sess.b.mu.Lock()
 	paused := sess.b.paused
 	pauseSeq := sess.b.pauseSeq
@@ -332,7 +332,7 @@ func (b *Backup) runSession(ctx context.Context, addr string) (bool, error) {
 //
 // The pause stays: the source is paused again as soon as the connection is
 // open again.
-func (b *Backup) clearSession(sess *backupSession) {
+func (b *Peer) clearSession(sess *peerSession) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.sess == sess {
@@ -340,9 +340,9 @@ func (b *Backup) clearSession(sess *backupSession) {
 	}
 }
 
-// backupSession is the session of one connection of the backup.
-type backupSession struct {
-	b    *Backup
+// peerSession is the session of one connection of the peer.
+type peerSession struct {
+	b    *Peer
 	conn *conn
 
 	mu      sync.Mutex
@@ -365,9 +365,9 @@ type backupSession struct {
 	done     chan struct{}
 }
 
-// handshake sends the hello of the backup and reads the answer of the
+// handshake sends the hello of the peer and reads the answer of the
 // source.
-func (sess *backupSession) handshake(ctx context.Context) error {
+func (sess *peerSession) handshake(ctx context.Context) error {
 	applied, err := sess.b.sink.AppliedSeq(ctx)
 	if err != nil {
 		return err
@@ -386,7 +386,7 @@ func (sess *backupSession) handshake(ctx context.Context) error {
 		StreamID:        sess.b.cfg.StreamID,
 		Epoch:           sess.b.sink.Epoch(),
 		NeedsSnapshot:   sess.b.needsSnapshot(),
-		BackupID:        sess.b.cfg.BackupID,
+		PeerID:          sess.b.cfg.PeerID,
 		AppliedSeq:      applied,
 		Nonce:           nonce,
 	}
@@ -421,7 +421,7 @@ func (sess *backupSession) handshake(ctx context.Context) error {
 		return errors.New("protocol: the token does not match")
 	}
 	if ack.ResumeSeq != hello.AppliedSeq {
-		return fmt.Errorf("protocol: the source continues after %d, the backup applied %d", ack.ResumeSeq, hello.AppliedSeq)
+		return fmt.Errorf("protocol: the source continues after %d, the peer applied %d", ack.ResumeSeq, hello.AppliedSeq)
 	}
 	sess.mu.Lock()
 	sess.applied = applied
@@ -435,7 +435,7 @@ func (sess *backupSession) handshake(ctx context.Context) error {
 }
 
 // finish records the error the session ended with and closes the connection.
-func (sess *backupSession) finish(err error) {
+func (sess *peerSession) finish(err error) {
 	if err == nil {
 		err = errSessionEnded
 	}
@@ -461,7 +461,7 @@ func (sess *backupSession) finish(err error) {
 }
 
 // errLocked returns the error the session ended with.
-func (sess *backupSession) errLocked() error {
+func (sess *peerSession) errLocked() error {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 	if sess.resync != nil {
@@ -474,7 +474,7 @@ func (sess *backupSession) errLocked() error {
 }
 
 // readLoop reads the messages of the source.
-func (sess *backupSession) readLoop(ctx context.Context) error {
+func (sess *peerSession) readLoop(ctx context.Context) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -489,7 +489,7 @@ func (sess *backupSession) readLoop(ctx context.Context) error {
 		switch t {
 		case MsgBatch:
 			if sess.b.isPaused() {
-				// The backup is paused, the segments that arrive are
+				// The peer is paused, the segments that arrive are
 				// skipped. The source sends them again after the resume.
 				continue
 			}
@@ -543,7 +543,7 @@ func (sess *backupSession) readLoop(ctx context.Context) error {
 
 // heartbeatLoop keeps the connection alive and holds the window of the
 // source.
-func (sess *backupSession) heartbeatLoop(ctx context.Context) error {
+func (sess *peerSession) heartbeatLoop(ctx context.Context) error {
 	ticker := time.NewTicker(sess.b.cfg.HeartbeatInterval)
 	defer ticker.Stop()
 	for {
@@ -567,9 +567,9 @@ func (sess *backupSession) heartbeatLoop(ctx context.Context) error {
 //
 // The manifest of the snapshot names the sequence number the snapshot is
 // bound to and the size of its file. The bytes of the file follow in parts.
-func (sess *backupSession) beginSnapshot(ctx context.Context, meta SnapshotMeta) error {
+func (sess *peerSession) beginSnapshot(ctx context.Context, meta SnapshotMeta) error {
 	if sess.b.snapSink == nil {
-		return fmt.Errorf("%w: the backup does not take a snapshot", ErrInvalidMessage)
+		return fmt.Errorf("%w: the peer does not take a snapshot", ErrInvalidMessage)
 	}
 	w, err := sess.b.snapSink.BeginSnapshot(ctx, meta)
 	if err != nil {
@@ -586,9 +586,9 @@ func (sess *backupSession) beginSnapshot(ctx context.Context, meta SnapshotMeta)
 // writeSnapshotData writes a part of the file of the snapshot.
 //
 // The snapshot is installed when the last byte of the file arrived. The
-// backup acknowledges the baseline sequence of the snapshot, the source
+// peer acknowledges the baseline sequence of the snapshot, the source
 // continues with the transactions that follow it.
-func (sess *backupSession) writeSnapshotData(ctx context.Context, data []byte) error {
+func (sess *peerSession) writeSnapshotData(ctx context.Context, data []byte) error {
 	sess.mu.Lock()
 	w := sess.snapWriter
 	sess.mu.Unlock()
@@ -621,10 +621,10 @@ func (sess *backupSession) writeSnapshotData(ctx context.Context, data []byte) e
 // applyBatch applies the segments of a batch.
 //
 // Every segment is acknowledged when it is applied. A segment that was
-// applied already is acknowledged again without being applied. The backup
+// applied already is acknowledged again without being applied. The peer
 // stops at the segment it is paused at: the segments that follow it are
 // sent again after the resume.
-func (sess *backupSession) applyBatch(ctx context.Context, b Batch) error {
+func (sess *peerSession) applyBatch(ctx context.Context, b Batch) error {
 	for _, raw := range b.Segments {
 		if sess.b.isPaused() {
 			return nil
@@ -643,13 +643,13 @@ func (sess *backupSession) applyBatch(ctx context.Context, b Batch) error {
 		}
 		if seg.Header.Epoch != sess.epochLocked() {
 			sess.sendResync(ResyncEpochMismatch, seg.Header.Epoch, seg.Header.SeqStart)
-			return fmt.Errorf("%w: the epoch of the segment is %d, the epoch of the backup is %d", ErrResyncRequired, seg.Header.Epoch, sess.epochLocked())
+			return fmt.Errorf("%w: the epoch of the segment is %d, the epoch of the peer is %d", ErrResyncRequired, seg.Header.Epoch, sess.epochLocked())
 		}
 		applied, err := sess.applySegment(ctx, seg)
 		if err != nil {
 			return err
 		}
-		// The transactions of the segment are durable before the backup
+		// The transactions of the segment are durable before the peer
 		// acknowledges them: the acknowledgement means that the sequence
 		// number it names is persisted.
 		if f, ok := sess.b.sink.(Flusher); ok {
@@ -670,11 +670,11 @@ func (sess *backupSession) applyBatch(ctx context.Context, b Batch) error {
 //
 // The transactions up to the applied sequence are skipped, a segment that was
 // applied already is not applied again.
-func (sess *backupSession) applySegment(ctx context.Context, seg *segment.Segment) (uint64, error) {
+func (sess *peerSession) applySegment(ctx context.Context, seg *segment.Segment) (uint64, error) {
 	applied := sess.appliedLocked()
 	if seg.Header.SeqStart > applied+1 {
 		sess.sendResync(ResyncGap, seg.Header.Epoch, seg.Header.SeqStart)
-		return applied, fmt.Errorf("%w: the segment starts at %d, the backup applied %d", ErrResyncRequired, seg.Header.SeqStart, applied)
+		return applied, fmt.Errorf("%w: the segment starts at %d, the peer applied %d", ErrResyncRequired, seg.Header.SeqStart, applied)
 	}
 	for _, tx := range seg.Txs {
 		if tx.Seq <= applied {
@@ -695,22 +695,22 @@ func (sess *backupSession) applySegment(ctx context.Context, seg *segment.Segmen
 	return applied, nil
 }
 
-// appliedLocked returns the sequence number the backup applied.
-func (sess *backupSession) appliedLocked() uint64 {
+// appliedLocked returns the sequence number the peer applied.
+func (sess *peerSession) appliedLocked() uint64 {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 	return sess.applied
 }
 
-// epochLocked returns the generation of the chain the backup is part of.
-func (sess *backupSession) epochLocked() uint64 {
+// epochLocked returns the generation of the chain the peer is part of.
+func (sess *peerSession) epochLocked() uint64 {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 	return sess.epoch
 }
 
 // pause asks the source to stop pushing and waits for its answer.
-func (sess *backupSession) pause(ctx context.Context, appliedSeq uint64) error {
+func (sess *peerSession) pause(ctx context.Context, appliedSeq uint64) error {
 	if err := sess.conn.writeMessage(Pause{AppliedSeq: appliedSeq}); err != nil {
 		return err
 	}
@@ -725,14 +725,14 @@ func (sess *backupSession) pause(ctx context.Context, appliedSeq uint64) error {
 }
 
 // sendResync tells the source that a new snapshot is needed.
-func (sess *backupSession) sendResync(reason ResyncReason, epoch, seq uint64) {
+func (sess *peerSession) sendResync(reason ResyncReason, epoch, seq uint64) {
 	_ = sess.conn.writeMessage(ResyncRequired{Reason: reason, Epoch: epoch, Seq: seq})
 }
 
 // backoffDelay returns the delay before the next connection attempt.
 //
 // The delay doubles with every attempt and is capped at max. The jitter
-// keeps the backups of a deployment from reconnecting at the same time.
+// keeps the peers of a deployment from reconnecting at the same time.
 func backoffDelay(min, max time.Duration, attempt int) time.Duration {
 	d := min
 	for i := 0; i < attempt && d < max; i++ {

@@ -1,14 +1,16 @@
 # SQLite Relay
 
-SQLite Relay keeps a second copy of a live SQLite database in sync. The primary side reads the committed transactions out of the write-ahead log of the primary database, writes them into a durable spool as a chain of immutable segments and pushes the segments to the backup side, which applies the pages of the increments into a plain SQLite file that is a copy of the primary database. The repository ships Go packages and one example program, `examples/relay`, that runs both sides of a relay in one process. There is no relay binary to install: an application embeds the packages and owns the process, the listener and the deployment.
+SQLite Relay keeps a second copy of a live SQLite database in sync. The primary side reads the committed transactions out of the write-ahead log of the primary database, writes them into a durable spool as a chain of immutable segments and pushes the segments to the peers, which apply the pages of the increments into a plain SQLite file that is a copy of the primary database. The repository ships Go packages and one example program, `examples/relay`, that runs both sides of a relay in one process. There is no relay binary to install: an application embeds the packages and owns the process, the listener and the deployment.
 
-The two sides share one chain of segments. The chain carries an **epoch** (its generation) and **sequence numbers** (the counter of the transactions of the chain). The driver turns the committed transactions of the log into **increments**, the **spool** stores them in **segments**, and the protocol server of the primary side pushes the segments to the backup side.
+The two sides share one chain of segments. The chain carries an **epoch** (its generation) and **sequence numbers** (the counter of the transactions of the chain). The driver turns the committed transactions of the log into **increments**, the **spool** stores them in **segments**, and the protocol server of the primary side pushes the segments to the peers.
+
+A **peer** is a remote end that consumes the chain. It may be a cold backup or a read-only replica. The primary side serves every peer that connects, each peer has an acknowledgement of its own and a segment is collected when every peer acknowledged it.
 
 ```mermaid
 flowchart LR
   P[primary db] -->|WAL| D[driver]
   D -->|increments| S[spool: segments]
-  S -->|segments over the protocol| B[backup]
+  S -->|segments over the protocol| B[peer]
   B -->|pages of the increments| C[backup.db]
 ```
 
@@ -35,7 +37,7 @@ flowchart LR
   same file or a connection of your own breaks the continuity of the
   increments, and the relay cannot tell the transactions of the two apart.
 - **Not a replication mechanism with consensus.** The protocol serves one
-  source and one backup, the shared token of the deployment is the only
+  source and its peers, the shared token of the deployment is the only
   credential, and there is no quorum, no leader election and no resolution
   of a conflict.
 - **Not a live-queryable replica.** The relay writes the file of the backup
@@ -164,7 +166,7 @@ peer, err := backup.Open(ctx, backup.Config{
         TokenFile:  "/etc/relay/token",
         DatabaseID: "app.db",
         StreamID:   1,
-        BackupID:   "backup-1",
+        PeerID:     "peer-1",
     },
 })
 if err != nil {
@@ -203,7 +205,7 @@ The spool of the primary side, below `spool.Config.Root`:
   tmp/%016d.tmp              # the segments that wait for the barrier
   state/stream.json          # the identity of the database, the epoch, the next seq
   state/capture.json         # the durable capture acknowledgement: seq and WAL position
-  peers/<peer-id>.ack        # the acknowledgement of the backup: seq and epoch
+  peers/<peer-id>.ack        # the acknowledgement of a peer: seq and epoch
 ```
 
 The backup database of the backup side, below `backup.Config.Root`:
@@ -219,13 +221,15 @@ The backup database of the backup side, below `backup.Config.Root`:
 
 | Source | Counter | Meaning |
 |---|---|---|
-| `source.Peer.Stats()` | `LagSeq` | the sequence numbers the backup did not acknowledge yet |
-| `source.Peer.Stats()` | `Lag` | the time since the last acknowledgement of the backup |
+| `source.Peer.Stats()` | `PeerSeq` | the highest sequence number every peer acknowledged |
+| `source.Peer.Stats()` | `LagSeq` | the sequence numbers the peers did not acknowledge yet |
+| `source.Peer.Stats()` | `Lag` | the time since the last acknowledgement of the peer that is the most behind |
+| `source.Peer.Stats()` | `Peers` | the state of every peer: the sequence number it applied, the time of its last acknowledgement and whether it was released |
 | `source.Peer.Stats()` | `SpoolFull` | the spool reached its limit and the capture stands still |
-| `source.Peer.Stats()` | `SnapshotRequired` | the chain is broken and the backup needs a new baseline |
+| `source.Peer.Stats()` | `SnapshotRequired` | the chain is broken and the peers need a new baseline |
 | `source.Peer.Stats()` | `SnapshotReason` | why the chain is broken |
-| `source.Peer.Stats()` | `Resyncs` | the resyncs the source asked the backup for |
-| `source.Peer.Stats()` | `Connected` | a backup is on the line |
+| `source.Peer.Stats()` | `Resyncs` | the resyncs the source asked the peers for |
+| `source.Peer.Stats()` | `Connected` | a peer is on the line |
 | `source.Peer.Stats()` | `LastError` | the description of the last failure |
 | `backup.Peer.Stats()` | `Attempts` | the connections opened since the backup started |
 | `backup.Peer.Stats()` | `ApplyErrors` | the transactions that could not be applied |
@@ -233,15 +237,15 @@ The backup database of the backup side, below `backup.Config.Root`:
 | `backup.Peer.Stats()` | `SnapshotRequired` | the number of the times the backup asked for a snapshot |
 | `backup.Peer.Stats()` | `LastError` | the description of the last failure |
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `Bytes` | the bytes the spool holds on the disk |
-| `source.Peer.Stats().Spool` (`spool.Stats`) | `UnackedBytes` | the bytes of the published segments the backup did not acknowledge |
-| `source.Peer.Stats().Spool` (`spool.Stats`) | `UnackedAge` | the age of the oldest segment the backup did not acknowledge |
+| `source.Peer.Stats().Spool` (`spool.Stats`) | `UnackedBytes` | the bytes of the published segments that no peer acknowledged |
+| `source.Peer.Stats().Spool` (`spool.Stats`) | `UnackedAge` | the age of the oldest segment that no peer acknowledged |
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `Warn` | the spool holds more bytes than it should |
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `DiskFreeBytes` | the bytes left on the file system of the spool |
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `Broken` | the chain of the segments has a hole |
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `BrokenReason` | why the chain of the segments is broken |
 
-The spool of the primary side grows while the backup is offline: the source
-keeps the segments the backup did not acknowledge. `spool.Config.MaxBytes` is
+The spool of the primary side grows while a peer is offline: the source
+keeps the segments that peer did not acknowledge. `spool.Config.MaxBytes` is
 the brake: the spool refuses the transactions that do not fit into it.
 `spool.Config.WarnBytes` is the line the spool warns about, and
 `spool.Stats.Warn` reports that the spool is over it.
@@ -259,7 +263,7 @@ driver in the meantime, so the frames of the write-ahead log stay in the log.
    were written back without its acknowledgement: the increments that follow
    are not trustworthy and the consumer needs a new snapshot. A second
    process on the same file commits transactions the driver cannot tell
-   apart from its own, so the capture is not complete and the backup misses
+   apart from its own, so the capture is not complete and the peers miss
    them. A `PRAGMA wal_autocheckpoint` on a managed connection replaces the
    WAL hook of that connection: the driver puts the hook back, but the frames
    that were written back in the meantime are gone from the log.
@@ -267,28 +271,25 @@ driver in the meantime, so the frames of the write-ahead log stay in the log.
    closed.** The chain of the segments has to cover the primary database when
    the runtime closes. A transaction that is committed afterwards is not in
    the chain, the write-ahead log that holds it is reset when the driver
-   closes and the runtime cannot see it: the backup needs a new baseline.
-3. **One backup per database.** The protocol serves one backup at a time and
-   the distribution of the segments of the chain among several backups is not
-   part of the protocol.
-4. **Pause the backup before another program reads the backup database.** The
+   closes and the runtime cannot see it: the peers need a new baseline.
+3. **Pause the backup before another program reads the backup database.** The
    relay writes the file of the backup database while the backup is in sync,
    so a reader that opens it in that moment can see a torn page.
-5. **Do not write to the backup database.** A write of the business is not
+4. **Do not write to the backup database.** A write of the business is not
    part of the chain and it is lost with the next snapshot. A business that
    needs to write takes a copy of the file and works on the copy.
-6. **The backup keeps no history.** The backup does not keep the old
+5. **The backup keeps no history.** The backup does not keep the old
    versions of the backup database: a snapshot replaces it and the old one is
    gone.
-7. **The connection is not encrypted.** The handshake proves the shared
+6. **The connection is not encrypted.** The handshake proves the shared
    token of the deployment with HMAC-SHA256; there is no TLS and there is no
    certificate. An application that needs an encrypted connection wraps the
    listener it hands to `peer.Run`.
-8. **The primary database has to be a file on disk in WAL mode.** A database
+7. **The primary database has to be a file on disk in WAL mode.** A database
    that lives in memory has no WAL and cannot be captured.
-9. **The consuming program needs the `replace` of the fork.** See
+8. **The consuming program needs the `replace` of the fork.** See
    [Installation](#installation). Without it the program does not compile.
-10. **The tested platform is Linux/amd64 with SQLite 3.54.1**, the version
+9. **The tested platform is Linux/amd64 with SQLite 3.54.1**, the version
     `mattn/go-sqlite3` v1.14.53 carries. The library carries no tagged
     release, so its API is not frozen.
 

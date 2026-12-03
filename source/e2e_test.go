@@ -26,7 +26,7 @@ func startBackup(t *testing.T, root string, cfg Config, addr string) *backup.Pee
 			TokenFile:  cfg.Protocol.TokenFile,
 			DatabaseID: cfg.Protocol.DatabaseID,
 			StreamID:   cfg.Protocol.StreamID,
-			BackupID:   "backup-1",
+			PeerID:     "peer-1",
 		},
 	})
 	if err != nil {
@@ -107,8 +107,8 @@ func TestTheRelayMovesTheIncrementsToTheBackup(t *testing.T) {
 
 	// The backup acknowledges the increments and the source collects the
 	// segments.
-	if !waitFor(t, func() bool { return src.Stats().BackupSeq == src.Stats().CapturedSeq }) {
-		t.Errorf("the backup acknowledged %d transactions, the source captured %d", src.Stats().BackupSeq, src.Stats().CapturedSeq)
+	if !waitFor(t, func() bool { return src.Stats().PeerSeq == src.Stats().CapturedSeq }) {
+		t.Errorf("the peers acknowledged %d transactions, the source captured %d", src.Stats().PeerSeq, src.Stats().CapturedSeq)
 	}
 	st := src.Stats()
 	if st.LagSeq != 0 {
@@ -144,8 +144,8 @@ func TestTheRelayCapturesWithoutABackup(t *testing.T) {
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq >= 10 }) {
 		t.Fatalf("the runtime captured %d transactions, want 10", p.Stats().CapturedSeq)
 	}
-	if st := p.Stats(); st.BackupSeq != 0 {
-		t.Errorf("the backup acknowledged %d transactions, want 0", st.BackupSeq)
+	if st := p.Stats(); st.PeerSeq != 0 {
+		t.Errorf("the peers acknowledged %d transactions, want 0", st.PeerSeq)
 	}
 	if st := p.Stats(); st.LagSeq != st.CapturedSeq {
 		t.Errorf("the source lags %d transactions, want %d", st.LagSeq, st.CapturedSeq)

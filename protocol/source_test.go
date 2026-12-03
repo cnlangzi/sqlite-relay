@@ -28,10 +28,10 @@ func TestSourceRejectsBadHandshake(t *testing.T) {
 			code: CodeAuth,
 		},
 		{
-			name: "a backup that is not allowed",
+			name: "a peer that is not allowed",
 			hello: func(t *testing.T, cfg Config) Hello {
 				h := testHello(t, cfg, testToken)
-				h.BackupID = "backup-2"
+				h.PeerID = "peer-2"
 				return signHello(h, testToken)
 			},
 			code: CodeIdentity,
@@ -67,7 +67,7 @@ func TestSourceRejectsBadHandshake(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			cfg := testConfig(t)
-			cfg.AllowedBackups = []string{cfg.BackupID}
+			cfg.AllowedPeers = []string{cfg.PeerID}
 			src := &fakeSource{}
 			addr, _, _ := startSource(t, cfg, src)
 
@@ -90,7 +90,7 @@ func TestSourceRejectsBadHandshake(t *testing.T) {
 			types := []MessageType{typ}
 			types = append(types, cl.readUntilClose()...)
 			if slices.Contains(types, MsgBatch) {
-				t.Error("the source pushed a segment to a backup that did not prove itself")
+				t.Error("the source pushed a segment to a peer that did not prove itself")
 			}
 		})
 	}
@@ -190,7 +190,7 @@ func TestSourceRemembersTheErrorOfTheLastConnection(t *testing.T) {
 	}
 }
 
-func TestSourceRemembersTheResyncOfTheBackup(t *testing.T) {
+func TestSourceRemembersTheResyncOfThePeer(t *testing.T) {
 	cfg := testConfig(t)
 	src := &fakeSource{}
 	addr, source, _ := startSource(t, cfg, src)
@@ -248,7 +248,7 @@ func TestSourceResyncsOnEpochMismatch(t *testing.T) {
 	if m.Reason != ResyncEpochMismatch {
 		t.Errorf("the reason is %s, want the epoch mismatch", m.Reason)
 	}
-	// The source keeps serving: the backup asks for a snapshot in the hello
+	// The source keeps serving: the peer asks for a snapshot in the hello
 	// of its next connection.
 	if !waitFor(t, 5*time.Second, func() bool { return source.LastError() != nil }) {
 		t.Fatal("the source did not remember the resync")
@@ -278,7 +278,7 @@ func TestSourceResyncsOnGap(t *testing.T) {
 	if m.Reason != ResyncGap {
 		t.Errorf("the reason is %s, want the gap", m.Reason)
 	}
-	// The source keeps serving: the backup asks for a snapshot in the hello
+	// The source keeps serving: the peer asks for a snapshot in the hello
 	// of its next connection.
 	if !waitFor(t, 5*time.Second, func() bool { return source.LastError() != nil }) {
 		t.Fatal("the source did not remember the resync")
@@ -399,7 +399,7 @@ func resumeAfterAppliedSequence(t *testing.T) {
 		t.Fatalf("the batch holds %d segments, want 2", len(batch.Segments))
 	}
 
-	// The backup applied the first segment and asks the source to continue
+	// The peer applied the first segment and asks the source to continue
 	// after it.
 	cl.write(Ack{AppliedSeq: 3})
 	cl.write(Resume{AppliedSeq: 3})
@@ -502,7 +502,7 @@ func TestSourceReadsEverySegmentOnce(t *testing.T) {
 	src := &fakeSource{}
 	sink := &fakeSink{}
 	addr, _, _ := startSource(t, cfg, src)
-	startBackup(t, cfg, sink, addr)
+	startPeer(t, cfg, sink, addr)
 
 	// The segments are small, so that every segment is a batch of its
 	// own.
@@ -607,13 +607,13 @@ func TestSourceKeepsTheResyncOverTheTransportError(t *testing.T) {
 		done: make(chan struct{}),
 	}
 	sess.finish(io.EOF)
-	sess.finish(fmt.Errorf("%w: the backup asks for a new snapshot", ErrResyncRequired))
+	sess.finish(fmt.Errorf("%w: the peer asks for a new snapshot", ErrResyncRequired))
 	if !errors.Is(sess.errLocked(), ErrResyncRequired) {
 		t.Errorf("the session ended with %v, want %v", sess.errLocked(), ErrResyncRequired)
 	}
 }
 
-func TestSourceClampsTheWindowOfTheBackup(t *testing.T) {
+func TestSourceClampsTheWindowOfThePeer(t *testing.T) {
 	sess := &sourceSession{src: &Source{}}
 	sess.onFlowControl(FlowControl{MaxUnackedBytes: math.MaxUint64})
 	if sess.limit <= 0 {
@@ -796,15 +796,133 @@ func TestPackBatch(t *testing.T) {
 	}
 }
 
+// TestTheSourceServesSeveralPeers checks that the source serves the peers
+// that connect at the same time and that it keeps the acknowledgement of
+// every peer apart.
+//
+// A peer that does not acknowledge holds its own window back and not the
+// window of the other peers.
+func TestTheSourceServesSeveralPeers(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.HeartbeatInterval = 10 * time.Second
+	seg1 := Segment{SeqStart: 1, SeqEnd: 1, Bytes: testSegment(t, cfg.DatabaseID, 0, 1, 1)}
+	src := &fakeSource{}
+	src.add(seg1)
+	// The window holds one segment: a peer that does not acknowledge waits
+	// for the answer of the source.
+	cfg.MaxUnackedBytes = int64(len(seg1.Bytes))
+	addr, source, _ := startSource(t, cfg, src)
+
+	first := dialClient(t, addr)
+	first.write(testHello(t, cfg, testToken))
+	second := dialClient(t, addr)
+	second.write(testHelloOf(t, cfg, "peer-2", testToken))
+
+	for _, cl := range []*testClient{first, second} {
+		typ, _, err := cl.read()
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if typ != MsgHelloAck {
+			t.Fatalf("the first message is %s, want HELLO_ACK", typ)
+		}
+		typ, payload, err := cl.read()
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if typ != MsgBatch {
+			t.Fatalf("the message is %s, want BATCH", typ)
+		}
+		batch, err := decodeBatch(payload)
+		if err != nil {
+			t.Fatalf("decodeBatch: %v", err)
+		}
+		if len(batch.Segments) != 1 {
+			t.Fatalf("the batch holds %d segments, want 1", len(batch.Segments))
+		}
+	}
+
+	// The first peer acknowledges and gets the next segment while the
+	// second one did not acknowledge yet.
+	seg2 := Segment{SeqStart: 2, SeqEnd: 2, Bytes: testSegment(t, cfg.DatabaseID, 0, 2, 1)}
+	src.add(seg2)
+	first.write(Ack{AppliedSeq: 1})
+	typ, payload, err := first.read()
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if typ != MsgBatch {
+		t.Fatalf("the message is %s, want BATCH", typ)
+	}
+	batch, err := decodeBatch(payload)
+	if err != nil {
+		t.Fatalf("decodeBatch: %v", err)
+	}
+	if len(batch.Segments) != 1 {
+		t.Fatalf("the batch holds %d segments, want 1", len(batch.Segments))
+	}
+
+	// The second peer waits: its window is full.
+	if _, _, err := second.readWithin(300 * time.Millisecond); err == nil {
+		t.Fatal("the source sent a segment to a peer that did not acknowledge")
+	}
+
+	// The acknowledgement of every peer is its own.
+	second.write(Ack{AppliedSeq: 1})
+	if !waitFor(t, 5*time.Second, func() bool { return source.AppliedSeq() == 1 }) {
+		t.Fatalf("the source knows the sequence number %d, want 1", source.AppliedSeq())
+	}
+	seqs := source.PeerSeqs()
+	if len(seqs) != 2 {
+		t.Fatalf("the source knows %d peers, want 2", len(seqs))
+	}
+	if seqs[cfg.PeerID] != 1 || seqs["peer-2"] != 1 {
+		t.Errorf("the acknowledgements are %v, want 1 for every peer", seqs)
+	}
+	acks := source.PeerAcks()
+	if len(acks) != 2 {
+		t.Fatalf("the source knows %d acknowledgements, want 2", len(acks))
+	}
+	for _, ack := range acks {
+		if ack.Seq != 1 {
+			t.Errorf("the acknowledgement of %s holds the sequence number %d, want 1", ack.ID, ack.Seq)
+		}
+		if ack.UpdatedAt.IsZero() {
+			t.Errorf("the acknowledgement of %s holds no time", ack.ID)
+		}
+	}
+}
+
+// TestTheSourceIgnoresTheAppliedSequenceOfAPeerThatAsksForASnapshot checks
+// that a peer that asks for a snapshot does not count the sequence number it
+// names: it belongs to the chain the peer came from.
+func TestTheSourceIgnoresTheAppliedSequenceOfAPeerThatAsksForASnapshot(t *testing.T) {
+	cfg := testConfig(t)
+	src := &fakeSource{}
+	addr, source, _ := startSource(t, cfg, src)
+
+	cl := dialClient(t, addr)
+	h := testHello(t, cfg, testToken)
+	h.NeedsSnapshot = true
+	h.AppliedSeq = 42
+	cl.write(signHello(h, testToken))
+	if _, _, err := cl.read(); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if got := source.AppliedSeq(); got != 0 {
+		t.Errorf("the source knows the sequence number %d, want 0", got)
+	}
+}
+
 // TestTheSourceCountsItsSessions checks that the source tells whether a
-// backup is on the line and how many sessions it accepted.
+// peer is on the line and how many sessions it accepted.
 func TestTheSourceCountsItsSessions(t *testing.T) {
 	cfg := testConfig(t)
 	src := &fakeSource{}
 	addr, source, _ := startSource(t, cfg, src)
 
 	if source.Connected() {
-		t.Error("the source is connected before a backup showed up")
+		t.Error("the source is connected before a peer showed up")
 	}
 	if source.Sessions() != 0 {
 		t.Errorf("the source accepted %d sessions, want 0", source.Sessions())
@@ -816,19 +934,19 @@ func TestTheSourceCountsItsSessions(t *testing.T) {
 		t.Fatalf("read: %v", err)
 	}
 	if !waitFor(t, 5*time.Second, func() bool { return source.Connected() }) {
-		t.Fatal("the source does not see the backup")
+		t.Fatal("the source does not see the peer")
 	}
 	if source.Sessions() != 1 {
 		t.Errorf("the source accepted %d sessions, want 1", source.Sessions())
 	}
 
-	// The backup goes away.
+	// The peer goes away.
 	cl.conn.Close()
 	if !waitFor(t, 5*time.Second, func() bool { return !source.Connected() }) {
-		t.Fatal("the source still sees the backup")
+		t.Fatal("the source still sees the peer")
 	}
 
-	// A backup that comes back is another session.
+	// A peer that comes back is another session.
 	cl2 := dialClient(t, addr)
 	cl2.write(testHello(t, cfg, testToken))
 	if _, _, err := cl2.read(); err != nil {
@@ -840,7 +958,7 @@ func TestTheSourceCountsItsSessions(t *testing.T) {
 }
 
 // TestTheSourceCountsItsResyncs checks that the source counts the resyncs
-// it asked the backup for.
+// it asked the peer for.
 func TestTheSourceCountsItsResyncs(t *testing.T) {
 	cfg := testConfig(t)
 	src := &fakeSource{}

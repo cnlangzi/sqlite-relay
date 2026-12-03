@@ -100,7 +100,7 @@ func TestSpoolSourcePushesTheSegmentsOfTheSpool(t *testing.T) {
 	src := NewSpoolSource(sp)
 	sink := &fakeSink{}
 	addr, source, _ := startSource(t, cfg, src)
-	startBackup(t, cfg, sink, addr)
+	startPeer(t, cfg, sink, addr)
 
 	if !waitFor(t, 5*time.Second, func() bool { return len(sink.seqs()) == 3 }) {
 		t.Fatalf("the sink applied %v, want three transactions", sink.seqs())

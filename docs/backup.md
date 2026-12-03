@@ -74,7 +74,7 @@ time of the write.
 
 The epoch of the backup and the applied sequence belong together: they are
 the two halves of the position of the backup in the chain of the source. The
-source refuses a backup that belongs to another generation of the chain, and
+source refuses a peer that belongs to another generation of the chain, and
 the backup asks for a new snapshot when the chain of the source is not
 continuous any more.
 
@@ -319,11 +319,6 @@ snapshot. A business that writes takes a copy of the file.
 The relay writes the file of the backup database while the backup is in sync.
 A business that reads the file at the same time sees a torn page. The backup
 has to be paused before the business reads it.
-
-### More than one backup per database
-
-The protocol serves one backup at a time. The distribution of the segments of
-the chain among several backups is not part of the protocol.
 
 ### The versions of the backup database
 

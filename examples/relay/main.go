@@ -42,8 +42,8 @@ const (
 	databaseID = "app.db"
 	// streamID is the number of the stream of the relay.
 	streamID = 1
-	// backupID is the name of the backup of the relay.
-	backupID = "backup-1"
+	// peerID is the name of the peer of the relay.
+	peerID = "peer-1"
 	// token is the shared token of the two sides of the relay.
 	token = "the shared token of the example"
 )
@@ -150,7 +150,7 @@ func run() error {
 			TokenFile:  tokenFile,
 			DatabaseID: databaseID,
 			StreamID:   streamID,
-			BackupID:   backupID,
+			PeerID:     peerID,
 		},
 	})
 	if err != nil {

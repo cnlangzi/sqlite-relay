@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"bytes"
+	"encoding/binary"
 	"reflect"
 	"testing"
 	"time"
@@ -14,7 +15,7 @@ func TestHelloRoundTrip(t *testing.T) {
 		StreamID:        3,
 		Epoch:           7,
 		NeedsSnapshot:   true,
-		BackupID:        "backup-1",
+		PeerID:          "peer-1",
 		AppliedSeq:      42,
 		Nonce:           [32]byte{9: 1, 31: 2},
 		MAC:             [32]byte{5: 3},
@@ -38,8 +39,8 @@ func TestHelloRoundTrip(t *testing.T) {
 	if !got.NeedsSnapshot {
 		t.Error("the hello does not ask for a snapshot")
 	}
-	if got.BackupID != m.BackupID {
-		t.Errorf("the backup ID is %q, want %q", got.BackupID, m.BackupID)
+	if got.PeerID != m.PeerID {
+		t.Errorf("the peer ID is %q, want %q", got.PeerID, m.PeerID)
 	}
 	if got.AppliedSeq != m.AppliedSeq {
 		t.Errorf("the applied sequence is %d, want %d", got.AppliedSeq, m.AppliedSeq)
@@ -52,10 +53,37 @@ func TestHelloRoundTrip(t *testing.T) {
 	}
 }
 
-func TestHelloRejectsLongBackupID(t *testing.T) {
-	m := Hello{BackupID: string(bytes.Repeat([]byte("b"), MaxBackupIDLen+1))}
+// TestTheHelloKeepsItsLayout checks that the rename of the peer did not
+// change the bytes of the hello: the peer ID is still a string with a length
+// at the same place and the version of the protocol did not move.
+func TestTheHelloKeepsItsLayout(t *testing.T) {
+	m := Hello{
+		ProtocolVersion: ProtocolVersion,
+		DatabaseID:      [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		StreamID:        3,
+		Epoch:           7,
+		NeedsSnapshot:   true,
+		PeerID:          "peer-1",
+		AppliedSeq:      42,
+	}
+	b := m.encode()
+	// The fields before the peer ID hold 4 + 16 + 8 + 8 + 1 bytes.
+	off := 4 + databaseIDSize + 8 + 8 + 1
+	if got := binary.BigEndian.Uint16(b[off : off+2]); got != uint16(len(m.PeerID)) {
+		t.Errorf("the length of the peer ID is %d, want %d", got, len(m.PeerID))
+	}
+	if got := string(b[off+2 : off+2+len(m.PeerID)]); got != m.PeerID {
+		t.Errorf("the peer ID is %q, want %q", got, m.PeerID)
+	}
+	if ProtocolVersion != 2 {
+		t.Errorf("the protocol version is %d, want 2", ProtocolVersion)
+	}
+}
+
+func TestHelloRejectsLongPeerID(t *testing.T) {
+	m := Hello{PeerID: string(bytes.Repeat([]byte("b"), MaxPeerIDLen+1))}
 	if _, err := decodeHello(m.encode()); err == nil {
-		t.Fatal("the hello with a long backup ID was accepted")
+		t.Fatal("the hello with a long peer ID was accepted")
 	}
 }
 
@@ -346,7 +374,7 @@ func helloMessage() Hello {
 		DatabaseID:      [16]byte{1},
 		StreamID:        2,
 		Epoch:           3,
-		BackupID:        "backup",
+		PeerID:          "peer",
 		AppliedSeq:      4,
 		Nonce:           [32]byte{5},
 		MAC:             [32]byte{6},
