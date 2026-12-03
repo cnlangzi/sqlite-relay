@@ -1,6 +1,16 @@
 package wal
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"errors"
+)
+
+// The rules a frame has to follow to continue a WAL.
+var (
+	errSaltMismatch     = errors.New("salt mismatch")
+	errPageNumberZero   = errors.New("page number 0")
+	errChecksumMismatch = errors.New("checksum mismatch")
+)
 
 // Frame is a single WAL frame: a 24 byte header followed by one page image.
 type Frame struct {
@@ -37,4 +47,26 @@ func parseFrameHeader(b []byte) Frame {
 		Checksum1:   binary.BigEndian.Uint32(b[16:20]),
 		Checksum2:   binary.BigEndian.Uint32(b[20:24]),
 	}
+}
+
+// checkFrame parses the frame header and reports whether the frame continues
+// the WAL of the header.
+//
+// The head is the frame header, the data its page image. The chain of the
+// checksum ends with the frame when it is valid, otherwise it stays where it
+// was. The error names the rule the frame breaks.
+func checkFrame(hdr Header, order wordOrder, seed Checksum, head, data []byte) (Frame, Checksum, error) {
+	f := parseFrameHeader(head)
+	if f.Salt1 != hdr.Salt1 || f.Salt2 != hdr.Salt2 {
+		return f, seed, errSaltMismatch
+	}
+	if f.Pgno == 0 {
+		return f, seed, errPageNumberZero
+	}
+	sum := seed.update(order, head[:8])
+	sum = sum.update(order, data)
+	if sum.S1 != f.Checksum1 || sum.S2 != f.Checksum2 {
+		return f, seed, errChecksumMismatch
+	}
+	return f, sum, nil
 }

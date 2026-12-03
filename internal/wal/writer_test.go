@@ -200,6 +200,76 @@ func TestWriterRejectsAPageImageOfTheWrongSize(t *testing.T) {
 	}
 }
 
+// TestWriterStopsAfterAFailedWrite checks that a writer whose write failed
+// does not write the frames that would sit behind the frame that failed.
+func TestWriterStopsAfterAFailedWrite(t *testing.T) {
+	bw := &brokenWriter{}
+	w, err := NewWriter(bw, testPageSize)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	if err := w.WriteFrame(1, pageImage('a'), 0); err == nil {
+		t.Fatal("WriteFrame did not report the failure of the write")
+	}
+	written := bw.written
+	err = w.WriteFrame(2, pageImage('b'), 2)
+	if err == nil {
+		t.Fatal("the writer wrote a frame after a failed write")
+	}
+	if bw.written != written {
+		t.Errorf("the writer wrote %d bytes after a failed write, want 0", bw.written-written)
+	}
+	if err := w.Close(); err == nil {
+		t.Fatal("Close did not report the failure of the write")
+	}
+}
+
+// TestOpenWriterReportsAFailedRead checks that a WAL that cannot be read is
+// not continued: the frames that follow the failure are not lost.
+func TestOpenWriterReportsAFailedRead(t *testing.T) {
+	var buf bytes.Buffer
+	w, err := NewWriter(&buf, testPageSize)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	if err := w.WriteFrame(1, pageImage('a'), 2); err != nil {
+		t.Fatalf("WriteFrame: %v", err)
+	}
+	reader := &brokenReader{wal: buf.Bytes()}
+	_, err = OpenWriter(reader, &buf, int64(buf.Len()), testPageSize)
+	if err == nil {
+		t.Fatal("OpenWriter continued a WAL that cannot be read")
+	}
+}
+
+// brokenWriter lets the header through and fails the first frame.
+type brokenWriter struct {
+	writes  int
+	written int
+}
+
+func (w *brokenWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.writes == 2 {
+		w.written += 10
+		return 10, errors.New("the disk is full")
+	}
+	w.written += len(p)
+	return len(p), nil
+}
+
+// brokenReader reads the header of a WAL and fails on the frames.
+type brokenReader struct {
+	wal []byte
+}
+
+func (r *brokenReader) ReadAt(p []byte, off int64) (int, error) {
+	if off == 0 {
+		return copy(p, r.wal), nil
+	}
+	return 0, errors.New("the disk is gone")
+}
+
 // TestWriterRejectsAnInvalidPageSize checks that no header is written for a
 // page size SQLite does not accept.
 func TestWriterRejectsAnInvalidPageSize(t *testing.T) {

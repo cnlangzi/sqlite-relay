@@ -195,13 +195,6 @@ func (r *Reader) nextFrame() (*Frame, error) {
 		}
 		return nil, err
 	}
-	f := parseFrameHeader(head[:])
-	if f.Salt1 != r.hdr.Salt1 || f.Salt2 != r.hdr.Salt2 {
-		return nil, fmt.Errorf("%w: salt mismatch at frame %d", ErrInvalidFrame, r.next)
-	}
-	if f.Pgno == 0 {
-		return nil, fmt.Errorf("%w: page number 0 at frame %d", ErrInvalidFrame, r.next)
-	}
 	data := make([]byte, r.hdr.PageSize)
 	if _, err := io.ReadFull(r.file, data); err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
@@ -209,10 +202,9 @@ func (r *Reader) nextFrame() (*Frame, error) {
 		}
 		return nil, err
 	}
-	sum := r.seed.update(r.order, head[:8])
-	sum = sum.update(r.order, data)
-	if sum.S1 != f.Checksum1 || sum.S2 != f.Checksum2 {
-		return nil, fmt.Errorf("%w: checksum mismatch at frame %d", ErrInvalidFrame, r.next)
+	f, sum, err := checkFrame(r.hdr, r.order, r.seed, head[:], data)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s at frame %d", ErrInvalidFrame, err, r.next)
 	}
 	f.Index = r.next
 	f.Data = data

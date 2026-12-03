@@ -23,11 +23,16 @@ var (
 // transaction with the number of pages the database has after the commit.
 //
 // A Writer is not safe for concurrent use, the caller serializes the writes.
+// A write that fails ends the WAL: the writer keeps the failure and refuses
+// the frames that would follow it, they would sit behind a frame that no
+// reader reaches.
 type Writer struct {
 	w     io.Writer
 	hdr   Header
 	order wordOrder
 	sum   Checksum
+	buf   []byte
+	err   error
 }
 
 // NewWriter writes a new WAL header to w and returns the writer that appends
@@ -73,7 +78,13 @@ func NewWriter(w io.Writer, pageSize uint32) (*Writer, error) {
 	if _, err := w.Write(buf); err != nil {
 		return nil, fmt.Errorf("wal: write the header: %w", err)
 	}
-	return &Writer{w: w, hdr: hdr, order: hdr.wordOrder(), sum: sum}, nil
+	return &Writer{
+		w:     w,
+		hdr:   hdr,
+		order: hdr.wordOrder(),
+		sum:   sum,
+		buf:   make([]byte, FrameHeaderSize+int(pageSize)),
+	}, nil
 }
 
 // OpenWriter continues the WAL that r holds.
@@ -110,13 +121,22 @@ func OpenWriter(r io.ReaderAt, w io.Writer, size int64, pageSize uint32) (*Write
 	if hdr.PageSize != pageSize {
 		return nil, fmt.Errorf("%w: the WAL has a page size of %d, want %d", ErrInvalidPageSize, hdr.PageSize, pageSize)
 	}
-	sum, off := scanFrames(r, hdr, size)
+	sum, off, err := scanFrames(r, hdr, size)
+	if err != nil {
+		return nil, err
+	}
 	if s, ok := w.(io.Seeker); ok {
 		if _, err := s.Seek(off, io.SeekStart); err != nil {
 			return nil, fmt.Errorf("wal: seek to the end of the WAL: %w", err)
 		}
 	}
-	return &Writer{w: w, hdr: hdr, order: hdr.wordOrder(), sum: sum}, nil
+	return &Writer{
+		w:     w,
+		hdr:   hdr,
+		order: hdr.wordOrder(),
+		sum:   sum,
+		buf:   make([]byte, FrameHeaderSize+int(pageSize)),
+	}, nil
 }
 
 // WriteFrame appends a frame to the WAL.
@@ -126,13 +146,16 @@ func OpenWriter(r io.ReaderAt, w io.Writer, size int64, pageSize uint32) (*Write
 // commitPages that is not zero marks the frame as the last frame of a
 // transaction: it is the number of pages the database has after the commit.
 func (wr *Writer) WriteFrame(pgno uint32, data []byte, commitPages uint32) error {
+	if wr.err != nil {
+		return wr.err
+	}
 	if len(data) != int(wr.hdr.PageSize) {
 		return fmt.Errorf("%w: the page image is %d bytes, want %d", ErrPageImageSize, len(data), wr.hdr.PageSize)
 	}
 	if pgno == 0 {
 		return fmt.Errorf("%w: page number 0", ErrInvalidFrame)
 	}
-	buf := make([]byte, FrameHeaderSize+len(data))
+	buf := wr.buf
 	binary.BigEndian.PutUint32(buf[0:], pgno)
 	binary.BigEndian.PutUint32(buf[4:], commitPages)
 	binary.BigEndian.PutUint32(buf[8:], wr.hdr.Salt1)
@@ -143,7 +166,8 @@ func (wr *Writer) WriteFrame(pgno uint32, data []byte, commitPages uint32) error
 	binary.BigEndian.PutUint32(buf[16:], sum.S1)
 	binary.BigEndian.PutUint32(buf[20:], sum.S2)
 	if _, err := wr.w.Write(buf); err != nil {
-		return fmt.Errorf("wal: write the frame of page %d: %w", pgno, err)
+		wr.err = fmt.Errorf("wal: write the frame of page %d: %w", pgno, err)
+		return wr.err
 	}
 	wr.sum = sum
 	return nil
@@ -157,17 +181,20 @@ func (wr *Writer) Checksum() Checksum {
 // Close finishes the WAL.
 //
 // The frames of a WAL need no footer, a transaction is complete as soon as
-// its commit frame is written. Close has nothing left to do.
+// its commit frame is written. Close reports the failure of a write that
+// failed, if there was one.
 func (wr *Writer) Close() error {
-	return nil
+	return wr.err
 }
 
 // scanFrames returns the checksum and the offset of the end of the last frame
 // of the WAL that is complete and valid.
 //
 // The frames that follow the first frame that fails validation are the ones
-// SQLite ignores and overwrites when it writes the next frame.
-func scanFrames(r io.ReaderAt, hdr Header, size int64) (Checksum, int64) {
+// SQLite ignores and overwrites when it writes the next frame. A read that
+// fails for another reason than the end of the file is an error: the frames
+// that follow it are not lost.
+func scanFrames(r io.ReaderAt, hdr Header, size int64) (Checksum, int64, error) {
 	sum := Checksum{S1: hdr.Checksum1, S2: hdr.Checksum2}
 	off := int64(HeaderSize)
 	frameSize := hdr.FrameSize()
@@ -175,24 +202,25 @@ func scanFrames(r io.ReaderAt, hdr Header, size int64) (Checksum, int64) {
 	data := make([]byte, hdr.PageSize)
 	for off+frameSize <= size {
 		if _, err := r.ReadAt(head, off); err != nil {
-			break
-		}
-		f := parseFrameHeader(head)
-		if f.Salt1 != hdr.Salt1 || f.Salt2 != hdr.Salt2 || f.Pgno == 0 {
-			break
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				break
+			}
+			return sum, off, fmt.Errorf("wal: read the frame header at %d: %w", off, err)
 		}
 		if _, err := r.ReadAt(data, off+FrameHeaderSize); err != nil {
-			break
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				break
+			}
+			return sum, off, fmt.Errorf("wal: read the page image at %d: %w", off+FrameHeaderSize, err)
 		}
-		next := sum.update(hdr.wordOrder(), head[:8])
-		next = next.update(hdr.wordOrder(), data)
-		if next.S1 != f.Checksum1 || next.S2 != f.Checksum2 {
+		_, next, err := checkFrame(hdr, hdr.wordOrder(), sum, head, data)
+		if err != nil {
 			break
 		}
 		sum = next
 		off += frameSize
 	}
-	return sum, off
+	return sum, off, nil
 }
 
 // validPageSize reports whether the page size is one SQLite accepts.
@@ -204,6 +232,8 @@ func validPageSize(pageSize uint32) error {
 }
 
 // newSalt returns a pair of salts for a new generation of a WAL.
+//
+// The two salts differ from each other.
 func newSalt() (uint32, uint32, error) {
 	var b [8]byte
 	for {
@@ -226,7 +256,10 @@ var nativeBigEndian = binary.NativeEndian.Uint32([]byte{1, 0, 0, 0}) == 0x010000
 // order of the host.
 //
 // The magic tells the reader how to read the words of the checksum, so it has
-// to match the order the checksum was computed in.
+// to match the order the checksum was computed in. The order of the words is
+// a property of the file, not of the host: a reader on a host with the other
+// byte order reads the words the other way round and finds the same
+// checksum.
 func nativeMagic() uint32 {
 	if nativeBigEndian {
 		return MagicBigEndian
