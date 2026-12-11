@@ -77,11 +77,15 @@ func newBenchPrimary(b *testing.B, cfg benchConfig) *benchPrimary {
 		b.Fatalf("open the driver: %v", err)
 	}
 	b.Cleanup(func() { _ = drv.Close() })
-	if _, err := drv.DB().Exec(createAccounts); err != nil {
+	// The driver does not own the business connections: the benchmark opens
+	// the pool of them with the connector of the driver.
+	db := sql.OpenDB(drv.Connector())
+	b.Cleanup(func() { _ = db.Close() })
+	if _, err := db.Exec(createAccounts); err != nil {
 		b.Fatalf("create the table: %v", err)
 	}
 
-	p := &benchPrimary{db: drv.DB(), drv: drv, dbPath: dbPath}
+	p := &benchPrimary{db: db, drv: drv, dbPath: dbPath}
 	if !cfg.relay {
 		return p
 	}

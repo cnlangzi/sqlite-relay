@@ -4,14 +4,17 @@ The driver captures the committed changes of a SQLite database from its
 write-ahead log. It hands the changes out as a stream of page level
 increments and hands back a consistent copy of the database as a snapshot.
 
-The driver owns every connection to the primary database inside the process.
-It installs a WAL hook on each of them, reads the committed transactions out
-of the WAL and keeps the WAL behind the acknowledged position, so that SQLite
-cannot overwrite frames the consumer has not persisted yet.
+The driver installs a WAL hook on the connections of the primary database
+inside the process, reads the committed transactions out of the WAL and keeps
+the WAL behind the acknowledged position, so that SQLite cannot overwrite
+frames the consumer has not persisted yet.
 
 The driver writes nothing into the primary database outside of the business
 transactions. It has no table of its own, it replays no SQL and it adds no
 write to the business path.
+
+The business reaches the primary database through the `store` package, which
+owns the connections of the business.
 
 ## Supported usage
 
@@ -28,14 +31,78 @@ defer d.Close()
 The DSN is a `mattn/go-sqlite3` DSN that points at a file on disk. A database
 that lives in memory has no WAL and cannot be captured.
 
-`Open` sets the invariants of every physical connection of the pool:
-`journal_mode=WAL`, `wal_autocheckpoint=0`, a busy timeout and the WAL hook.
-The autocheckpoint is switched off before the hook is installed, because
-SQLite replaces a registered hook whenever the autocheckpoint is configured.
-A connection that does not hold the invariants makes `Open` fail.
+`Open` sets the invariants of every physical connection of the control pools
+of the driver: `journal_mode=WAL`, `wal_autocheckpoint=0`, a busy timeout and
+the WAL hook. The autocheckpoint is switched off before the hook is
+installed, because SQLite replaces a registered hook whenever the
+autocheckpoint is configured. A connection that does not hold the invariants
+makes `Open` fail.
 
-The business code uses `d.DB()` and nothing else. Every statement of the
-business code goes through a connection of the driver.
+The driver opens no pool for the business. `Connector` hands out the
+connector of the business connections, the store opens the pool with it.
+
+### The store
+
+The store is the way of the business into the primary database. It owns the
+connections of the business: a write pool that the batch writer uses and a
+read pool of read only connections.
+
+```go
+st, err := store.Open(ctx,
+    store.WithDSN("file:/var/lib/app/app.db?_journal_mode=WAL"),
+    store.WithReadDSN("file:/var/lib/app/app.db"),
+)
+if err != nil {
+    return err
+}
+defer st.Close()
+```
+
+The write pool holds a single connection by default: SQLite has one writer
+and a second connection of the write pool would only wait for the write lock.
+The read pool holds `max(10, 2*runtime.NumCPU())` connections and opens the
+database read only, whatever the DSN says.
+
+The store hands out no pool. The business writes through the batch writer and
+reads through the read pool, so that no write bypasses the writer and no read
+writes to the database.
+
+```go
+ticket, err := st.Write(ctx, func(tx *batch.Tx) error {
+    _, err := tx.Exec("INSERT INTO accounts(name, balance) VALUES(?, ?)", name, balance)
+    return err
+})
+if err != nil {
+    return err
+}
+if err := ticket.Await(ctx); err != nil {
+    return err
+}
+
+rows, err := st.Query(ctx, "SELECT name, balance FROM accounts WHERE name = ?", name)
+if err != nil {
+    return err
+}
+defer rows.Close()
+
+var balance int
+err = st.QueryRow(ctx, "SELECT balance FROM accounts WHERE name = ?", name).Scan(&balance)
+```
+
+`Write` hands the action to the batch writer and returns the ticket of the
+batch. The action runs in the transaction of its batch: it reads through the
+transaction it is given, and it must not end the transaction. `Await` waits
+for the commit of the batch.
+
+The read pool holds no transaction and writes nothing. A statement that
+changes the database fails with the error of SQLite.
+
+The rows of a query hold a read mark on the log until they are closed. A
+quiesce and the reclaim of the driver wait for them, so the caller closes the
+rows as soon as it has them.
+
+The store opens the driver and hands it out: `st.Driver()` is the driver of
+the primary database, the consumer of the relay takes it.
 
 ### The capture loop
 
@@ -190,29 +257,38 @@ The driver retries a snapshot when the database file moved while it was
 copied or when the result is not a valid database. A snapshot that does not
 come out after `SnapshotRetries` attempts is an error.
 
-### The quiesce gate
+### The quiesce
 
 ```go
-if err := d.Quiesce(ctx); err != nil {
+if err := st.Quiesce(ctx); err != nil {
     return err
 }
-defer d.Resume()
+defer st.Resume()
 ```
 
-`Quiesce` blocks new write transactions. A blocked writer waits for the
-resume instead of failing with `SQLITE_BUSY`, so the window in which no new
-write starts stays free of errors. `Quiesce` returns once the write
-transactions that were open have finished.
+A quiesce holds the statements of the business back that run outside of a
+transaction. A blocked statement waits for the resume instead of failing, so
+the window in which nothing runs stays free of errors.
+
+The statements of a transaction that is already open are let through, so that
+the transaction can finish. The call returns once the transactions and the
+rows that were in flight have finished.
 
 The gate is applied when a statement runs and not when it is prepared, so a
 statement that was prepared before the quiesce is held back as well. A
-writer that waits for the resume follows the context of its caller and can
+statement that waits for the resume follows the context of its caller and can
 be cancelled.
 
-`QuiesceWith` takes a `QuiesceOptions` and can block new read transactions
-as well.
+When the context is done before the work in flight drained, the call returns
+the error of the context and the gate stays closed: the caller has to resume
+it.
 
-The snapshot path does not need the quiesce gate.
+The reclaim of the driver stops the reads for the time of its checkpoint: a
+reader holds a read mark on the log and a checkpoint cannot write the log
+back while a reader is there. The reclaim borrows the quiesce of the caller:
+a business that is already quiesced keeps its gate closed.
+
+The snapshot path does not need the quiesce.
 
 ### The statistics
 
@@ -257,8 +333,8 @@ by that connection. The driver notices when the number of frames SQLite
 wrote back grows without the driver asking for it and stops with an error
 that names `nBackfill`. The increments that were not acknowledged are lost.
 
-Every write of the application goes through the driver: `drv.DB()` is the
-only handle that may write to the primary database.
+Every write of the application goes through the store: the write pool of the
+store is the only handle that may write to the primary database.
 
 ### A read-only connection of your own
 
@@ -269,6 +345,11 @@ frames of the log stay in the log until the driver writes them back.
 A reader of the primary holds the log open. The reclaim of the driver may
 not empty the log while the reader is there, and the space of the log is
 given back when the reader is gone.
+
+The read pool of the store is such a connection: it opens the database read
+only, it holds no WAL hook and it is not part of the patrol of the driver.
+The reclaim of the driver stops the reads of the store for the time of its
+checkpoint, so that it can write the whole log back.
 
 ### Another process on the same database file
 

@@ -554,7 +554,8 @@ func TestTheRuntimeDoesNotCloseTheDriver(t *testing.T) {
 	if err := p.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if _, err := d.DB().Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
+	// The driver still works: its control connection answers the checkpoint.
+	if _, err := d.Checkpoint(context.Background()); err != nil {
 		t.Fatalf("the driver was closed with the runtime: %v", err)
 	}
 }

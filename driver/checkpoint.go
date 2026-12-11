@@ -230,20 +230,26 @@ type reclaimResult struct {
 //  1. Wait until the consumer has acknowledged every frame of the WAL. This
 //     happens without the write lock, so the business writers are not held
 //     back while the consumer catches up.
-//  2. Take the write lock, which freezes the frame count and blocks the
+//  2. Stop the reads of the business. A reader holds a read mark on the log,
+//     and a checkpoint cannot write the frames of a reader back into the
+//     database file.
+//  3. Take the write lock, which freezes the frame count and blocks the
 //     business writers.
-//  3. Wait until the consumer has acknowledged the frames of the frozen
+//  4. Wait until the consumer has acknowledged the frames of the frozen
 //     WAL.
-//  4. Write the whole WAL back into the database file.
-//  5. Give the write lock back.
+//  5. Write the whole WAL back into the database file.
+//  6. Give the write lock back.
 //
 // SQLite resets the WAL on the next write, which reuses the space of the
-// WAL file. The wait in step 3 is bounded by the busy timeout of the
+// WAL file. The wait in step 4 is bounded by the busy timeout of the
 // connections: a business writer has to wait for the write lock, and it may
 // not fail because of the reclaim.
 //
 // The wait in step 1 is bounded by ReclaimTimeout: if the consumer does not
 // catch up, the reclaim is given up and the WAL keeps growing until it does.
+//
+// The reads are stopped for the time of the reclaim. The window is bounded by
+// the stall budget: a reclaim that cannot stop the readers in time gives up.
 func (d *Driver) reclaim(ctx context.Context) (reclaimResult, error) {
 	d.ckptMu.Lock()
 	defer d.ckptMu.Unlock()
@@ -269,6 +275,14 @@ func (d *Driver) reclaim(ctx context.Context) (reclaimResult, error) {
 		}
 		return res, err
 	}
+
+	// The readers hold a read mark on the log: they have to be gone before
+	// the checkpoint writes the log back.
+	resume, err := d.stopReads(ctx)
+	if err != nil {
+		return reclaimResult{Reason: "the reads could not be stopped in time", Stall: time.Since(start)}, nil
+	}
+	defer resume()
 
 	if _, err := d.sealConn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return reclaimResult{Reason: "the write lock could not be taken"}, fmt.Errorf("driver: seal: %w", err)
@@ -341,6 +355,29 @@ func (d *Driver) stallBudget() time.Duration {
 		budget = half
 	}
 	return budget
+}
+
+// stopReads stops the reads of the business for the time of the checkpoint.
+//
+// The quiesce of the caller is borrowed: a business that is already quiesced
+// keeps its gate closed, and the reclaim does not open a gate that it did
+// not close.
+//
+// The wait for the readers that are in flight is bounded by the stall budget.
+func (d *Driver) stopReads(ctx context.Context) (func(), error) {
+	q := d.quiescer
+	if q == nil || q.Quiesced() {
+		return func() {}, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, d.stallBudget())
+	if err := q.Quiesce(ctx); err != nil {
+		cancel()
+		return nil, err
+	}
+	return func() {
+		cancel()
+		q.Resume()
+	}, nil
 }
 
 // waitForAck waits until the consumer has acknowledged the given number of

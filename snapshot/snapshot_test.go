@@ -172,9 +172,14 @@ func (c *idleCapture) Suspend(ctx context.Context) (func(), error) {
 }
 
 // insert writes a row into the primary database.
+//
+// The driver does not own the business connections: the test opens the pool
+// of them with the connector of the driver.
 func insert(t *testing.T, d *driver.Driver, v string) {
 	t.Helper()
-	if _, err := d.DB().Exec("INSERT INTO t(v) VALUES(?)", v); err != nil {
+	db := sql.OpenDB(d.Connector())
+	defer db.Close()
+	if _, err := db.Exec("INSERT INTO t(v) VALUES(?)", v); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
 }
@@ -182,7 +187,9 @@ func insert(t *testing.T, d *driver.Driver, v string) {
 // createTable creates the table the tests write to.
 func createTable(t *testing.T, d *driver.Driver) {
 	t.Helper()
-	if _, err := d.DB().Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
+	db := sql.OpenDB(d.Connector())
+	defer db.Close()
+	if _, err := db.Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
 		t.Fatalf("create table: %v", err)
 	}
 }

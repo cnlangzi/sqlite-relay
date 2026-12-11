@@ -106,14 +106,17 @@ The primary side owns the primary database, its spool and the protocol
 server.
 
 ```go
-drv, err := driver.Open(ctx, driver.WithDSN("file:/var/lib/app/app.db?_journal_mode=WAL"))
+st, err := store.Open(ctx,
+    store.WithDSN("file:/var/lib/app/app.db?_journal_mode=WAL"),
+    store.WithReadDSN("file:/var/lib/app/app.db"),
+)
 if err != nil {
     return err
 }
-defer drv.Close()
+defer st.Close()
 
 peer, err := source.Open(ctx, source.Config{
-    Driver: drv,
+    Driver: st.Driver(),
     Spool: spool.Config{
         Root: "/var/lib/relay/spool",
         Mode: spool.ModeNormal,
@@ -137,26 +140,40 @@ if err != nil {
 return peer.Run(ctx, ln)
 ```
 
-The application closes the source runtime first and the driver second. The
+The application closes the source runtime first and the store second. The
 runtime captures the transactions that are still pending, writes them into the
 spool and marks the chain of the segments as complete, and it can only do
 that while the write-ahead log of the primary database is still there: the
-driver removes the log when it closes its last connection. The application
+store removes the log when it closes its last connection. The application
 stops writing to the primary database before it closes the runtime, because a
 transaction that is committed afterwards is not in the chain.
 
 ### The business code
 
-Every read and write of the business goes through `drv.DB()`. A connection
-that the application opens itself with `sql.Open("sqlite3", ...)` is outside
-of the contract: it carries no WAL hook and the driver does not know about
-it. The driver notices that the frames of the write-ahead log were written
-back without its acknowledgement and stops with an error that names
-`nBackfill`.
+Every read and write of the business goes through the store. The store owns
+the connections to the primary database: the writes go through the batch
+writer, the reads go through a pool of read only connections.
 
 ```go
-db := drv.DB()
+ticket, err := st.Write(ctx, func(tx *batch.Tx) error {
+    _, err := tx.Exec("INSERT INTO accounts(name, balance) VALUES(?, ?)", name, balance)
+    return err
+})
+if err != nil {
+    return err
+}
+if err := ticket.Await(ctx); err != nil {
+    return err
+}
+
+rows, err := st.Query(ctx, "SELECT name, balance FROM accounts WHERE name = ?", name)
 ```
+
+A connection that the application opens itself with `sql.Open("sqlite3", ...)`
+is outside of the contract: it carries no WAL hook and the driver does not
+know about it. The driver notices that the frames of the write-ahead log were
+written back without its acknowledgement and stops with an error that names
+`nBackfill`.
 
 ### The backup side
 
@@ -378,8 +395,8 @@ driver in the meantime, so the frames of the write-ahead log stay in the log.
 ## Documentation
 
 - [docs/driver.md](docs/driver.md) — the primary driver: the capture of the
-  write-ahead log, the invariants of the managed connections and the
-  statistics.
+  write-ahead log, the invariants of the managed connections, the store of
+  the business and the statistics.
 - [docs/source.md](docs/source.md) — the primary side: the capture, the
   acknowledgements, the restart and the continuity of the chain.
 - [docs/backup.md](docs/backup.md) — the backup side: the installation of a

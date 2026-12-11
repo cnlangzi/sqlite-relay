@@ -2,6 +2,7 @@ package batch_test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,7 +17,7 @@ import (
 //
 // The background work of the driver is switched off, so that the benchmark
 // measures what it says it measures.
-func benchDriver(b *testing.B) (*driver.Driver, string) {
+func benchDriver(b *testing.B) (*driver.Driver, *sql.DB, string) {
 	b.Helper()
 	dir := b.TempDir()
 	path := filepath.Join(dir, "bench.db")
@@ -28,10 +29,12 @@ func benchDriver(b *testing.B) (*driver.Driver, string) {
 		b.Fatalf("Open: %v", err)
 	}
 	b.Cleanup(func() { d.Close() })
-	if _, err := d.DB().Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
+	db := sql.OpenDB(d.Connector())
+	b.Cleanup(func() { db.Close() })
+	if _, err := db.Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
 		b.Fatalf("create table: %v", err)
 	}
-	return d, path
+	return d, db, path
 }
 
 // benchBatch measures the writer that batches the operations.
@@ -39,8 +42,8 @@ func benchDriver(b *testing.B) (*driver.Driver, string) {
 // Every operation of a batch is one insert, the same work the commit
 // benchmark of the driver does in a transaction of its own.
 func benchBatch(b *testing.B, opts ...batch.Option) {
-	d, path := benchDriver(b)
-	w, err := batch.New(d.DB(), opts...)
+	_, db, path := benchDriver(b)
+	w, err := batch.New(db, opts...)
 	if err != nil {
 		b.Fatalf("New: %v", err)
 	}

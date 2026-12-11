@@ -29,11 +29,12 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/cnlangzi/sqlite-relay/driver"
+	"github.com/cnlangzi/sqlite-relay/batch"
 	"github.com/cnlangzi/sqlite-relay/protocol"
 	"github.com/cnlangzi/sqlite-relay/slave"
 	"github.com/cnlangzi/sqlite-relay/source"
 	"github.com/cnlangzi/sqlite-relay/spool"
+	"github.com/cnlangzi/sqlite-relay/store"
 
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -58,13 +59,17 @@ const catchUpTimeout = 30 * time.Second
 
 // The transactions of the chain and the rows of the business.
 //
-// The schema of the primary database is one transaction of the chain, every
-// row the business writes is a transaction of its own and the rows of the
-// second batch are one transaction. The sequence numbers of the chain count
-// them.
+// The writer of the store batches the writes of the business: the schema of
+// the primary database is one transaction of the chain, the rows the business
+// writes before the reader opens the replica are one transaction and the rows
+// it writes while the reader holds the replica open are one transaction. The
+// sequence numbers of the chain count them.
 const (
 	// schemaSeq is the sequence number of the transaction of the schema.
 	schemaSeq = 1
+	// firstBatchSeq is the sequence number of the transaction of the rows
+	// the business writes before the reader opens the replica.
+	firstBatchSeq = schemaSeq + 1
 	// firstRows is the number of the rows the business writes before the
 	// reader opens the replica.
 	firstRows = 100
@@ -101,15 +106,24 @@ func run() error {
 		return fmt.Errorf("write the token: %w", err)
 	}
 
-	// The business opens the driver and it writes with the connection of
-	// the driver. The driver owns every connection to the primary database
-	// inside the process.
-	drv, err := driver.Open(ctx, driver.WithDSN(filepath.Join(root, databaseID)+"?_journal_mode=WAL"))
+	// The business opens the store. The store owns every connection to the
+	// primary database inside the process: the writer batches the writes
+	// and the read pool serves the reads.
+	st, err := store.Open(ctx,
+		store.WithDSN(filepath.Join(root, databaseID)+"?_journal_mode=WAL"),
+		store.WithReadDSN(filepath.Join(root, databaseID)),
+		// The writer of the example commits its batches right away: the
+		// relay captures the increments of every batch of the business.
+		store.WithBatch(batch.WithMaxLinger(10*time.Millisecond)),
+	)
 	if err != nil {
-		return fmt.Errorf("open the driver: %w", err)
+		return fmt.Errorf("open the store: %w", err)
 	}
-	defer func() { _ = drv.Close() }()
-	if _, err := drv.DB().Exec(schema); err != nil {
+	defer func() { _ = st.Close() }()
+	if err := write(ctx, st, func(tx *batch.Tx) error {
+		_, err := tx.Exec(schema)
+		return err
+	}); err != nil {
 		return fmt.Errorf("create the schema: %w", err)
 	}
 
@@ -117,7 +131,7 @@ func run() error {
 	// database, it keeps them in its spool and it pushes them to the
 	// replica.
 	peer, err := source.Open(ctx, source.Config{
-		Driver: drv,
+		Driver: st.Driver(),
 		Spool: spool.Config{
 			Root: filepath.Join(root, "spool"),
 			Mode: spool.ModeFull,
@@ -160,12 +174,12 @@ func run() error {
 	}
 	go func() { runErr <- speer.Run(ctx, ln.Addr().String()) }()
 
-	// The business writes. The relay does not hold the transaction up: it
-	// captures the increment in the background.
-	if err := insert(drv.DB(), firstRows, 0); err != nil {
+	// The business writes. The relay does not hold the batch up: it captures
+	// the increment in the background.
+	if err := insert(ctx, st, firstRows, 0); err != nil {
 		return err
 	}
-	if err := waitForCatchUp(peer, speer, schemaSeq+firstRows, runErr); err != nil {
+	if err := waitForCatchUp(peer, speer, firstBatchSeq, runErr); err != nil {
 		return err
 	}
 	fmt.Println("the replica caught up with the primary")
@@ -187,10 +201,10 @@ func run() error {
 		return fmt.Errorf("the replica holds %d rows, want %d", rows, firstRows)
 	}
 
-	// The business writes a transaction of its own while the reader holds
-	// the replica open. The rows of the transaction reach the replica
-	// together: the reader never sees half a transaction.
-	if err := insertTx(drv.DB(), secondRows, firstRows); err != nil {
+	// The business writes a batch of its own while the reader holds the
+	// replica open. The rows of the batch reach the replica together: the
+	// reader never sees half of them.
+	if err := insert(ctx, st, secondRows, firstRows); err != nil {
 		return err
 	}
 	seen, err := readUntil(reader, firstRows+secondRows)
@@ -225,42 +239,34 @@ func workDir(dir string) (string, func(), error) {
 	return tmp, func() { _ = os.RemoveAll(tmp) }, nil
 }
 
-// insert writes n rows into the accounts table.
+// write hands an action to the writer of the store and waits for its commit.
 //
-// The names of the rows start at first: two batches of the business do not
-// share a name.
-func insert(db *sql.DB, n, first int) error {
-	for i := range n {
-		id := first + i
-		if _, err := db.Exec("INSERT INTO accounts(name, balance) VALUES(?, ?)",
-			fmt.Sprintf("account-%d", id), id*100); err != nil {
-			return fmt.Errorf("write the row %d: %w", id, err)
-		}
-	}
-	return nil
-}
-
-// insertTx writes n rows into the accounts table in one transaction.
-//
-// The rows of a transaction reach the replica together: a reader of the
-// replica sees all of them or none of them.
-func insertTx(db *sql.DB, n, first int) error {
-	tx, err := db.Begin()
+// The action runs in the transaction of its batch. The commit of the batch is
+// the transaction the relay captures.
+func write(ctx context.Context, st *store.Store, action func(*batch.Tx) error) error {
+	ticket, err := st.Write(ctx, action)
 	if err != nil {
 		return err
 	}
-	for i := range n {
-		id := first + i
-		if _, err := tx.Exec("INSERT INTO accounts(name, balance) VALUES(?, ?)",
-			fmt.Sprintf("account-%d", id), id*100); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("write the row %d: %w", id, err)
+	return ticket.Await(ctx)
+}
+
+// insert writes n rows into the accounts table in one transaction.
+//
+// The names of the rows start at first: two batches of the business do not
+// share a name. The rows of the batch reach the replica together: a reader
+// of the replica sees all of them or none of them.
+func insert(ctx context.Context, st *store.Store, n, first int) error {
+	return write(ctx, st, func(tx *batch.Tx) error {
+		for i := range n {
+			id := first + i
+			if _, err := tx.Exec("INSERT INTO accounts(name, balance) VALUES(?, ?)",
+				fmt.Sprintf("account-%d", id), id*100); err != nil {
+				return fmt.Errorf("write the row %d: %w", id, err)
+			}
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	return nil
+		return nil
+	})
 }
 
 // countRows returns the number of the rows of the accounts table.

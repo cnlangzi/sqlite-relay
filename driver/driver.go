@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cnlangzi/sqlite-relay/internal/conn"
 	"github.com/cnlangzi/sqlite-relay/internal/wal"
 )
 
@@ -55,13 +56,13 @@ type config struct {
 	SnapshotRetries int
 	// TruncateOnReclaim lets the reclaim shrink the WAL file.
 	TruncateOnReclaim bool
-	// MaxOpenConns bounds the size of the business connection pool.
-	MaxOpenConns int
 	// EventBuffer is the size of the notification channel.
 	EventBuffer int
 	// ResumePosition is the capture position the driver continues from. It
 	// is the position a snapshot returned.
 	ResumePosition *Position
+	// Quiescer stops and resumes the business connections.
+	Quiescer Quiescer
 }
 
 // Defaults of the configuration.
@@ -166,10 +167,14 @@ func WithTruncateOnReclaim(b bool) Option {
 	}
 }
 
-// WithMaxOpenConns bounds the size of the business connection pool.
-func WithMaxOpenConns(n int) Option {
+// WithQuiescer sets the quiescer of the business connections.
+//
+// The reclaim of the driver stops the reads for the time of its checkpoint.
+// A nil quiescer leaves the reads alone: a reclaim cannot write the whole
+// log back while a reader holds it.
+func WithQuiescer(q Quiescer) Option {
 	return func(c *config) {
-		c.MaxOpenConns = n
+		c.Quiescer = q
 	}
 }
 
@@ -196,7 +201,6 @@ const captureAttempts = 5
 type Driver struct {
 	cfg config
 
-	db       *sql.DB
 	ctlDB    *sql.DB
 	pinDB    *sql.DB
 	sealDB   *sql.DB
@@ -209,11 +213,19 @@ type Driver struct {
 	pageSize int
 
 	events chan Notification
-	gate   *gate
+
+	// quiescer stops and resumes the business connections. It is nil when
+	// the business does not have a gate.
+	quiescer Quiescer
+	// gate holds the statements of the business connections back.
+	gate conn.Gate
+	// business opens the connections of the business.
+	business *conn.Connector
+	// conns holds the connections the driver patrols.
+	conns *conn.Registry
 
 	// mu guards the state below.
 	mu            sync.Mutex
-	conns         map[*managedConn]struct{}
 	cursor        Position
 	cursorSet     bool
 	walBoundary   uint64
@@ -227,7 +239,6 @@ type Driver struct {
 	fatalErr      error
 	lastErr       error
 	hookPanics    int
-	openTx        int
 	seq           uint64
 	walHighWater  int64
 	lastReclaim   time.Time
@@ -291,8 +302,11 @@ func Open(ctx context.Context, opts ...Option) (*Driver, error) {
 	d := &Driver{
 		cfg:    cfg,
 		events: make(chan Notification, cfg.EventBuffer),
-		gate:   newGate(),
-		conns:  make(map[*managedConn]struct{}),
+		conns:  conn.NewRegistry(),
+	}
+	d.quiescer = cfg.Quiescer
+	if d.quiescer != nil {
+		d.gate = d.quiescer
 	}
 	d.ctx, d.cancel = context.WithCancel(ctx)
 	// The first reclaim happens one interval after the driver started, not
@@ -305,14 +319,14 @@ func Open(ctx context.Context, opts ...Option) (*Driver, error) {
 		d.closePools()
 	}
 
-	// The business pool. Every connection of it carries the WAL hook and
-	// the connection invariants.
-	db, err := d.openPool(true, cfg.MaxOpenConns)
-	if err != nil {
-		cleanup()
-		return nil, err
-	}
-	d.db = db
+	// The connections of the business. Every connection of them carries the
+	// WAL hook and the connection invariants.
+	d.business = conn.New(cfg.DSN,
+		conn.WithHook(d.walHook),
+		conn.WithBusyTimeout(cfg.BusyTimeout),
+		conn.WithRegistry(d.conns),
+		conn.WithGate(d.gate),
+	)
 
 	// The control connections. They are not gated: a quiesce must not stop
 	// the driver from checkpointing.
@@ -324,7 +338,7 @@ func Open(ctx context.Context, opts ...Option) (*Driver, error) {
 		{&d.pinDB, &d.pinConn},
 		{&d.sealDB, &d.sealConn},
 	} {
-		pool, err := d.openPool(false, 1)
+		pool, err := d.openPool(1)
 		if err != nil {
 			cleanup()
 			return nil, err
@@ -354,13 +368,6 @@ func Open(ctx context.Context, opts ...Option) (*Driver, error) {
 	d.wg.Add(1)
 	go d.loop()
 	return d, nil
-}
-
-// DB returns the handle of the business connection pool.
-//
-// It is the only way into the primary database inside the process.
-func (d *Driver) DB() *sql.DB {
-	return d.db
 }
 
 // Events returns the channel the commit notifications arrive on.
@@ -493,46 +500,6 @@ func (d *Driver) Stats() Stats {
 	return st
 }
 
-// QuiesceOptions configures a quiesce.
-type QuiesceOptions struct {
-	// BlockReads also blocks new read transactions.
-	BlockReads bool
-}
-
-// Quiesce blocks new write transactions.
-//
-// A blocked writer waits for the resume instead of failing, so that a window
-// in which no new write starts stays free of errors. The call returns once
-// the write transactions that were open have finished.
-func (d *Driver) Quiesce(ctx context.Context) error {
-	return d.QuiesceWith(ctx, QuiesceOptions{})
-}
-
-// QuiesceWith blocks new write transactions and, if asked for, new read
-// transactions as well.
-func (d *Driver) QuiesceWith(ctx context.Context, opts QuiesceOptions) error {
-	d.gate.quiesce(opts.BlockReads)
-	for {
-		d.mu.Lock()
-		open := d.openTx
-		d.mu.Unlock()
-		if open == 0 {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(5 * time.Millisecond):
-		}
-	}
-}
-
-// Resume lets the blocked writers continue.
-func (d *Driver) Resume() error {
-	d.gate.resumeGate()
-	return nil
-}
-
 // Close stops the driver and releases its connections.
 //
 // The channel of Events is closed, a consumer that ranges over it ends.
@@ -540,7 +507,6 @@ func (d *Driver) Close() error {
 	d.closeOnce.Do(func() {
 		d.cancel()
 		d.wg.Wait()
-		d.gate.resumeGate()
 		d.ckptMu.Lock()
 		d.releasePin()
 		d.ckptMu.Unlock()
@@ -571,7 +537,7 @@ func (d *Driver) closePools() {
 			_ = c.Close()
 		}
 	}
-	for _, p := range []*sql.DB{d.db, d.ctlDB, d.pinDB, d.sealDB} {
+	for _, p := range []*sql.DB{d.ctlDB, d.pinDB, d.sealDB} {
 		if p != nil {
 			_ = p.Close()
 		}
@@ -585,31 +551,15 @@ func (d *Driver) fatal() error {
 	return d.fatalErr
 }
 
-// txOpened counts an open write transaction.
-func (d *Driver) txOpened() {
-	d.mu.Lock()
-	d.openTx++
-	d.mu.Unlock()
-}
-
-// txClosed counts a finished write transaction.
-func (d *Driver) txClosed() {
-	d.mu.Lock()
-	if d.openTx > 0 {
-		d.openTx--
-	}
-	d.mu.Unlock()
-}
-
 // resolvePaths finds the database file and its WAL.
 func (d *Driver) resolvePaths() error {
 	var path string
 	err := d.ctlConn.Raw(func(dc any) error {
-		mc, ok := dc.(*managedConn)
+		mc, ok := dc.(*conn.Conn)
 		if !ok {
 			return fmt.Errorf("driver: unexpected connection type %T", dc)
 		}
-		path = mc.conn.GetFilename("main")
+		path = mc.Filename()
 		return nil
 	})
 	if err != nil {

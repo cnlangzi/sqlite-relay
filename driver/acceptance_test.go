@@ -20,8 +20,8 @@ import (
 // A swallowed notification costs a wake-up and nothing else: the scan finds
 // the commit anyway.
 func TestTheNotificationsOfTheHookAreCounted(t *testing.T) {
-	d, _ := newTestDriver(t, WithEventBuffer(1))
-	createTable(t, d)
+	d, db, _ := newTestDriver(t, WithEventBuffer(1))
+	createTable(t, db)
 	scanAll(t, d)
 
 	// The notification of the table reached the consumer.
@@ -32,7 +32,7 @@ func TestTheNotificationsOfTheHookAreCounted(t *testing.T) {
 
 	// The channel of the notifications holds the notification of the table,
 	// the notification of the insert does not fit into it any more.
-	insert(t, d, "a")
+	insert(t, db, "a")
 	after := d.Stats()
 	if after.Notifications != before.Notifications {
 		t.Errorf("the driver counted %d notifications, want %d", after.Notifications, before.Notifications)
@@ -59,9 +59,9 @@ func TestTheNotificationsOfTheHookAreCounted(t *testing.T) {
 // The frames of an open transaction are in the log, they belong to a
 // transaction that may still fail.
 func TestTheCommitBoundaryIsTheLastCompleteTransaction(t *testing.T) {
-	d, _ := newTestDriver(t)
-	createTable(t, d)
-	insert(t, d, "a")
+	d, db, _ := newTestDriver(t)
+	createTable(t, db)
+	insert(t, db, "a")
 	changes := scanAll(t, d)
 
 	want := changes[len(changes)-1].Pos.Frame
@@ -76,7 +76,7 @@ func TestTheCommitBoundaryIsTheLastCompleteTransaction(t *testing.T) {
 
 	// A transaction that spills into the log without committing.
 	ctx := context.Background()
-	conn, err := d.DB().Conn(ctx)
+	conn, err := db.Conn(ctx)
 	if err != nil {
 		t.Fatalf("conn: %v", err)
 	}
@@ -113,14 +113,14 @@ func TestTheCommitBoundaryIsTheLastCompleteTransaction(t *testing.T) {
 // number of transactions: a transaction that writes three pages reports one
 // frame more than a transaction that writes one page.
 func TestIncrementBoundaryComesFromTheWAL(t *testing.T) {
-	d, path := newTestDriver(t)
-	createTable(t, d)
+	d, db, path := newTestDriver(t)
+	createTable(t, db)
 
 	// A transaction that writes more than one page.
-	if _, err := d.DB().Exec("INSERT INTO t(v) VALUES(?)", string(make([]byte, 8000))); err != nil {
+	if _, err := db.Exec("INSERT INTO t(v) VALUES(?)", string(make([]byte, 8000))); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
-	insert(t, d, "a")
+	insert(t, db, "a")
 
 	// The notification of the hook.
 	var notified Notification
@@ -169,10 +169,12 @@ func TestResumeAfterRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if _, err := d.DB().Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
+	db := sql.OpenDB(d.Connector())
+	defer db.Close()
+	if _, err := db.Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
 		t.Fatalf("create table: %v", err)
 	}
-	insert(t, d, "before")
+	insert(t, db, "before")
 
 	batch, err := d.Scan(ctx)
 	if err != nil {
@@ -202,8 +204,10 @@ func TestResumeAfterRestart(t *testing.T) {
 		t.Fatalf("Open again: %v", err)
 	}
 	defer d2.Close()
+	db2 := sql.OpenDB(d2.Connector())
+	defer db2.Close()
 
-	insert(t, d2, "after")
+	insert(t, db2, "after")
 
 	var values []string
 	deadline := time.Now().Add(5 * time.Second)
@@ -223,7 +227,7 @@ func TestResumeAfterRestart(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	rows, err := d2.DB().Query("SELECT v FROM t ORDER BY id")
+	rows, err := db2.Query("SELECT v FROM t ORDER BY id")
 	if err != nil {
 		t.Fatalf("query: %v", err)
 	}
@@ -247,18 +251,18 @@ func TestResumeAfterRestart(t *testing.T) {
 // does not make a business write fail while the database is written
 // continuously.
 func TestCheckpointDoesNotBlockTheWrites(t *testing.T) {
-	d, _ := newTestDriver(t,
+	d, db, _ := newTestDriver(t,
 		WithScanInterval(10*time.Millisecond),
 		WithReclaimBytes(64<<10),
 		WithReclaimInterval(100*time.Millisecond),
 	)
-	createTable(t, d)
+	createTable(t, db)
 
 	errs := make(chan error, 1)
 	go func() {
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
-			if _, err := d.DB().Exec("INSERT INTO t(v) VALUES('x')"); err != nil {
+			if _, err := db.Exec("INSERT INTO t(v) VALUES('x')"); err != nil {
 				errs <- err
 				return
 			}
@@ -289,7 +293,7 @@ func TestCheckpointDoesNotBlockTheWrites(t *testing.T) {
 // database file holds every change that was committed and the snapshot is
 // the file alone.
 func TestTheSnapshotOfADatabaseWithoutAWriteAheadLog(t *testing.T) {
-	d, _ := newTestDriver(t)
+	d, db, _ := newTestDriver(t)
 	ctx := context.Background()
 
 	snapPath := filepath.Join(t.TempDir(), "snapshot.db")
@@ -308,8 +312,8 @@ func TestTheSnapshotOfADatabaseWithoutAWriteAheadLog(t *testing.T) {
 	}
 
 	// The capture continues after the snapshot.
-	createTable(t, d)
-	insert(t, d, "a")
+	createTable(t, db)
+	insert(t, db, "a")
 	batch, err := d.Scan(ctx)
 	if err != nil {
 		t.Fatalf("Scan: %v", err)
@@ -332,11 +336,13 @@ func TestSnapshotMatchesThePrimaryPageByPage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if _, err := d.DB().Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
+	db := sql.OpenDB(d.Connector())
+	defer db.Close()
+	if _, err := db.Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
 		t.Fatalf("create table: %v", err)
 	}
 	for range 100 {
-		insert(t, d, "value")
+		insert(t, db, "value")
 	}
 	if _, err := d.Scan(ctx); err != nil {
 		t.Fatalf("Scan: %v", err)
@@ -348,7 +354,7 @@ func TestSnapshotMatchesThePrimaryPageByPage(t *testing.T) {
 		t.Fatalf("Snapshot: %v", err)
 	}
 	for range 50 {
-		insert(t, d, "later")
+		insert(t, db, "later")
 	}
 	batch, err := d.Scan(ctx)
 	if err != nil {

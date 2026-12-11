@@ -694,13 +694,17 @@ func runPrimary() {
 	}()
 	writeReady(filepath.Join(dir, rolePrimary+".addr"), ln.Addr().String())
 
-	p := &primary{drv: drv, peer: peer}
+	// The driver does not own the business connections: the primary opens
+	// the pool of them with the connector of the driver.
+	db := sql.OpenDB(drv.Connector())
+	p := &primary{drv: drv, db: db, peer: peer}
 	p.serve()
 }
 
 // primary is the primary side of the relay inside a process.
 type primary struct {
 	drv  *driver.Driver
+	db   *sql.DB
 	peer *source.Peer
 }
 
@@ -749,6 +753,9 @@ func (p *primary) serve() {
 func (p *primary) close() {
 	if err := p.peer.Close(); err != nil {
 		fmt.Fprintf(os.Stderr, "close the source: %v\n", err)
+	}
+	if err := p.db.Close(); err != nil {
+		fmt.Fprintf(os.Stderr, "close the business connections: %v\n", err)
 	}
 	if err := p.drv.Close(); err != nil {
 		fmt.Fprintf(os.Stderr, "close the driver: %v\n", err)
@@ -800,11 +807,11 @@ func (p *primary) handle(line string) string {
 		if !ok {
 			return "err the command needs a statement"
 		}
-		if _, err := p.drv.DB().Exec(stmt); err != nil {
+		if _, err := p.db.Exec(stmt); err != nil {
 			return fmt.Sprintf("err %v", err)
 		}
 	case "delete":
-		if _, err := p.drv.DB().Exec("DELETE FROM accounts"); err != nil {
+		if _, err := p.db.Exec("DELETE FROM accounts"); err != nil {
 			return fmt.Sprintf("err %v", err)
 		}
 	case "vacuum":
@@ -812,7 +819,7 @@ func (p *primary) handle(line string) string {
 		// vacuum waits for the readers of the database.
 		var err error
 		for range 20 {
-			if _, err = p.drv.DB().Exec("VACUUM"); err == nil {
+			if _, err = p.db.Exec("VACUUM"); err == nil {
 				break
 			}
 			time.Sleep(50 * time.Millisecond)
@@ -891,7 +898,7 @@ func (p *primary) insert(n, perTx int) error {
 	if perTx < 1 {
 		perTx = 1
 	}
-	db := p.drv.DB()
+	db := p.db
 	written := 0
 	for written < n {
 		count := perTx
@@ -960,7 +967,7 @@ func (p *primary) insertAtRate(n, rate int) error {
 // snapshot of the log, and a snapshot may not be written any more when the
 // log was reset in the meantime.
 func (p *primary) insertOne() error {
-	db := p.drv.DB()
+	db := p.db
 	first, err := nextAccountID(db)
 	if err != nil {
 		return err
@@ -974,7 +981,7 @@ func (p *primary) insertOne() error {
 
 // insertEntries writes n rows into the entries table in one transaction.
 func (p *primary) insertEntries(n int) error {
-	db := p.drv.DB()
+	db := p.db
 	first, err := nextEntryID(db)
 	if err != nil {
 		return err
@@ -1020,7 +1027,7 @@ func accountName(id int64) string {
 
 // query runs a query on the primary database and returns the rows.
 func (p *primary) query(query string) (string, error) {
-	rows, err := readRows(p.drv.DB(), query)
+	rows, err := readRows(p.db, query)
 	if err != nil {
 		return "", err
 	}

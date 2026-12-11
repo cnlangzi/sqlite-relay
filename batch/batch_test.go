@@ -13,6 +13,7 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 
 	"github.com/cnlangzi/sqlite-relay/driver"
+	"github.com/cnlangzi/sqlite-relay/internal/conn"
 )
 
 // newTestWriter starts a writer on a fresh database.
@@ -63,23 +64,31 @@ func newTestWriterWithDeferredKey(t *testing.T) (*Writer, *sql.DB) {
 }
 
 // newTestDriver opens a driver on a fresh database.
-func newTestDriver(t *testing.T) *driver.Driver {
+//
+// The driver does not own the business connections: the test opens the pool
+// of them with the connector of the driver. The gate of the business is the
+// one the driver quiesces through.
+func newTestDriver(t *testing.T) (*driver.Driver, *sql.DB, conn.Quiescer) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "test.db")
-	// The scan interval is long: the periodic checkpoint of the driver holds
-	// a read transaction open, and a quiesce waits for it.
+	// The scan interval is long: the periodic work of the driver does not
+	// interfere with the batches of the test.
+	gate := conn.NewGate()
 	d, err := driver.Open(context.Background(),
 		driver.WithDSN(path+"?_journal_mode=WAL"),
 		driver.WithScanInterval(time.Hour),
+		driver.WithQuiescer(gate),
 	)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
 	t.Cleanup(func() { d.Close() })
-	if _, err := d.DB().Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
+	db := sql.OpenDB(d.Connector())
+	t.Cleanup(func() { db.Close() })
+	if _, err := db.Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
 		t.Fatalf("create table: %v", err)
 	}
-	return d
+	return d, db, gate
 }
 
 // scanAll collects the transactions the driver captured until it runs empty.
@@ -930,8 +939,8 @@ func TestTheCountersOfTheWriter(t *testing.T) {
 // TestTheDriverSeesOneTransactionPerBatch checks that a batch is one
 // transaction in the write-ahead log.
 func TestTheDriverSeesOneTransactionPerBatch(t *testing.T) {
-	d := newTestDriver(t)
-	w, err := New(d.DB(), WithMaxLinger(50*time.Millisecond))
+	d, db, _ := newTestDriver(t)
+	w, err := New(db, WithMaxLinger(50*time.Millisecond))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -965,8 +974,8 @@ func TestTheDriverSeesOneTransactionPerBatch(t *testing.T) {
 // TestTheQuiesceWaitsForTheBatchInFlight checks that the quiesce of the
 // driver waits for a batch that is in flight.
 func TestTheQuiesceWaitsForTheBatchInFlight(t *testing.T) {
-	d := newTestDriver(t)
-	w, err := New(d.DB(), WithMaxLinger(10*time.Millisecond))
+	_, db, gate := newTestDriver(t)
+	w, err := New(db, WithMaxLinger(10*time.Millisecond))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -987,7 +996,7 @@ func TestTheQuiesceWaitsForTheBatchInFlight(t *testing.T) {
 
 	quiesced := make(chan error, 1)
 	go func() {
-		quiesced <- d.Quiesce(ctx)
+		quiesced <- gate.Quiesce(ctx)
 	}()
 	select {
 	case err := <-quiesced:
@@ -1004,14 +1013,14 @@ func TestTheQuiesceWaitsForTheBatchInFlight(t *testing.T) {
 	}
 }
 
-// TestTheQuiesceThatBlocksReadsDoesNotStopTheBatch checks that a quiesce
-// that holds the reads back does not stop a batch that is in flight.
+// TestTheQuiesceDoesNotStopTheReadOfTheBatch checks that a quiesce does not
+// stop a read of a batch that is in flight.
 //
 // The action of the batch reads through the transaction it is given, the
 // read belongs to the transaction that was opened before the quiesce.
-func TestTheQuiesceThatBlocksReadsDoesNotStopTheBatch(t *testing.T) {
-	d := newTestDriver(t)
-	w, err := New(d.DB(), WithMaxLinger(10*time.Millisecond))
+func TestTheQuiesceDoesNotStopTheReadOfTheBatch(t *testing.T) {
+	_, db, gate := newTestDriver(t)
+	w, err := New(db, WithMaxLinger(10*time.Millisecond))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1036,7 +1045,7 @@ func TestTheQuiesceThatBlocksReadsDoesNotStopTheBatch(t *testing.T) {
 
 	quiesced := make(chan error, 1)
 	go func() {
-		quiesced <- d.QuiesceWith(ctx, driver.QuiesceOptions{BlockReads: true})
+		quiesced <- gate.Quiesce(ctx)
 	}()
 	time.Sleep(100 * time.Millisecond)
 	close(release)

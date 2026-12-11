@@ -2,6 +2,7 @@ package spool_test
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -42,7 +43,10 @@ func toPosition(p spool.Pos) driver.Position {
 }
 
 // newPrimary opens a driver on a fresh database.
-func newPrimary(t *testing.T, dir string) (*driver.Driver, string) {
+//
+// The driver does not own the business connections: the test opens the pool
+// of them with the connector of the driver.
+func newPrimary(t *testing.T, dir string) (*driver.Driver, *sql.DB, string) {
 	t.Helper()
 	path := filepath.Join(dir, "primary.db")
 	d, err := driver.Open(context.Background(),
@@ -53,7 +57,9 @@ func newPrimary(t *testing.T, dir string) (*driver.Driver, string) {
 		t.Fatalf("open the driver: %v", err)
 	}
 	t.Cleanup(func() { d.Close() })
-	return d, path
+	db := sql.OpenDB(d.Connector())
+	t.Cleanup(func() { db.Close() })
+	return d, db, path
 }
 
 // TestAcceptanceHandsTheDurableAckToTheDriver checks that the driver only
@@ -62,13 +68,13 @@ func newPrimary(t *testing.T, dir string) (*driver.Driver, string) {
 func TestAcceptanceHandsTheDurableAckToTheDriver(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
-	d, _ := newPrimary(t, dir)
+	d, db, _ := newPrimary(t, dir)
 
-	if _, err := d.DB().Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
+	if _, err := db.Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
 		t.Fatalf("create the table: %v", err)
 	}
 	for _, v := range []string{"a", "b", "c"} {
-		if _, err := d.DB().Exec("INSERT INTO t(v) VALUES(?)", v); err != nil {
+		if _, err := db.Exec("INSERT INTO t(v) VALUES(?)", v); err != nil {
 			t.Fatalf("insert: %v", err)
 		}
 	}
@@ -135,13 +141,13 @@ func TestAcceptanceHandsTheDurableAckToTheDriver(t *testing.T) {
 func TestAcceptanceResumesAfterRestart(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
-	d, _ := newPrimary(t, dir)
+	d, db, _ := newPrimary(t, dir)
 
-	if _, err := d.DB().Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
+	if _, err := db.Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
 		t.Fatalf("create the table: %v", err)
 	}
 	for _, v := range []string{"a", "b"} {
-		if _, err := d.DB().Exec("INSERT INTO t(v) VALUES(?)", v); err != nil {
+		if _, err := db.Exec("INSERT INTO t(v) VALUES(?)", v); err != nil {
 			t.Fatalf("insert: %v", err)
 		}
 	}
@@ -209,8 +215,10 @@ func TestAcceptanceResumesAfterRestart(t *testing.T) {
 		t.Fatalf("open the driver again: %v", err)
 	}
 	defer d2.Close()
+	db2 := sql.OpenDB(d2.Connector())
+	defer db2.Close()
 
-	if _, err := d2.DB().Exec("INSERT INTO t(v) VALUES('c')"); err != nil {
+	if _, err := db2.Exec("INSERT INTO t(v) VALUES('c')"); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
 	batch2, err := d2.Scan(ctx)
