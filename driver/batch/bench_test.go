@@ -2,7 +2,6 @@ package batch_test
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -39,26 +38,26 @@ func benchDriver(b *testing.B) (*driver.Driver, string) {
 //
 // Every operation of a batch is one insert, the same work the commit
 // benchmark of the driver does in a transaction of its own.
-func benchBatch(b *testing.B, cfg batch.Config) {
+func benchBatch(b *testing.B, opts ...batch.Option) {
 	d, path := benchDriver(b)
-	w, err := batch.New(d.DB(), cfg)
+	w, err := batch.New(d.DB(), opts...)
 	if err != nil {
 		b.Fatalf("New: %v", err)
 	}
 	defer w.Close()
 
 	ctx := context.Background()
-	op := batch.Op{Run: func(tx *sql.Tx) error {
+	action := func(tx *batch.Tx) error {
 		_, err := tx.Exec("INSERT INTO t(v) VALUES('x')")
 		return err
-	}}
+	}
 
 	tickets := make([]*batch.Ticket, 0, b.N)
 	b.ResetTimer()
 	for range b.N {
-		ticket, err := w.Submit(ctx, op)
+		ticket, err := w.Exec(ctx, action)
 		if err != nil {
-			b.Fatalf("submit: %v", err)
+			b.Fatalf("exec: %v", err)
 		}
 		tickets = append(tickets, ticket)
 	}
@@ -89,7 +88,7 @@ func benchBatch(b *testing.B, cfg batch.Config) {
 func BenchmarkBatchCommit(b *testing.B) {
 	for _, maxBatch := range []int{1, 16, 64, 128, 512} {
 		b.Run(fmt.Sprintf("maxbatch-%d", maxBatch), func(b *testing.B) {
-			benchBatch(b, batch.Config{MaxBatch: maxBatch})
+			benchBatch(b, batch.WithMaxBatchSize(maxBatch))
 		})
 	}
 }
@@ -99,7 +98,7 @@ func BenchmarkBatchCommit(b *testing.B) {
 func BenchmarkBatchLinger(b *testing.B) {
 	for _, linger := range []time.Duration{100 * time.Microsecond, time.Millisecond, 5 * time.Millisecond} {
 		b.Run(linger.String(), func(b *testing.B) {
-			benchBatch(b, batch.Config{Linger: linger})
+			benchBatch(b, batch.WithMaxLinger(linger))
 		})
 	}
 }
