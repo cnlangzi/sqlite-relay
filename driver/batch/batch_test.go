@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -405,17 +406,30 @@ func TestTheBatchIsSentWhenItIsFull(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	tickets := make([]*Ticket, 0, 4)
-	for range 4 {
-		ticket, err := w.Exec(ctx, func(tx *Tx) error { return nil })
-		if err != nil {
-			t.Fatalf("exec: %v", err)
-		}
-		tickets = append(tickets, ticket)
+	// The actions come in at the same time: the writer takes the batch as
+	// soon as it is full.
+	var wg sync.WaitGroup
+	tickets := make([]*Ticket, 4)
+	for i := range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ticket, err := w.Exec(ctx, func(tx *Tx) error { return nil })
+			if err != nil {
+				t.Errorf("exec: %v", err)
+				return
+			}
+			tickets[i] = ticket
+		}()
 	}
-	for _, ticket := range tickets {
+	wg.Wait()
+
+	for i, ticket := range tickets {
+		if ticket == nil {
+			continue
+		}
 		if err := ticket.Await(ctx); err != nil {
-			t.Fatalf("the batch was not sent: %v", err)
+			t.Errorf("the action %d was not sent with the batch: %v", i, err)
 		}
 	}
 }

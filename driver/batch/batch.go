@@ -21,7 +21,9 @@
 //
 // The writer takes the actions of a batch in one go: while it runs a batch,
 // it takes no new action, the callers wait for the commit. The memory of the
-// writer holds one batch.
+// writer holds one batch. An action of the batch must not hand an action to
+// the writer that runs it: the writer takes no new action while it runs a
+// batch, so the action would wait for a commit that waits for the action.
 //
 // Every write of the process belongs on the writer. A write that goes
 // directly to the pool fights the batch for the write lock of SQLite.
@@ -43,11 +45,11 @@ import (
 // ErrClosed reports that the writer is closed.
 var ErrClosed = errors.New("batch: the writer is closed")
 
-// ErrNotExecuted reports that an operation was not executed.
+// ErrNotExecuted reports that an action was not executed.
 //
-// The error of an operation that did not run wraps this error, so that the
-// caller can tell it from an operation that ran and failed.
-var ErrNotExecuted = errors.New("batch: the operation was not executed")
+// The error of an action that did not run wraps this error, so that the
+// caller can tell it from an action that ran and failed.
+var ErrNotExecuted = errors.New("batch: the action was not executed")
 
 // errBatchTimeout reports that a batch took more time than it was allowed
 // to.
@@ -273,7 +275,8 @@ func New(db *sql.DB, opts ...Option) (*Writer, error) {
 //
 // The writer runs the actions of a batch one after the other in one
 // transaction. While it runs a batch, it takes no new action: the callers
-// wait for the commit of the batch.
+// wait for the commit of the batch. An action of the batch must not call
+// Exec: it would wait for a commit that waits for the action.
 func (w *Writer) Exec(ctx context.Context, action func(*Tx) error) (*Ticket, error) {
 	if action == nil {
 		return nil, errors.New("batch: the action is nil")
@@ -392,11 +395,12 @@ func (w *Writer) nextBatch() ([]*pending, bool) {
 		w.mu.Lock()
 		full := len(w.queue) >= w.cfg.maxBatchSize
 		draining := w.draining
+		ch := w.changed
 		w.mu.Unlock()
 		if full || draining || !time.Now().Before(deadline) {
 			break
 		}
-		w.waitChange(deadline)
+		w.waitChange(ch, deadline)
 	}
 	w.mu.Lock()
 	batch := w.queue
@@ -431,10 +435,10 @@ func (w *Writer) waitFirst() bool {
 
 // waitChange waits until the state of the writer changes or the deadline is
 // over.
-func (w *Writer) waitChange(deadline time.Time) {
-	w.mu.Lock()
-	ch := w.changed
-	w.mu.Unlock()
+//
+// The channel is the one the caller read with the state: a change that comes
+// after the read closes it.
+func (w *Writer) waitChange(ch <-chan struct{}, deadline time.Time) {
 	delay := time.Until(deadline)
 	if delay <= 0 {
 		return
@@ -468,7 +472,7 @@ func (w *Writer) dispatch(batch []*pending) {
 	if err != nil {
 		// The batch never ran: every action of it is not executed.
 		for _, op := range batch {
-			op.err = &opError{err: err}
+			op.err = &actionError{err: err}
 		}
 		w.settle(batch)
 		return
@@ -479,13 +483,13 @@ func (w *Writer) dispatch(batch []*pending) {
 	for i, op := range batch {
 		if err := op.ctx.Err(); err != nil {
 			// The caller gave up before the action ran.
-			op.err = &opError{err: err}
+			op.err = &actionError{err: err}
 			continue
 		}
 		if time.Now().After(deadline) {
 			// The batch has taken its time: the rest of it does not run.
 			for _, rest := range batch[i:] {
-				rest.err = &opError{err: errBatchTimeout}
+				rest.err = &actionError{err: errBatchTimeout}
 			}
 			break
 		}
@@ -523,7 +527,7 @@ func (w *Writer) dispatch(batch []*pending) {
 			if op.started {
 				op.err = failure
 			} else {
-				op.err = &opError{err: failure}
+				op.err = &actionError{err: failure}
 			}
 		}
 	}
@@ -561,20 +565,20 @@ func (w *Writer) settle(batch []*pending) {
 func call(action func(*Tx) error, tx *Tx) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("batch: the operation panicked: %v", r)
+			err = fmt.Errorf("batch: the action panicked: %v", r)
 		}
 	}()
 	return action(tx)
 }
 
-// opError reports that an operation was not executed.
+// actionError reports that an action was not executed.
 //
-// The reason why the operation did not run is wrapped as well.
-type opError struct {
+// The reason why the action did not run is wrapped as well.
+type actionError struct {
 	err error
 }
 
-func (e *opError) Error() string {
+func (e *actionError) Error() string {
 	if e.err == nil {
 		return ErrNotExecuted.Error()
 	}
@@ -582,7 +586,7 @@ func (e *opError) Error() string {
 }
 
 // Unwrap returns the reason of the failure and ErrNotExecuted.
-func (e *opError) Unwrap() []error {
+func (e *actionError) Unwrap() []error {
 	if e.err == nil {
 		return []error{ErrNotExecuted}
 	}
