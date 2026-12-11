@@ -423,35 +423,36 @@ func readRows(t *testing.T, path string) []string {
 	return out
 }
 
-// countingQuiescer counts the quiesces of the driver.
+// countingQuiescer counts the holds of the driver.
 type countingQuiescer struct {
 	conn.Quiescer
 	mu       sync.Mutex
-	quiesced int
-	resumed  int
+	holds    int
+	released int
 }
 
-// Quiesce stops the business connections and counts the call.
-func (q *countingQuiescer) Quiesce(ctx context.Context) error {
+// Hold stops the business connections and counts the call.
+func (q *countingQuiescer) Hold(ctx context.Context) (func(), error) {
+	release, err := q.Quiescer.Hold(ctx)
 	q.mu.Lock()
-	q.quiesced++
+	q.holds++
 	q.mu.Unlock()
-	return q.Quiescer.Quiesce(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		q.mu.Lock()
+		q.released++
+		q.mu.Unlock()
+		release()
+	}, nil
 }
 
-// Resume lets the business connections continue and counts the call.
-func (q *countingQuiescer) Resume() {
-	q.mu.Lock()
-	q.resumed++
-	q.mu.Unlock()
-	q.Quiescer.Resume()
-}
-
-// counts returns the number of the quiesces and of the resumes.
+// counts returns the number of the holds and of the releases.
 func (q *countingQuiescer) counts() (int, int) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.quiesced, q.resumed
+	return q.holds, q.released
 }
 
 // TestTheReclaimStopsTheReads checks that the reclaim holds the reads of
@@ -476,12 +477,12 @@ func TestTheReclaimStopsTheReads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reclaim: %v", err)
 	}
-	quiesced, resumed := gate.counts()
-	if quiesced == 0 {
-		t.Fatal("the reclaim did not stop the reads")
+	holds, released := gate.counts()
+	if holds == 0 {
+		t.Fatal("the reclaim did not hold the business")
 	}
-	if resumed != quiesced {
-		t.Errorf("the reclaim resumed %d times, want %d", resumed, quiesced)
+	if released != holds {
+		t.Errorf("the reclaim gave the hold back %d times, want %d", released, holds)
 	}
 	if !res.Done {
 		t.Errorf("the reclaim did not write the log back: %+v", res)
@@ -551,5 +552,43 @@ func TestTheQuiesceDoesNotWaitForTheReadPin(t *testing.T) {
 	defer cancel()
 	if err := gate.Quiesce(ctx); err != nil {
 		t.Fatalf("the quiesce waited for the read pin: %v", err)
+	}
+}
+
+// TestTheReclaimGivesTheHoldBackWhenItGivesUp checks that a reclaim that
+// cannot hold the business in time does not leave the gate closed.
+//
+// A reader that holds its rows open longer than the stall budget blocks the
+// hold: the reclaim gives up and the business continues.
+func TestTheReclaimGivesTheHoldBackWhenItGivesUp(t *testing.T) {
+	gate := &countingQuiescer{Quiescer: conn.NewGate()}
+	d, db, _ := newTestDriver(t,
+		WithQuiescer(gate),
+		WithScanInterval(time.Hour),
+		WithReclaimBytes(32<<10),
+		WithReclaimInterval(time.Hour),
+		// The stall budget is half of the busy timeout.
+		WithBusyTimeout(200*time.Millisecond),
+	)
+	createTable(t, db)
+	insert(t, db, "a")
+	ackAll(t, d)
+
+	// A reader that holds its rows open: the hold cannot drain.
+	rows, err := db.Query("SELECT count(*) FROM t")
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	defer rows.Close()
+
+	res, err := d.reclaim(context.Background())
+	if err != nil {
+		t.Fatalf("reclaim: %v", err)
+	}
+	if res.Done {
+		t.Errorf("the reclaim wrote the log back while a reader held it: %+v", res)
+	}
+	if gate.Quiesced() {
+		t.Error("the reclaim left the gate closed")
 	}
 }

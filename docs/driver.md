@@ -283,10 +283,10 @@ When the context is done before the work in flight drained, the call returns
 the error of the context and the gate stays closed: the caller has to resume
 it.
 
-The reclaim of the driver stops the reads for the time of its checkpoint: a
+The reclaim of the driver holds the business for the time of its checkpoint: a
 reader holds a read mark on the log and a checkpoint cannot write the log
-back while a reader is there. The reclaim borrows the quiesce of the caller:
-a business that is already quiesced keeps its gate closed.
+back while a reader is there. The hold belongs to the driver: a business that
+is quiesced keeps its gate closed when the reclaim gives the hold back.
 
 The snapshot path does not need the quiesce.
 

@@ -293,6 +293,12 @@ func TestHookIsRestoredAfterAutocheckpoint(t *testing.T) {
 	d, db, _ := newTestDriver(t)
 	createTable(t, db)
 
+	// The driver checks the invariants of its connections on its own: the
+	// test stops the loop, so that the check of the test is the one that
+	// notices the change.
+	d.cancel()
+	d.wg.Wait()
+
 	conn, err := db.Conn(context.Background())
 	if err != nil {
 		t.Fatalf("conn: %v", err)

@@ -19,10 +19,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
-	"net/url"
 	"runtime"
-	"strings"
 	"sync"
 	"time"
 
@@ -36,8 +33,6 @@ const (
 	// defaultMaxOpenConns is the size of the write pool. SQLite has one
 	// writer, so a single connection is enough.
 	defaultMaxOpenConns = 1
-	// defaultBusyTimeout is the busy timeout of every connection.
-	defaultBusyTimeout = 5 * time.Second
 )
 
 // config holds the values of the options of a store.
@@ -108,7 +103,8 @@ func WithMaxOpenReadConns(n int) Option {
 
 // WithBusyTimeout sets the busy timeout of every connection.
 //
-// The driver and both pools use it.
+// The driver and both pools use it. A value that is not greater than zero is
+// the default of the driver: five seconds.
 func WithBusyTimeout(d time.Duration) Option {
 	return func(c *config) {
 		c.busyTimeout = d
@@ -193,9 +189,6 @@ func (c config) withDefaults() config {
 	if c.maxOpenReadConns < 0 {
 		c.maxOpenReadConns = defaultMaxOpenReadConns()
 	}
-	if c.busyTimeout <= 0 {
-		c.busyTimeout = defaultBusyTimeout
-	}
 	return c
 }
 
@@ -244,8 +237,10 @@ func Open(ctx context.Context, opts ...Option) (*Store, error) {
 	if cfg.readDSN == "" {
 		return nil, errors.New("store: the read DSN is empty")
 	}
-	readDSN, err := readOnlyDSN(cfg.readDSN)
-	if err != nil {
+	// The read pool opens the database read only. The DSN is checked
+	// before the driver opens the database: a store that does not open
+	// holds no pool.
+	if _, err := conn.ReadOnlyDSN(cfg.readDSN); err != nil {
 		return nil, err
 	}
 
@@ -270,11 +265,16 @@ func Open(ctx context.Context, opts ...Option) (*Store, error) {
 
 	// The read pool. Its connections are read only: they write nothing and
 	// they checkpoint nothing.
-	s.read = sql.OpenDB(conn.New(readDSN,
+	read, err := conn.New(cfg.readDSN,
 		conn.WithGate(gate),
 		conn.WithBusyTimeout(cfg.busyTimeout),
 		conn.WithReadOnly(),
-	))
+	)
+	if err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	s.read = sql.OpenDB(read)
 	s.read.SetMaxOpenConns(cfg.maxOpenReadConns)
 	if cfg.maxOpenReadConns > 0 {
 		s.read.SetMaxIdleConns(cfg.maxOpenReadConns)
@@ -294,6 +294,9 @@ func Open(ctx context.Context, opts ...Option) (*Store, error) {
 // transaction it is given, a read on another connection sees the state
 // before the batch. It must not end the transaction, the writer commits it
 // when the action is done.
+//
+// An action must not read through the read pool: the read waits for the gate
+// while the business is quiesced, and the quiesce waits for the action.
 //
 // The ticket settles the result of the action: the caller waits for the
 // commit of the batch with Await.
@@ -359,39 +362,26 @@ func (s *Store) Driver() *driver.Driver {
 // The writer is drained first: the actions that were submitted before the
 // close run and their tickets settle. Then the pools are closed and the
 // driver stops.
+//
+// The call returns the errors of the writer, of the pools and of the driver.
 func (s *Store) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
+		// The gate opens: the statements that wait for the resume do not
+		// wait forever.
+		s.gate.Resume()
 		if s.writer != nil {
 			err = s.writer.Close()
 		}
 		if s.write != nil {
-			_ = s.write.Close()
+			err = errors.Join(err, s.write.Close())
 		}
 		if s.read != nil {
-			_ = s.read.Close()
+			err = errors.Join(err, s.read.Close())
 		}
 		if s.drv != nil {
-			_ = s.drv.Close()
+			err = errors.Join(err, s.drv.Close())
 		}
 	})
 	return err
-}
-
-// readOnlyDSN turns the DSN of the read pool into a URI that opens the
-// database read only.
-//
-// The access mode of the URI replaces the one of the DSN: the read pool never
-// writes to the primary database.
-func readOnlyDSN(dsn string) (string, error) {
-	name, query, _ := strings.Cut(dsn, "?")
-	if !strings.HasPrefix(name, "file:") {
-		name = "file:" + url.PathEscape(name)
-	}
-	values, err := url.ParseQuery(query)
-	if err != nil {
-		return "", fmt.Errorf("store: read DSN: %w", err)
-	}
-	values.Set("mode", "ro")
-	return name + "?" + values.Encode(), nil
 }

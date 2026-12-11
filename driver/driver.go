@@ -305,9 +305,7 @@ func Open(ctx context.Context, opts ...Option) (*Driver, error) {
 		conns:  conn.NewRegistry(),
 	}
 	d.quiescer = cfg.Quiescer
-	if d.quiescer != nil {
-		d.gate = d.quiescer
-	}
+	d.gate = cfg.Quiescer
 	d.ctx, d.cancel = context.WithCancel(ctx)
 	// The first reclaim happens one interval after the driver started, not
 	// right away: a reclaim stops the business writers while it waits for the
@@ -321,12 +319,17 @@ func Open(ctx context.Context, opts ...Option) (*Driver, error) {
 
 	// The connections of the business. Every connection of them carries the
 	// WAL hook and the connection invariants.
-	d.business = conn.New(cfg.DSN,
+	business, err := conn.New(cfg.DSN,
 		conn.WithHook(d.walHook),
 		conn.WithBusyTimeout(cfg.BusyTimeout),
 		conn.WithRegistry(d.conns),
 		conn.WithGate(d.gate),
 	)
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	d.business = business
 
 	// The control connections. They are not gated: a quiesce must not stop
 	// the driver from checkpointing.

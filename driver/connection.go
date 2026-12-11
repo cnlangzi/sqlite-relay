@@ -1,7 +1,6 @@
 package driver
 
 import (
-	"context"
 	"database/sql"
 	"database/sql/driver"
 
@@ -17,24 +16,10 @@ import (
 // The quiescer counts the transactions and the rows that are in flight: a
 // quiesce waits for them to drain.
 //
-// The reclaim of the driver stops the reads for the time of its checkpoint.
-// It borrows the quiesce of the caller: when the business is already
-// quiesced, the reclaim does not open the gate again.
-type Quiescer interface {
-	// Quiesce stops the business connections and waits for the work in
-	// flight to drain.
-	Quiesce(ctx context.Context) error
-	// Resume lets the business connections continue.
-	Resume()
-	// Quiesced reports whether the business connections are stopped.
-	Quiesced() bool
-	// Wait blocks until the business connections continue.
-	Wait(ctx context.Context) error
-	// Enter reports that a transaction or a row is in flight.
-	Enter()
-	// Leave reports that a transaction or a row is over.
-	Leave()
-}
+// The reclaim of the driver holds the business for the time of its checkpoint.
+// The hold belongs to the driver: a business that is quiesced keeps its gate
+// closed when the hold is given back.
+type Quiescer = conn.Quiescer
 
 // Connector returns the connector of the business connections of the primary
 // database.
@@ -71,11 +56,15 @@ func (d *Driver) checkInvariants() error {
 
 // openPool opens a pool of the control connections of the driver.
 func (d *Driver) openPool(maxOpen int) (*sql.DB, error) {
-	db := sql.OpenDB(conn.New(d.cfg.DSN,
+	connector, err := conn.New(d.cfg.DSN,
 		conn.WithHook(d.walHook),
 		conn.WithBusyTimeout(d.cfg.BusyTimeout),
 		conn.WithRegistry(d.conns),
-	))
+	)
+	if err != nil {
+		return nil, err
+	}
+	db := sql.OpenDB(connector)
 	if maxOpen > 0 {
 		db.SetMaxOpenConns(maxOpen)
 		db.SetMaxIdleConns(maxOpen)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"fmt"
+	"reflect"
 	"sync"
 
 	"github.com/mattn/go-sqlite3"
@@ -30,8 +31,12 @@ type Conn struct {
 
 // Prepare implements driver.Conn.
 func (c *Conn) Prepare(query string) (driver.Stmt, error) {
-	if err := c.wait(context.Background()); err != nil {
+	counted, err := c.acquire(context.Background())
+	if err != nil {
 		return nil, err
+	}
+	if counted {
+		defer c.release()
 	}
 	stmt, err := c.conn.Prepare(query)
 	if err != nil {
@@ -45,8 +50,12 @@ func (c *Conn) Prepare(query string) (driver.Stmt, error) {
 // The gate is applied when the statement is prepared, so that the context of
 // the caller ends the wait for the resume.
 func (c *Conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
-	if err := c.wait(ctx); err != nil {
+	counted, err := c.acquire(ctx)
+	if err != nil {
 		return nil, err
+	}
+	if counted {
+		defer c.release()
 	}
 	stmt, err := c.conn.Prepare(query)
 	if err != nil {
@@ -75,18 +84,21 @@ func (c *Conn) Begin() (driver.Tx, error) {
 // The context of the caller is passed on, so that a writer that waits for the
 // resume can be cancelled.
 func (c *Conn) BeginTx(ctx context.Context, _ driver.TxOptions) (driver.Tx, error) {
-	if err := c.wait(ctx); err != nil {
+	// The transaction is counted before it starts: a quiesce that drains
+	// the gate cannot miss it.
+	counted, err := c.acquire(ctx)
+	if err != nil {
 		return nil, err
 	}
 	tx, err := c.conn.Begin()
 	if err != nil {
+		if counted {
+			c.release()
+		}
 		return nil, err
 	}
 	c.setInTx()
-	if c.gate != nil {
-		c.gate.Enter()
-	}
-	return &Tx{tx: tx, conn: c}, nil
+	return &Tx{tx: tx, conn: c, counted: counted}, nil
 }
 
 // Filename returns the name of the file of the database.
@@ -123,30 +135,27 @@ func (c *Conn) CheckInvariants() error {
 	return fmt.Errorf("conn: wal_autocheckpoint was set to %d on a managed connection, the WAL hook was replaced", n)
 }
 
-// wait blocks until the gate opens.
+// acquire blocks until the gate opens and counts the connection as work in
+// flight.
 //
-// A statement of a transaction that is already open is let through, otherwise
-// the transaction could never finish.
-func (c *Conn) wait(ctx context.Context) error {
-	if c.gate == nil {
-		return nil
+// It reports whether the connection was counted. The statements of a
+// transaction are not counted: the transaction holds the read mark and the
+// write lock already.
+func (c *Conn) acquire(ctx context.Context) (bool, error) {
+	if c.gate == nil || c.inTransaction() {
+		return false, nil
 	}
-	if c.inTransaction() {
-		return nil
+	if err := c.gate.Acquire(ctx); err != nil {
+		return false, err
 	}
-	return c.gate.Wait(ctx)
+	return true, nil
 }
 
-// track counts the rows of a query that runs outside of a transaction.
-//
-// The rows hold a read mark on the log until they are closed: a quiesce waits
-// for them, and so does the reclaim of the driver.
-func (c *Conn) track(rows driver.Rows) driver.Rows {
-	if c.gate == nil || c.inTransaction() {
-		return rows
+// release reports that the connection is done.
+func (c *Conn) release() {
+	if c.gate != nil {
+		c.gate.Release()
 	}
-	c.gate.Enter()
-	return &Rows{Rows: rows, gate: c.gate}
 }
 
 // setInTx marks the connection as being inside a transaction.
@@ -190,42 +199,64 @@ func (s *Stmt) NumInput() int {
 
 // Exec implements driver.Stmt.
 func (s *Stmt) Exec(args []driver.Value) (driver.Result, error) {
-	if err := s.conn.wait(context.Background()); err != nil {
+	counted, err := s.conn.acquire(context.Background())
+	if err != nil {
 		return nil, err
+	}
+	if counted {
+		defer s.conn.release()
 	}
 	return s.stmt.Exec(args) //nolint:staticcheck // a driver has to implement the deprecated methods of driver.Stmt
 }
 
 // Query implements driver.Stmt.
 func (s *Stmt) Query(args []driver.Value) (driver.Rows, error) {
-	if err := s.conn.wait(context.Background()); err != nil {
+	counted, err := s.conn.acquire(context.Background())
+	if err != nil {
 		return nil, err
 	}
 	rows, err := s.stmt.Query(args) //nolint:staticcheck // a driver has to implement the deprecated methods of driver.Stmt
 	if err != nil {
+		if counted {
+			s.conn.release()
+		}
 		return nil, err
 	}
-	return s.conn.track(rows), nil
+	if !counted {
+		return rows, nil
+	}
+	return &Rows{Rows: rows, gate: s.conn.gate}, nil
 }
 
 // ExecContext implements driver.StmtExecContext.
 func (s *Stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
-	if err := s.conn.wait(ctx); err != nil {
+	counted, err := s.conn.acquire(ctx)
+	if err != nil {
 		return nil, err
+	}
+	if counted {
+		defer s.conn.release()
 	}
 	return s.stmt.Exec(namedToValue(args)) //nolint:staticcheck // the statement is held as a driver.Stmt, whose methods are deprecated
 }
 
 // QueryContext implements driver.StmtQueryContext.
 func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
-	if err := s.conn.wait(ctx); err != nil {
+	counted, err := s.conn.acquire(ctx)
+	if err != nil {
 		return nil, err
 	}
 	rows, err := s.stmt.Query(namedToValue(args)) //nolint:staticcheck // the statement is held as a driver.Stmt, whose methods are deprecated
 	if err != nil {
+		if counted {
+			s.conn.release()
+		}
 		return nil, err
 	}
-	return s.conn.track(rows), nil
+	if !counted {
+		return rows, nil
+	}
+	return &Rows{Rows: rows, gate: s.conn.gate}, nil
 }
 
 // namedToValue turns the arguments of a statement into the values the
@@ -244,14 +275,17 @@ func namedToValue(args []driver.NamedValue) []driver.Value {
 type Tx struct {
 	tx   driver.Tx
 	conn *Conn
+	// counted reports whether the transaction was counted as work in
+	// flight.
+	counted bool
 }
 
 // Commit implements driver.Tx.
 func (t *Tx) Commit() error {
 	err := t.tx.Commit()
 	t.conn.clearInTx()
-	if t.conn.gate != nil {
-		t.conn.gate.Leave()
+	if t.counted {
+		t.conn.release()
 	}
 	return err
 }
@@ -260,13 +294,16 @@ func (t *Tx) Commit() error {
 func (t *Tx) Rollback() error {
 	err := t.tx.Rollback()
 	t.conn.clearInTx()
-	if t.conn.gate != nil {
-		t.conn.gate.Leave()
+	if t.counted {
+		t.conn.release()
 	}
 	return err
 }
 
 // Rows counts the rows of a query that are in flight.
+//
+// The wrapper forwards the optional interfaces of the rows of SQLite, so
+// that the column metadata of a query survives the gate.
 type Rows struct {
 	driver.Rows
 	gate Gate
@@ -288,7 +325,47 @@ func (r *Rows) Next(dest []driver.Value) error {
 	return err
 }
 
+// ColumnTypeDatabaseTypeName implements driver.RowsColumnTypeDatabaseTypeName.
+func (r *Rows) ColumnTypeDatabaseTypeName(index int) string {
+	if t, ok := r.Rows.(driver.RowsColumnTypeDatabaseTypeName); ok {
+		return t.ColumnTypeDatabaseTypeName(index)
+	}
+	return ""
+}
+
+// ColumnTypeLength implements driver.RowsColumnTypeLength.
+func (r *Rows) ColumnTypeLength(index int) (int64, bool) {
+	if t, ok := r.Rows.(driver.RowsColumnTypeLength); ok {
+		return t.ColumnTypeLength(index)
+	}
+	return 0, false
+}
+
+// ColumnTypePrecisionScale implements driver.RowsColumnTypePrecisionScale.
+func (r *Rows) ColumnTypePrecisionScale(index int) (int64, int64, bool) {
+	if t, ok := r.Rows.(driver.RowsColumnTypePrecisionScale); ok {
+		return t.ColumnTypePrecisionScale(index)
+	}
+	return 0, 0, false
+}
+
+// ColumnTypeNullable implements driver.RowsColumnTypeNullable.
+func (r *Rows) ColumnTypeNullable(index int) (bool, bool) {
+	if t, ok := r.Rows.(driver.RowsColumnTypeNullable); ok {
+		return t.ColumnTypeNullable(index)
+	}
+	return false, false
+}
+
+// ColumnTypeScanType implements driver.RowsColumnTypeScanType.
+func (r *Rows) ColumnTypeScanType(index int) reflect.Type {
+	if t, ok := r.Rows.(driver.RowsColumnTypeScanType); ok {
+		return t.ColumnTypeScanType(index)
+	}
+	return nil
+}
+
 // leave reports that the rows are over.
 func (r *Rows) leave() {
-	r.once.Do(func() { r.gate.Leave() })
+	r.once.Do(func() { r.gate.Release() })
 }

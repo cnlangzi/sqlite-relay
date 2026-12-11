@@ -12,7 +12,11 @@ import (
 func newTestDB(t *testing.T, gate Gate) *sql.DB {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "test.db")
-	db := sql.OpenDB(New(path+"?_journal_mode=WAL", WithGate(gate)))
+	connector, err := New(path+"?_journal_mode=WAL", WithGate(gate))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	db := sql.OpenDB(connector)
 	t.Cleanup(func() { db.Close() })
 	if _, err := db.Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
 		t.Fatalf("create the table: %v", err)
@@ -184,5 +188,31 @@ func TestTheGateCountsTheRowsOfATransaction(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the quiesce did not return after the transaction ended")
+	}
+}
+
+// TestTheRowsKeepTheirColumnTypes checks that the gate does not take the
+// column metadata of a query away.
+//
+// The rows of the driver of SQLite name the type of their columns: a query
+// that does not know them cannot scan its values.
+func TestTheRowsKeepTheirColumnTypes(t *testing.T) {
+	gate := NewGate()
+	db := newTestDB(t, gate)
+
+	rows, err := db.Query("SELECT id, v FROM t")
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	defer rows.Close()
+	types, err := rows.ColumnTypes()
+	if err != nil {
+		t.Fatalf("column types: %v", err)
+	}
+	if len(types) != 2 {
+		t.Fatalf("the query holds %d columns, want 2", len(types))
+	}
+	if got := types[0].DatabaseTypeName(); got != "INTEGER" {
+		t.Errorf("the first column is a %q, want INTEGER", got)
 	}
 }

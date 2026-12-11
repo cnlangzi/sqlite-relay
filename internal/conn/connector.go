@@ -71,8 +71,10 @@ func WithRegistry(r *Registry) Option {
 
 // WithReadOnly opens the connections read only.
 //
-// A read only connection writes nothing: it carries no WAL hook, it holds no
-// invariant of the journal mode and it is not recorded in a registry.
+// The DSN is turned into one that opens the database read only, whatever it
+// says. A read only connection writes nothing: it carries no WAL hook, it
+// holds no invariant of the journal mode and it is not recorded in a
+// registry.
 func WithReadOnly() Option {
 	return func(c *Connector) {
 		c.readOnly = true
@@ -83,7 +85,9 @@ func WithReadOnly() Option {
 //
 // The connector opens no connection of its own: the caller opens the pool it
 // belongs to.
-func New(dsn string, opts ...Option) *Connector {
+//
+// The call fails when the DSN of a read only connector cannot be parsed.
+func New(dsn string, opts ...Option) (*Connector, error) {
 	c := &Connector{dsn: dsn}
 	for _, opt := range opts {
 		opt(c)
@@ -91,8 +95,15 @@ func New(dsn string, opts ...Option) *Connector {
 	if c.busyTimeout <= 0 {
 		c.busyTimeout = defaultBusyTimeout
 	}
+	if c.readOnly {
+		readOnly, err := ReadOnlyDSN(c.dsn)
+		if err != nil {
+			return nil, err
+		}
+		c.dsn = readOnly
+	}
 	c.drv = &sqlite3.SQLiteDriver{ConnectHook: c.connectHook}
-	return c
+	return c, nil
 }
 
 // Connect opens a new physical connection and installs the invariants on it.
@@ -107,7 +118,9 @@ func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) {
 		return nil, fmt.Errorf("conn: unexpected connection type %T", conn)
 	}
 	mc := &Conn{conn: sc, gate: c.gate, hook: c.hook, registry: c.registry}
-	if c.registry != nil {
+	if c.registry != nil && !c.readOnly {
+		// A read only connection holds no hook that could get lost: it is
+		// not patrolled.
 		c.registry.add(mc)
 	}
 	return mc, nil
