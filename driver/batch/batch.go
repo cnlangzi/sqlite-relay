@@ -184,7 +184,7 @@ func (t *Tx) Query(query string, args ...any) (*sql.Rows, error) {
 // QueryRow runs a query in the transaction of the batch.
 //
 // A statement that takes over the transaction of the batch is refused: the
-// row holds the error of the refusal.
+// row holds an error that says why, the scan of the caller reports it.
 func (t *Tx) QueryRow(query string, args ...any) *sql.Row {
 	if sqlstmt.TransactionControl(query) {
 		t.ended = true
@@ -582,11 +582,15 @@ func (w *Writer) dispatch(batch []*pending) {
 //
 // The action that failed keeps its own error. The actions that ran get the
 // error of the batch, the ones that did not run get it with ErrNotExecuted
-// on top.
+// on top. An action that was skipped before the failure keeps the reason
+// why it did not run.
 func (w *Writer) settleFailure(batch []*pending, failure error, failed int) {
 	batchErr := &batchError{index: failed, err: failure}
 	for i, op := range batch {
 		switch {
+		case !op.started && op.err != nil:
+			// The action was skipped before the failure: it keeps the
+			// reason why it did not run.
 		case !op.started:
 			op.err = &actionError{err: batchErr}
 		case i == failed:

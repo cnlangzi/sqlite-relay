@@ -398,6 +398,44 @@ func TestAnActionThatEndsTheTransactionVoidsTheBatch(t *testing.T) {
 	}
 }
 
+// TestAnActionThatCommitsWithAStatementOfItsOwnVoidsTheBatch checks that an
+// action cannot commit the transaction of its batch with a statement that
+// holds more than one statement.
+func TestAnActionThatCommitsWithAStatementOfItsOwnVoidsTheBatch(t *testing.T) {
+	w, db := newTestWriter(t, WithMaxLinger(50*time.Millisecond))
+	ctx := context.Background()
+
+	ending, err := w.Exec(ctx, func(tx *Tx) error {
+		// The statement holds a commit of its own.
+		_, err := tx.Exec("INSERT INTO t(v) VALUES('a'); COMMIT")
+		return err
+	})
+	if err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+	never, err := w.Exec(ctx, func(tx *Tx) error {
+		return insert(tx, "b")
+	})
+	if err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+
+	if err := ending.Await(ctx); err == nil {
+		t.Fatal("the batch did not fail")
+	}
+	other := never.Await(ctx)
+	if !errors.Is(other, ErrBatchFailed) {
+		t.Errorf("the action reports %v, want %v", other, ErrBatchFailed)
+	}
+	if !errors.Is(other, ErrNotExecuted) {
+		t.Errorf("the action reports %v, want %v", other, ErrNotExecuted)
+	}
+	// The statement was refused, so the write of the action did not land.
+	if n := countRows(t, db, ""); n != 0 {
+		t.Errorf("the voided batch left %d rows behind, want 0", n)
+	}
+}
+
 // TestAFailedCommitFailsEveryAction checks that a batch whose commit fails
 // rolls back: every action of it gets an error and no write of the batch
 // lands in the database.
@@ -472,6 +510,46 @@ func TestAnActionWhoseContextIsDoneIsSkipped(t *testing.T) {
 	}
 	if n := countRows(t, db, ""); n != 1 {
 		t.Errorf("the database holds %d rows, want 1", n)
+	}
+}
+
+// TestASkippedActionKeepsTheReasonWhyItDidNotRun checks that an action that
+// was skipped keeps the reason why it did not run, even when the batch it
+// belongs to fails.
+func TestASkippedActionKeepsTheReasonWhyItDidNotRun(t *testing.T) {
+	w, db := newTestWriter(t, WithMaxLinger(100*time.Millisecond))
+	ctx := context.Background()
+	skippedCtx, cancel := context.WithCancel(ctx)
+
+	skipped, err := w.Exec(skippedCtx, func(tx *Tx) error {
+		return insert(tx, "skipped")
+	})
+	if err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+	failing, err := w.Exec(ctx, func(tx *Tx) error {
+		return errors.New("the action failed")
+	})
+	if err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+
+	// The writer collects the batch: the context of the first action is
+	// done before it runs, the second action fails.
+	cancel()
+
+	if err := failing.Await(ctx); err == nil {
+		t.Error("the failing action reports no error")
+	}
+	err = skipped.Await(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("the skipped action reports %v, want %v", err, context.Canceled)
+	}
+	if !errors.Is(err, ErrNotExecuted) {
+		t.Errorf("the skipped action reports %v, want %v", err, ErrNotExecuted)
+	}
+	if n := countRows(t, db, ""); n != 0 {
+		t.Errorf("the failed batch left %d rows behind, want 0", n)
 	}
 }
 

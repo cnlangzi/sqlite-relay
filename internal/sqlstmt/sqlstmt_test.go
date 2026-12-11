@@ -12,6 +12,7 @@ func TestTheFirstKeywordOfAStatement(t *testing.T) {
 		"-- a comment\nCOMMIT":         "COMMIT",
 		"/* a comment */ BEGIN":        "BEGIN",
 		"/* unclosed":                  "",
+		"\fCOMMIT":                     "COMMIT",
 		"":                             "",
 		"123":                          "",
 	}
@@ -35,6 +36,11 @@ func TestTheStatementsThatTakeOverTheTransaction(t *testing.T) {
 		"RELEASE sp",
 		"  commit  ",
 		"-- a comment\nCOMMIT",
+		"\fCOMMIT",
+		// The statements of the query are checked one by one.
+		"INSERT INTO t(v) VALUES('x'); COMMIT",
+		"INSERT INTO t(v) VALUES('x');\nROLLBACK",
+		"INSERT INTO t(v) VALUES('x'); SAVEPOINT sp",
 	} {
 		if !TransactionControl(query) {
 			t.Errorf("the statement %q is not recognized", query)
@@ -53,6 +59,17 @@ func TestTheStatementsOfTheWork(t *testing.T) {
 		"PRAGMA foreign_keys",
 		"UPDATE t SET v = 'y'",
 		"DELETE FROM t",
+		// A semicolon inside a string or a comment does not separate the
+		// statements.
+		"INSERT INTO t(v) VALUES('a;b')",
+		"INSERT INTO t(v) VALUES('a') -- ; COMMIT",
+		"INSERT INTO t(v) VALUES('a') /* ; COMMIT */",
+		"INSERT INTO t(v) VALUES('COMMIT')",
+		// A trigger holds statements of its own, and SQLite forbids the
+		// transaction control in them.
+		"CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log(v) VALUES('x'); END",
+		"CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE c SET n = n + 1; END",
+		"CREATE TABLE t(v TEXT DEFAULT 'trigger')",
 	} {
 		if TransactionControl(query) {
 			t.Errorf("the statement %q is refused", query)

@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 	"sync"
+
+	"github.com/cnlangzi/sqlite-relay/internal/sqlstmt"
 )
 
 // gate blocks new write transactions while the driver is quiesced.
@@ -132,7 +134,7 @@ var writeKeywords = map[string]bool{
 // hides a write behind a common table expression is recognised by the
 // keyword that follows the expression.
 func isWriteStatement(query string) bool {
-	word := firstKeyword(query)
+	word := sqlstmt.FirstKeyword(query)
 	if word == "" {
 		return false
 	}
@@ -149,7 +151,7 @@ func isWriteStatement(query string) bool {
 func withStatementIsWrite(query string) bool {
 	depth := 0
 	words := strings.FieldsFunc(query, func(r rune) bool {
-		return !isLetter(r) && r != '_'
+		return !sqlstmt.IsLetter(r) && r != '_'
 	})
 	for _, w := range words {
 		switch w {
@@ -175,36 +177,4 @@ func withStatementIsWrite(query string) bool {
 		}
 	}
 	return false
-}
-
-// firstKeyword returns the first SQL keyword of a statement.
-func firstKeyword(query string) string {
-	s := query
-	for {
-		s = strings.TrimLeft(s, " \t\r\n")
-		if strings.HasPrefix(s, "--") {
-			if i := strings.IndexByte(s, '\n'); i >= 0 {
-				s = s[i+1:]
-				continue
-			}
-			return ""
-		}
-		if strings.HasPrefix(s, "/*") {
-			if i := strings.Index(s, "*/"); i >= 0 {
-				s = s[i+2:]
-				continue
-			}
-			return ""
-		}
-		break
-	}
-	end := 0
-	for end < len(s) && (isLetter(rune(s[end])) || s[end] == '_') {
-		end++
-	}
-	return strings.ToUpper(s[:end])
-}
-
-func isLetter(c rune) bool {
-	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
