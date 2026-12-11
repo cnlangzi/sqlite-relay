@@ -68,10 +68,10 @@ func newTestDriver(t *testing.T) *driver.Driver {
 	path := filepath.Join(t.TempDir(), "test.db")
 	// The scan interval is long: the periodic checkpoint of the driver holds
 	// a read transaction open, and a quiesce waits for it.
-	d, err := driver.Open(context.Background(), driver.Config{
-		DSN:          path + "?_journal_mode=WAL",
-		ScanInterval: time.Hour,
-	})
+	d, err := driver.Open(context.Background(),
+		driver.WithDSN(path+"?_journal_mode=WAL"),
+		driver.WithScanInterval(time.Hour),
+	)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

@@ -18,12 +18,12 @@ import (
 // As long as that holds, SQLite cannot reset the WAL and overwrite frames
 // the consumer has not persisted yet.
 func TestBackfillNeverPassesAck(t *testing.T) {
-	d, _ := newTestDriver(t, Config{
-		ScanInterval: 10 * time.Millisecond,
+	d, _ := newTestDriver(t,
+		WithScanInterval(10*time.Millisecond),
 		// Keep the WAL bounded, the test writes for a few seconds.
-		ReclaimBytes:    1 << 20,
-		ReclaimInterval: 100 * time.Millisecond,
-	})
+		WithReclaimBytes(1<<20),
+		WithReclaimInterval(100*time.Millisecond),
+	)
 	createTable(t, d)
 
 	stop := make(chan struct{})
@@ -91,12 +91,12 @@ func TestBackfillNeverPassesAck(t *testing.T) {
 // TestCheckpointStaysBehindTheAck checks that a checkpoint does not write
 // back frames the consumer has not acknowledged.
 func TestCheckpointStaysBehindTheAck(t *testing.T) {
-	d, _ := newTestDriver(t, Config{
-		ScanInterval: 10 * time.Millisecond,
+	d, _ := newTestDriver(t,
+		WithScanInterval(10*time.Millisecond),
 		// The reclaim must not interfere with the measurement.
-		ReclaimBytes:    1 << 30,
-		ReclaimInterval: time.Hour,
-	})
+		WithReclaimBytes(1<<30),
+		WithReclaimInterval(time.Hour),
+	)
 	createTable(t, d)
 	insert(t, d, "a")
 
@@ -139,12 +139,12 @@ func TestCheckpointStaysBehindTheAck(t *testing.T) {
 // TestReclaimKeepsTheWALBounded checks that the WAL space is given back to
 // SQLite while the consumer keeps up.
 func TestReclaimKeepsTheWALBounded(t *testing.T) {
-	d, path := newTestDriver(t, Config{
-		ScanInterval:    10 * time.Millisecond,
-		ReclaimBytes:    256 << 10,
-		ReclaimInterval: 200 * time.Millisecond,
-		ReclaimTimeout:  5 * time.Second,
-	})
+	d, path := newTestDriver(t,
+		WithScanInterval(10*time.Millisecond),
+		WithReclaimBytes(256<<10),
+		WithReclaimInterval(200*time.Millisecond),
+		WithReclaimTimeout(5*time.Second),
+	)
 	createTable(t, d)
 
 	stop := make(chan struct{})
@@ -220,13 +220,13 @@ func TestReclaimKeepsTheWALBounded(t *testing.T) {
 // TestTruncateStartsANewGeneration checks that the WAL can be shrunk and
 // that the increments continue in the new generation.
 func TestTruncateStartsANewGeneration(t *testing.T) {
-	d, path := newTestDriver(t, Config{
-		ScanInterval:      10 * time.Millisecond,
-		ReclaimBytes:      32 << 10,
-		ReclaimInterval:   50 * time.Millisecond,
-		ReclaimTimeout:    5 * time.Second,
-		TruncateOnReclaim: true,
-	})
+	d, path := newTestDriver(t,
+		WithScanInterval(10*time.Millisecond),
+		WithReclaimBytes(32<<10),
+		WithReclaimInterval(50*time.Millisecond),
+		WithReclaimTimeout(5*time.Second),
+		WithTruncateOnReclaim(true),
+	)
 	createTable(t, d)
 	insert(t, d, "a")
 
@@ -280,7 +280,7 @@ func TestTruncateStartsANewGeneration(t *testing.T) {
 // TestSnapshotIsValidAndComplete checks that a snapshot is a valid database
 // and that the increments after it bring the database up to date.
 func TestSnapshotIsValidAndComplete(t *testing.T) {
-	d, path := newTestDriver(t, Config{ScanInterval: 10 * time.Millisecond})
+	d, path := newTestDriver(t, WithScanInterval(10*time.Millisecond))
 	createTable(t, d)
 	for i := range 50 {
 		insert(t, d, fmt.Sprintf("value-%d", i))
@@ -336,7 +336,7 @@ func TestSnapshotIsValidAndComplete(t *testing.T) {
 // TestSnapshotSurvivesAConcurrentWrite checks that a snapshot is not torn
 // when the database is written while it is taken.
 func TestSnapshotSurvivesAConcurrentWrite(t *testing.T) {
-	d, _ := newTestDriver(t, Config{ScanInterval: 10 * time.Millisecond})
+	d, _ := newTestDriver(t, WithScanInterval(10*time.Millisecond))
 	createTable(t, d)
 	for i := range 20 {
 		insert(t, d, fmt.Sprintf("value-%d", i))

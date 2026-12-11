@@ -20,7 +20,7 @@ import (
 // A swallowed notification costs a wake-up and nothing else: the scan finds
 // the commit anyway.
 func TestTheNotificationsOfTheHookAreCounted(t *testing.T) {
-	d, _ := newTestDriver(t, Config{EventBuffer: 1})
+	d, _ := newTestDriver(t, WithEventBuffer(1))
 	createTable(t, d)
 	scanAll(t, d)
 
@@ -59,7 +59,7 @@ func TestTheNotificationsOfTheHookAreCounted(t *testing.T) {
 // The frames of an open transaction are in the log, they belong to a
 // transaction that may still fail.
 func TestTheCommitBoundaryIsTheLastCompleteTransaction(t *testing.T) {
-	d, _ := newTestDriver(t, Config{})
+	d, _ := newTestDriver(t)
 	createTable(t, d)
 	insert(t, d, "a")
 	changes := scanAll(t, d)
@@ -113,7 +113,7 @@ func TestTheCommitBoundaryIsTheLastCompleteTransaction(t *testing.T) {
 // number of transactions: a transaction that writes three pages reports one
 // frame more than a transaction that writes one page.
 func TestIncrementBoundaryComesFromTheWAL(t *testing.T) {
-	d, path := newTestDriver(t, Config{})
+	d, path := newTestDriver(t)
 	createTable(t, d)
 
 	// A transaction that writes more than one page.
@@ -165,7 +165,7 @@ func TestResumeAfterRestart(t *testing.T) {
 	dsn := path + "?_journal_mode=WAL"
 
 	ctx := context.Background()
-	d, err := Open(ctx, Config{DSN: dsn, ScanInterval: 20 * time.Millisecond})
+	d, err := Open(ctx, WithDSN(dsn), WithScanInterval(20*time.Millisecond))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -197,7 +197,7 @@ func TestResumeAfterRestart(t *testing.T) {
 	rogue.Close()
 
 	// The driver continues at the persisted position.
-	d2, err := Open(ctx, Config{DSN: dsn, ScanInterval: 20 * time.Millisecond, ResumePosition: &resume})
+	d2, err := Open(ctx, WithDSN(dsn), WithScanInterval(20*time.Millisecond), WithResumePosition(resume))
 	if err != nil {
 		t.Fatalf("Open again: %v", err)
 	}
@@ -247,11 +247,11 @@ func TestResumeAfterRestart(t *testing.T) {
 // does not make a business write fail while the database is written
 // continuously.
 func TestCheckpointDoesNotBlockTheWrites(t *testing.T) {
-	d, _ := newTestDriver(t, Config{
-		ScanInterval:    10 * time.Millisecond,
-		ReclaimBytes:    64 << 10,
-		ReclaimInterval: 100 * time.Millisecond,
-	})
+	d, _ := newTestDriver(t,
+		WithScanInterval(10*time.Millisecond),
+		WithReclaimBytes(64<<10),
+		WithReclaimInterval(100*time.Millisecond),
+	)
 	createTable(t, d)
 
 	errs := make(chan error, 1)
@@ -289,7 +289,7 @@ func TestCheckpointDoesNotBlockTheWrites(t *testing.T) {
 // database file holds every change that was committed and the snapshot is
 // the file alone.
 func TestTheSnapshotOfADatabaseWithoutAWriteAheadLog(t *testing.T) {
-	d, _ := newTestDriver(t, Config{})
+	d, _ := newTestDriver(t)
 	ctx := context.Background()
 
 	snapPath := filepath.Join(t.TempDir(), "snapshot.db")
@@ -328,7 +328,7 @@ func TestSnapshotMatchesThePrimaryPageByPage(t *testing.T) {
 	dsn := path + "?_journal_mode=WAL"
 	ctx := context.Background()
 
-	d, err := Open(ctx, Config{DSN: dsn, ScanInterval: 20 * time.Millisecond})
+	d, err := Open(ctx, WithDSN(dsn), WithScanInterval(20*time.Millisecond))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

@@ -18,9 +18,7 @@ write to the business path.
 ### Opening the driver
 
 ```go
-d, err := driver.Open(ctx, driver.Config{
-    DSN: "file:/var/lib/app/app.db?_journal_mode=WAL",
-})
+d, err := driver.Open(ctx, driver.WithDSN("file:/var/lib/app/app.db?_journal_mode=WAL"))
 if err != nil {
     return err
 }
@@ -92,7 +90,7 @@ The acknowledgement is about the local spool. It does not wait for the remote
 side and it does not say that the remote side holds the data.
 
 The acknowledged position has to be persisted. After a restart the driver
-takes it in `Config.ResumePosition` and continues there. Without it the
+takes it in `driver.WithResumePosition` and continues there. Without it the
 driver starts at the beginning of the current WAL generation and hands out
 the transactions that are still in the WAL. The consumer recognises the ones
 it has seen already by their position.

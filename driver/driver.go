@@ -33,8 +33,8 @@ import (
 // follows it.
 var ErrSnapshotRequired = errors.New("driver: a new snapshot is required")
 
-// Config configures a Driver.
-type Config struct {
+// config holds the values of the options of a driver.
+type config struct {
 	// DSN is the mattn DSN of the primary database.
 	DSN string
 	// BusyTimeout is the busy timeout every managed connection runs with.
@@ -75,7 +75,7 @@ const (
 	defaultEventBuffer     = 64
 )
 
-func (c Config) withDefaults() Config {
+func (c config) withDefaults() config {
 	if c.BusyTimeout <= 0 {
 		c.BusyTimeout = defaultBusyTimeout
 	}
@@ -100,13 +100,101 @@ func (c Config) withDefaults() Config {
 	return c
 }
 
+// Option sets a value of the configuration of a driver.
+type Option func(*config)
+
+// WithDSN sets the DSN of the primary database.
+//
+// It is a mattn DSN that points at a file on disk. A database that lives in
+// memory has no WAL and cannot be captured.
+func WithDSN(dsn string) Option {
+	return func(c *config) {
+		c.DSN = dsn
+	}
+}
+
+// WithBusyTimeout sets the busy timeout every managed connection runs with.
+func WithBusyTimeout(d time.Duration) Option {
+	return func(c *config) {
+		c.BusyTimeout = d
+	}
+}
+
+// WithScanInterval sets the interval of the periodic scan that backs up the
+// commit notifications.
+func WithScanInterval(d time.Duration) Option {
+	return func(c *config) {
+		c.ScanInterval = d
+	}
+}
+
+// WithReclaimBytes sets the size of the WAL above which the driver tries to
+// give the WAL space back to SQLite.
+func WithReclaimBytes(n int64) Option {
+	return func(c *config) {
+		c.ReclaimBytes = n
+	}
+}
+
+// WithReclaimInterval sets the shortest interval between two reclaim attempts.
+func WithReclaimInterval(d time.Duration) Option {
+	return func(c *config) {
+		c.ReclaimInterval = d
+	}
+}
+
+// WithReclaimTimeout bounds how long a reclaim waits for the capture position
+// to be acknowledged.
+func WithReclaimTimeout(d time.Duration) Option {
+	return func(c *config) {
+		c.ReclaimTimeout = d
+	}
+}
+
+// WithSnapshotRetries sets the number of times a snapshot is retried before it
+// gives up.
+func WithSnapshotRetries(n int) Option {
+	return func(c *config) {
+		c.SnapshotRetries = n
+	}
+}
+
+// WithTruncateOnReclaim lets the reclaim shrink the WAL file.
+func WithTruncateOnReclaim(b bool) Option {
+	return func(c *config) {
+		c.TruncateOnReclaim = b
+	}
+}
+
+// WithMaxOpenConns bounds the size of the business connection pool.
+func WithMaxOpenConns(n int) Option {
+	return func(c *config) {
+		c.MaxOpenConns = n
+	}
+}
+
+// WithEventBuffer sets the size of the notification channel.
+func WithEventBuffer(n int) Option {
+	return func(c *config) {
+		c.EventBuffer = n
+	}
+}
+
+// WithResumePosition sets the capture position the driver continues from. It
+// is the position a snapshot returned.
+func WithResumePosition(pos Position) Option {
+	return func(c *config) {
+		c.ResumePosition = &pos
+	}
+}
+
 // captureAttempts is the number of times a capture round is retried when the
 // WAL moves while it is read.
 const captureAttempts = 5
 
 // Driver captures the committed changes of a SQLite database.
 type Driver struct {
-	cfg Config
+	cfg config
 
 	db       *sql.DB
 	ctlDB    *sql.DB
@@ -188,7 +276,14 @@ type Driver struct {
 }
 
 // Open opens the primary database and starts the driver.
-func Open(ctx context.Context, cfg Config) (*Driver, error) {
+//
+// The options that the caller does not set keep their default. A value that
+// is not greater than zero is a value that was not set.
+func Open(ctx context.Context, opts ...Option) (*Driver, error) {
+	cfg := config{}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
 	cfg = cfg.withDefaults()
 	if cfg.DSN == "" {
 		return nil, errors.New("driver: the DSN is empty")

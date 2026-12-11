@@ -104,9 +104,7 @@ func run() error {
 	// The business opens the driver and it writes with the connection of
 	// the driver. The driver owns every connection to the primary database
 	// inside the process.
-	drv, err := driver.Open(ctx, driver.Config{
-		DSN: filepath.Join(root, databaseID) + "?_journal_mode=WAL",
-	})
+	drv, err := driver.Open(ctx, driver.WithDSN(filepath.Join(root, databaseID)+"?_journal_mode=WAL"))
 	if err != nil {
 		return fmt.Errorf("open the driver: %w", err)
 	}

@@ -327,10 +327,10 @@ func TestCaptureResumesAfterARestart(t *testing.T) {
 
 	// The runtime and the driver start again on the same database and the
 	// same spool.
-	d2, err := driver.Open(context.Background(), driver.Config{
-		DSN:          path + "?_journal_mode=WAL",
-		ScanInterval: 20 * time.Millisecond,
-	})
+	d2, err := driver.Open(context.Background(),
+		driver.WithDSN(path+"?_journal_mode=WAL"),
+		driver.WithScanInterval(20*time.Millisecond),
+	)
 	if err != nil {
 		t.Fatalf("open the driver again: %v", err)
 	}

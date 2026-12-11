@@ -646,13 +646,13 @@ func runPrimary() {
 	if reclaimInterval <= 0 {
 		reclaimInterval = 20 * time.Millisecond
 	}
-	drv, err := driver.Open(ctx, driver.Config{
-		DSN:             dsn,
-		ScanInterval:    20 * time.Millisecond,
-		ReclaimBytes:    1 << 20,
-		ReclaimInterval: reclaimInterval,
-		ReclaimTimeout:  10 * time.Second,
-	})
+	drv, err := driver.Open(ctx,
+		driver.WithDSN(dsn),
+		driver.WithScanInterval(20*time.Millisecond),
+		driver.WithReclaimBytes(1<<20),
+		driver.WithReclaimInterval(reclaimInterval),
+		driver.WithReclaimTimeout(10*time.Second),
+	)
 	if err != nil {
 		fatal("open the driver: %v", err)
 	}

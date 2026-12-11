@@ -41,7 +41,7 @@ func TestPreCheckpointedDatabaseIsAccepted(t *testing.T) {
 		t.Fatalf("checkpoint: %v", err)
 	}
 
-	d, err := Open(context.Background(), Config{DSN: dsn, ScanInterval: 20 * time.Millisecond})
+	d, err := Open(context.Background(), WithDSN(dsn), WithScanInterval(20*time.Millisecond))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -59,7 +59,7 @@ func TestPreCheckpointedDatabaseIsAccepted(t *testing.T) {
 // The reader starts at the beginning of the WAL again when it is reset,
 // which happens when the WAL moves while it is read.
 func TestBatchDoesNotRepeatCapturedTransactions(t *testing.T) {
-	d, _ := newTestDriver(t, Config{})
+	d, _ := newTestDriver(t)
 	createTable(t, d)
 	insert(t, d, "a")
 	insert(t, d, "b")
@@ -92,7 +92,7 @@ func TestBatchDoesNotRepeatCapturedTransactions(t *testing.T) {
 // reuses them without preparing them again, so the gate has to be applied
 // when the statement runs.
 func TestQuiesceBlocksPreparedStatements(t *testing.T) {
-	d, _ := newTestDriver(t, Config{})
+	d, _ := newTestDriver(t)
 	createTable(t, d)
 
 	stmt, err := d.DB().Prepare("INSERT INTO t(v) VALUES(?)")
@@ -136,7 +136,7 @@ func TestQuiesceBlocksPreparedStatements(t *testing.T) {
 // TestQuiesceHonoursTheCallerContext checks that a writer that waits for
 // the resume can be cancelled by its own context.
 func TestQuiesceHonoursTheCallerContext(t *testing.T) {
-	d, _ := newTestDriver(t, Config{})
+	d, _ := newTestDriver(t)
 	createTable(t, d)
 
 	if err := d.Quiesce(context.Background()); err != nil {
@@ -158,7 +158,7 @@ func TestQuiesceHonoursTheCallerContext(t *testing.T) {
 // TestQuiesceBlocksReadsWhenAsked checks that read transactions are held back
 // when the caller asks for it.
 func TestQuiesceBlocksReadsWhenAsked(t *testing.T) {
-	d, _ := newTestDriver(t, Config{})
+	d, _ := newTestDriver(t)
 	createTable(t, d)
 
 	if err := d.QuiesceWith(context.Background(), QuiesceOptions{BlockReads: true}); err != nil {
@@ -196,7 +196,7 @@ func TestQuiesceBlocksReadsWhenAsked(t *testing.T) {
 // TestResetOfTheWALWithUncapturedFramesIsReported checks that the driver
 // notices a reset of the WAL that lost frames it had not captured.
 func TestResetOfTheWALWithUncapturedFramesIsReported(t *testing.T) {
-	d, _ := newTestDriver(t, Config{ScanInterval: 10 * time.Millisecond})
+	d, _ := newTestDriver(t, WithScanInterval(10*time.Millisecond))
 	createTable(t, d)
 	insert(t, d, "a")
 	scanAll(t, d)
@@ -225,7 +225,7 @@ func TestResetOfTheWALWithUncapturedFramesIsReported(t *testing.T) {
 // generation reports the loss again and the consumer rebuilds its chain over
 // and over.
 func TestTheResetOfTheWALIsNotReportedTwice(t *testing.T) {
-	d, _ := newTestDriver(t, Config{ScanInterval: 10 * time.Millisecond})
+	d, _ := newTestDriver(t, WithScanInterval(10*time.Millisecond))
 	createTable(t, d)
 	insert(t, d, "a")
 	scanAll(t, d)
@@ -254,7 +254,7 @@ func TestTheResetOfTheWALIsNotReportedTwice(t *testing.T) {
 // the cursor into a generation that is gone and the driver would report the
 // loss of frames that it never saw.
 func TestTheGenerationIsReadFromTheLogOnTheDisk(t *testing.T) {
-	d, path := newTestDriver(t, Config{ScanInterval: 10 * time.Millisecond})
+	d, path := newTestDriver(t, WithScanInterval(10*time.Millisecond))
 	createTable(t, d)
 	insert(t, d, "a")
 	scanAll(t, d)
@@ -262,10 +262,10 @@ func TestTheGenerationIsReadFromTheLogOnTheDisk(t *testing.T) {
 	// Another log of the same page size: its header names another
 	// generation.
 	other := filepath.Join(t.TempDir(), "other.db")
-	otherDriver, err := Open(context.Background(), Config{
-		DSN:          other + "?_journal_mode=WAL",
-		ScanInterval: 10 * time.Millisecond,
-	})
+	otherDriver, err := Open(context.Background(),
+		WithDSN(other+"?_journal_mode=WAL"),
+		WithScanInterval(10*time.Millisecond),
+	)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -308,7 +308,7 @@ func TestTheGenerationIsReadFromTheLogOnTheDisk(t *testing.T) {
 // a loss that never happened and the consumer rebuilds its chain over and
 // over.
 func TestTheFramesOfAnotherGenerationAreNotLost(t *testing.T) {
-	d, path := newTestDriver(t, Config{ScanInterval: 10 * time.Millisecond})
+	d, path := newTestDriver(t, WithScanInterval(10*time.Millisecond))
 	createTable(t, d)
 	insert(t, d, "a")
 	scanAll(t, d)
@@ -321,10 +321,10 @@ func TestTheFramesOfAnotherGenerationAreNotLost(t *testing.T) {
 	// The log on the disk names another generation: the frames the periodic
 	// scan counts belong to that generation.
 	other := filepath.Join(t.TempDir(), "other.db")
-	otherDriver, err := Open(context.Background(), Config{
-		DSN:          other + "?_journal_mode=WAL",
-		ScanInterval: 10 * time.Millisecond,
-	})
+	otherDriver, err := Open(context.Background(),
+		WithDSN(other+"?_journal_mode=WAL"),
+		WithScanInterval(10*time.Millisecond),
+	)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -382,10 +382,10 @@ func TestResumePositionOfAnotherGenerationNeedsASnapshot(t *testing.T) {
 		t.Fatalf("create: %v", err)
 	}
 
-	_, err = Open(context.Background(), Config{
-		DSN:            dsn,
-		ResumePosition: &Position{Salt1: 1, Salt2: 2, Frame: 3},
-	})
+	_, err = Open(context.Background(),
+		WithDSN(dsn),
+		WithResumePosition(Position{Salt1: 1, Salt2: 2, Frame: 3}),
+	)
 	if !errors.Is(err, ErrSnapshotRequired) {
 		t.Fatalf("the error does not ask for a new snapshot: %v", err)
 	}
@@ -394,7 +394,7 @@ func TestResumePositionOfAnotherGenerationNeedsASnapshot(t *testing.T) {
 // TestHookIsRestoredAfterAutocheckpoint checks that the driver puts its WAL
 // hook back on a connection whose automatic checkpoint was switched on.
 func TestHookIsRestoredAfterAutocheckpoint(t *testing.T) {
-	d, _ := newTestDriver(t, Config{})
+	d, _ := newTestDriver(t)
 	createTable(t, d)
 
 	conn, err := d.DB().Conn(context.Background())
@@ -432,7 +432,7 @@ func TestHookIsRestoredAfterAutocheckpoint(t *testing.T) {
 // TestCaptureAckOfAnOlderGenerationIsIgnored checks that a late
 // acknowledgement does not move the acknowledged position back.
 func TestCaptureAckOfAnOlderGenerationIsIgnored(t *testing.T) {
-	d, _ := newTestDriver(t, Config{})
+	d, _ := newTestDriver(t)
 	createTable(t, d)
 	insert(t, d, "a")
 	batch, err := d.Scan(context.Background())
@@ -463,13 +463,13 @@ func TestCaptureAckOfAnOlderGenerationIsIgnored(t *testing.T) {
 // back and dropped, the checkpoint manager never releases its read mark and
 // the driver stops checkpointing and reclaiming.
 func TestNewGenerationIsAcknowledgedAndReclaimed(t *testing.T) {
-	d, path := newTestDriver(t, Config{
-		ScanInterval:      10 * time.Millisecond,
-		ReclaimBytes:      32 << 10,
-		ReclaimInterval:   50 * time.Millisecond,
-		ReclaimTimeout:    5 * time.Second,
-		TruncateOnReclaim: true,
-	})
+	d, path := newTestDriver(t,
+		WithScanInterval(10*time.Millisecond),
+		WithReclaimBytes(32<<10),
+		WithReclaimInterval(50*time.Millisecond),
+		WithReclaimTimeout(5*time.Second),
+		WithTruncateOnReclaim(true),
+	)
 	createTable(t, d)
 	for _, v := range []string{"a", "b", "c", "d", "e"} {
 		insert(t, d, v)
@@ -509,7 +509,7 @@ func TestNewGenerationIsAcknowledgedAndReclaimed(t *testing.T) {
 // the current one: a reset of the log that lost nothing must not ask for a
 // new snapshot.
 func TestTheBoundaryOfTheLogFollowsTheGeneration(t *testing.T) {
-	d, _ := newTestDriver(t, Config{})
+	d, _ := newTestDriver(t)
 	createTable(t, d)
 	insert(t, d, "a")
 	scanAll(t, d)
@@ -547,7 +547,7 @@ func TestTheBoundaryOfTheLogFollowsTheGeneration(t *testing.T) {
 // does not know which ones they are. A reset of the log does not take them
 // away from the consumer.
 func TestTheFramesThatPredateTheDriverAreNotLost(t *testing.T) {
-	d, _ := newTestDriver(t, Config{})
+	d, _ := newTestDriver(t)
 	createTable(t, d)
 	insert(t, d, "a")
 	scanAll(t, d)

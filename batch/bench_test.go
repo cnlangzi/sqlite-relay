@@ -20,10 +20,10 @@ func benchDriver(b *testing.B) (*driver.Driver, string) {
 	b.Helper()
 	dir := b.TempDir()
 	path := filepath.Join(dir, "bench.db")
-	d, err := driver.Open(context.Background(), driver.Config{
-		DSN:          path + "?_journal_mode=WAL",
-		ScanInterval: time.Hour,
-	})
+	d, err := driver.Open(context.Background(),
+		driver.WithDSN(path+"?_journal_mode=WAL"),
+		driver.WithScanInterval(time.Hour),
+	)
 	if err != nil {
 		b.Fatalf("Open: %v", err)
 	}
