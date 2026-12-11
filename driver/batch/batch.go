@@ -12,12 +12,18 @@
 // it over the process, a package level variable or a dependency injection.
 // SQLite has one writer, two writers of a process fight for the write lock.
 //
-// An action runs inside the transaction of its batch. It must not begin,
-// commit, roll back or savepoint the transaction itself, neither with SQL nor
-// with the methods of the transaction: an action that ends the transaction
-// voids the whole batch. It must read through the transaction it is given, a
-// read on another connection sees the state before the batch. It must not
-// keep the transaction, the writer commits it when the action is done.
+// An action runs inside the transaction of its batch. The transaction
+// belongs to the writer: the statements that take it over are refused, and
+// an action that ends the transaction voids the whole batch. It must read
+// through the transaction it is given, a read on another connection sees the
+// state before the batch. It must not keep the transaction, the writer
+// commits it when the action is done.
+//
+// The batch of an action is one transaction: an action that fails rolls the
+// whole batch back, and no write of the batch lands in the database. The
+// caller can hand the actions of the batch to the writer again, the
+// database holds none of them. An action that did not run at all reports
+// ErrNotExecuted: it never ran and it had no effect outside the database.
 //
 // The writer takes the actions of a batch in one go: while it runs a batch,
 // it takes no new action, the callers wait for the commit. The memory of the
@@ -40,6 +46,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/cnlangzi/sqlite-relay/internal/sqlstmt"
 )
 
 // ErrClosed reports that the writer is closed.
@@ -51,9 +59,24 @@ var ErrClosed = errors.New("batch: the writer is closed")
 // caller can tell it from an action that ran and failed.
 var ErrNotExecuted = errors.New("batch: the action was not executed")
 
+// ErrBatchFailed reports that the batch of an action was rolled back and
+// did not commit.
+//
+// The error that made the batch fail is wrapped: the error of the action
+// that failed or the error of the commit. The error of the action that
+// failed does not wrap ErrBatchFailed, so that the caller can tell it from
+// the actions that went down with it.
+var ErrBatchFailed = errors.New("batch: the batch was rolled back")
+
 // errBatchTimeout reports that a batch took more time than it was allowed
 // to.
 var errBatchTimeout = errors.New("batch: the batch took too long")
+
+// errTxEnded reports that an action tried to take over the transaction of
+// its batch.
+//
+// The writer owns the transaction: an action that ends it voids the batch.
+var errTxEnded = errors.New("batch: the action must not end the transaction of its batch")
 
 // config holds the values of the options of a writer.
 type config struct {
@@ -128,22 +151,54 @@ func WithMaxTxDuration(d time.Duration) Option {
 type Tx struct {
 	tx  *sql.Tx
 	ctx context.Context
+	// ended reports that the action tried to take over the transaction.
+	ended bool
 }
 
 // Exec runs a statement in the transaction of the batch.
+//
+// A statement that takes over the transaction of the batch is refused: the
+// writer owns the transaction. A raw commit would put the writes of the
+// batch in the database behind the back of the writer, and the batch could
+// not be rolled back anymore.
 func (t *Tx) Exec(query string, args ...any) (sql.Result, error) {
+	if sqlstmt.TransactionControl(query) {
+		t.ended = true
+		return nil, errTxEnded
+	}
 	return t.tx.ExecContext(t.ctx, query, args...)
 }
 
 // Query runs a query in the transaction of the batch.
+//
+// A statement that takes over the transaction of the batch is refused: the
+// writer owns the transaction.
 func (t *Tx) Query(query string, args ...any) (*sql.Rows, error) {
+	if sqlstmt.TransactionControl(query) {
+		t.ended = true
+		return nil, errTxEnded
+	}
 	return t.tx.QueryContext(t.ctx, query, args...)
 }
 
 // QueryRow runs a query in the transaction of the batch.
+//
+// A statement that takes over the transaction of the batch is refused: the
+// row holds the error of the refusal.
 func (t *Tx) QueryRow(query string, args ...any) *sql.Row {
+	if sqlstmt.TransactionControl(query) {
+		t.ended = true
+		return t.tx.QueryRowContext(t.ctx, refusedQuery)
+	}
 	return t.tx.QueryRowContext(t.ctx, query, args...)
 }
+
+// refusedQuery is the query that QueryRow runs when an action tries to take
+// over the transaction.
+//
+// The query fails on purpose, so that the row holds the error of the
+// refusal when the caller scans it.
+const refusedQuery = `SELECT 1 FROM "the action must not end the transaction of its batch"`
 
 // Ticket is the handle of an action that was submitted.
 type Ticket struct {
@@ -158,8 +213,10 @@ type Ticket struct {
 // Await returns it.
 //
 // The error of the ticket is nil when the action ran and its batch
-// committed. It is the error of the action when the action failed. It
-// wraps ErrNotExecuted when the action did not run at all.
+// committed. It is the error of the action when the action failed. It wraps
+// ErrBatchFailed when the batch was rolled back because of another action
+// or because the commit failed. It wraps ErrNotExecuted when the action
+// did not run at all.
 func (t *Ticket) Await(ctx context.Context) error {
 	// The result of a batch that is done wins over the context.
 	select {
@@ -451,17 +508,10 @@ func (w *Writer) waitChange(ch <-chan struct{}, deadline time.Time) {
 	}
 }
 
-// savepoint is the name of the savepoint of an action.
-//
-// The name is used again for the next action: the savepoint of an action is
-// released before the next one begins.
-const savepoint = "batch_op"
-
 // dispatch runs the actions of a batch in one transaction.
 //
-// Every action gets a savepoint of its own, so that an action that fails
-// does not take the others down with it. The failure of the batch takes all
-// of them down.
+// The batch is one transaction: an action that fails rolls the whole batch
+// back, so that no write of the batch lands in the database.
 func (w *Writer) dispatch(batch []*pending) {
 	// The gate opens after the commit: the callers wait for the whole
 	// batch.
@@ -480,9 +530,13 @@ func (w *Writer) dispatch(batch []*pending) {
 
 	deadline := time.Now().Add(w.cfg.maxTxDuration)
 	var failure error
+	// failed is the place of the action that failed in the batch, -1 when
+	// the failure is not the fault of an action.
+	failed := -1
 	for i, op := range batch {
 		if err := op.ctx.Err(); err != nil {
-			// The caller gave up before the action ran.
+			// The caller gave up before the action ran: the action is
+			// skipped, it does not take the batch down.
 			op.err = &actionError{err: err}
 			continue
 		}
@@ -493,22 +547,20 @@ func (w *Writer) dispatch(batch []*pending) {
 			}
 			break
 		}
-		if _, err := tx.Exec("SAVEPOINT " + savepoint); err != nil {
-			failure = err
-			break
-		}
 		op.started = true
 		w.ops.Add(1)
-		if err := call(op.action, &Tx{tx: tx, ctx: op.ctx}); err != nil {
-			// The action failed: only its own writes are rolled back.
-			if _, err := tx.Exec("ROLLBACK TO " + savepoint); err != nil {
-				failure = err
-				break
-			}
-			op.err = err
-		}
-		if _, err := tx.Exec("RELEASE " + savepoint); err != nil {
+		btx := &Tx{tx: tx, ctx: op.ctx}
+		if err := call(op.action, btx); err != nil {
+			// The action failed: the whole batch goes down with it.
 			failure = err
+			failed = i
+			break
+		}
+		if btx.ended {
+			// The action tried to take over the transaction: the batch is
+			// void.
+			failure = errTxEnded
+			failed = i
 			break
 		}
 	}
@@ -521,17 +573,28 @@ func (w *Writer) dispatch(batch []*pending) {
 		_ = tx.Rollback()
 	}
 	if failure != nil {
-		// The batch failed as a whole: every action of it gets the same
-		// error. The ones that did not run get ErrNotExecuted on top.
-		for _, op := range batch {
-			if op.started {
-				op.err = failure
-			} else {
-				op.err = &actionError{err: failure}
-			}
-		}
+		w.settleFailure(batch, failure, failed)
 	}
 	w.settle(batch)
+}
+
+// settleFailure hands the result of a batch that failed to its tickets.
+//
+// The action that failed keeps its own error. The actions that ran get the
+// error of the batch, the ones that did not run get it with ErrNotExecuted
+// on top.
+func (w *Writer) settleFailure(batch []*pending, failure error, failed int) {
+	batchErr := &batchError{index: failed, err: failure}
+	for i, op := range batch {
+		switch {
+		case !op.started:
+			op.err = &actionError{err: batchErr}
+		case i == failed:
+			op.err = failure
+		default:
+			op.err = batchErr
+		}
+	}
 }
 
 // openGate takes the actions of the callers again.
@@ -561,7 +624,7 @@ func (w *Writer) settle(batch []*pending) {
 // call runs the action of a batch.
 //
 // A panic of the action is caught and turned into an error, so that the
-// rest of the batch can go on.
+// batch goes down with it instead of the writer.
 func call(action func(*Tx) error, tx *Tx) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -569,6 +632,31 @@ func call(action func(*Tx) error, tx *Tx) (err error) {
 		}
 	}()
 	return action(tx)
+}
+
+// batchError reports that the batch was rolled back and did not commit.
+//
+// The error that made the batch fail is wrapped. When an action of the
+// batch failed, the place of the action in the batch is part of the
+// message, so that the caller can find the action that has to be looked at.
+type batchError struct {
+	// index is the place of the action that failed in the batch, counted
+	// from zero. It is -1 when no action failed, the commit of the batch
+	// failed.
+	index int
+	err   error
+}
+
+func (e *batchError) Error() string {
+	if e.index < 0 {
+		return fmt.Sprintf("%v: %v", ErrBatchFailed, e.err)
+	}
+	return fmt.Sprintf("%v, the action %d of the batch failed: %v", ErrBatchFailed, e.index+1, e.err)
+}
+
+// Unwrap returns the error that made the batch fail and ErrBatchFailed.
+func (e *batchError) Unwrap() []error {
+	return []error{e.err, ErrBatchFailed}
 }
 
 // actionError reports that an action was not executed.
