@@ -19,6 +19,9 @@
 // Every write of the process belongs on the writer. A write that goes
 // directly to the pool fights the batch for the write lock of SQLite.
 //
+// The writer waits at the BEGIN of a batch while the driver is quiesced, so
+// a close that comes during a quiesce waits for the resume.
+//
 // The keys of an operation are reserved for the invalidation of a read
 // cache. This version ignores them.
 package batch
@@ -42,6 +45,10 @@ var ErrClosed = errors.New("batch: the writer is closed")
 // caller can tell it from an operation that ran and failed.
 var ErrNotExecuted = errors.New("batch: the operation was not executed")
 
+// errBatchTimeout reports that a batch took more time than it was allowed
+// to.
+var errBatchTimeout = errors.New("batch: the batch took too long")
+
 // Config configures a Writer.
 type Config struct {
 	// MaxBatch is the number of operations a batch holds at most.
@@ -51,7 +58,8 @@ type Config struct {
 	Linger time.Duration
 	// MaxDuration is the time the transaction of a batch may take from
 	// BEGIN to COMMIT. The writer commits the batch at the boundary of an
-	// operation when the time is up.
+	// operation when the time is up. The operations of the batch that did
+	// not run yet fail with ErrNotExecuted, the caller submits them again.
 	MaxDuration time.Duration
 	// QueueSize is the number of operations the queue of the writer holds.
 	QueueSize int
@@ -282,6 +290,8 @@ func (w *Writer) Close() error {
 		w.submitted.Wait()
 		close(w.drain)
 		w.wg.Wait()
+		// The cancel comes after the drain: the writer may not abort a
+		// batch that is in flight.
 		w.cancel()
 	})
 	return nil
@@ -382,7 +392,7 @@ func (w *Writer) dispatch(batch []*pending) {
 		if time.Now().After(deadline) {
 			// The batch has taken its time: the rest of it does not run.
 			for _, rest := range batch[i:] {
-				rest.err = &opError{}
+				rest.err = &opError{err: errBatchTimeout}
 			}
 			break
 		}

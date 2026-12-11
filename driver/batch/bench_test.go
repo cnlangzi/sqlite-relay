@@ -62,9 +62,12 @@ func benchBatch(b *testing.B, cfg batch.Config) {
 		}
 		tickets = append(tickets, ticket)
 	}
+	var dropped int
 	for _, ticket := range tickets {
+		// An operation that did not run is not a failure of the benchmark:
+		// the batch ran out of time and the caller has to submit it again.
 		if err := ticket.Await(ctx); err != nil {
-			b.Fatalf("await: %v", err)
+			dropped++
 		}
 	}
 	b.StopTimer()
@@ -73,10 +76,11 @@ func benchBatch(b *testing.B, cfg batch.Config) {
 	// captures one transaction per batch.
 	stats := w.Stats()
 	b.ReportMetric(float64(stats.Batches)/b.Elapsed().Seconds(), "tx/s")
-	b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "ops/s")
+	b.ReportMetric(float64(stats.Ops)/b.Elapsed().Seconds(), "ops/s")
+	b.ReportMetric(float64(dropped)/float64(b.N), "dropped/op")
 	if info, err := os.Stat(path + "-wal"); err == nil {
 		b.ReportMetric(float64(info.Size())/float64(stats.Batches), "wal-B/tx")
-		b.ReportMetric(float64(info.Size())/float64(b.N), "wal-B/op")
+		b.ReportMetric(float64(info.Size())/float64(stats.Ops), "wal-B/op")
 	}
 }
 

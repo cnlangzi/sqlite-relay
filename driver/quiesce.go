@@ -84,12 +84,13 @@ func (g *gate) waitStatement(ctx context.Context, query string, conn *managedCon
 	if !g.active() {
 		return nil
 	}
+	// A statement that continues a transaction that was opened before the
+	// quiesce is not blocked, otherwise the transaction could never finish.
+	if conn != nil && conn.inTransaction() {
+		return nil
+	}
 	write := isWriteStatement(query)
-	if !write {
-		if !g.readsBlocked() {
-			return nil
-		}
-	} else if conn != nil && conn.inTransaction() {
+	if !write && !g.readsBlocked() {
 		return nil
 	}
 	return g.wait(ctx, write)

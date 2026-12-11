@@ -668,6 +668,9 @@ func TestTheQuiesceWaitsForTheBatchInFlight(t *testing.T) {
 
 // TestTheQuiesceThatBlocksReadsDoesNotStopTheBatch checks that a quiesce
 // that holds the reads back does not stop a batch that is in flight.
+//
+// The operation of the batch reads through the transaction it is given, the
+// read belongs to the transaction that was opened before the quiesce.
 func TestTheQuiesceThatBlocksReadsDoesNotStopTheBatch(t *testing.T) {
 	d := newTestDriver(t)
 	w, err := New(d.DB(), Config{Linger: 10 * time.Millisecond})
@@ -682,6 +685,10 @@ func TestTheQuiesceThatBlocksReadsDoesNotStopTheBatch(t *testing.T) {
 	ticket, err := w.Submit(ctx, Op{Run: func(tx *sql.Tx) error {
 		close(started)
 		<-release
+		var n int
+		if err := tx.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil {
+			return err
+		}
 		return insert(tx, "x")
 	}})
 	if err != nil {
