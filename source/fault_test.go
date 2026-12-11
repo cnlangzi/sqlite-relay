@@ -1,6 +1,7 @@
 package source
 
 import (
+	"database/sql"
 	"os"
 	"path/filepath"
 	"testing"
@@ -110,7 +111,9 @@ func TestTheChainIsRebuiltWhenTheLogIsGone(t *testing.T) {
 	// The primary writes: the log of the new generation shows up and the
 	// driver knows the generation of the log. The table of the copy may be
 	// gone: the log held it and the log is gone.
-	if _, err := d2.DB().Exec("CREATE TABLE t2(id INTEGER PRIMARY KEY)"); err != nil {
+	db2 := sql.OpenDB(d2.Connector())
+	defer db2.Close()
+	if _, err := db2.Exec("CREATE TABLE t2(id INTEGER PRIMARY KEY)"); err != nil {
 		t.Fatalf("create the table: %v", err)
 	}
 

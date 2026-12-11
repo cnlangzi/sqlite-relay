@@ -5,8 +5,8 @@
 // write-ahead log once, so the number of transactions and the growth of the
 // log drop.
 //
-// The writer works on the *sql.DB it is given, the pool of the driver. It
-// opens no connection of its own.
+// The writer works on the *sql.DB it is given. It opens no connection of its
+// own.
 //
 // The library holds no writer of its own: the caller creates one and shares
 // it over the process, a package level variable or a dependency injection.
@@ -297,7 +297,7 @@ type pending struct {
 // New starts a writer that batches the actions of the callers.
 //
 // The writer uses the connections of db and opens none of its own. The db is
-// the pool of the driver, d.DB().
+// the write pool of the caller.
 //
 // The options that the caller does not set keep their default. A value that
 // is not greater than zero is a value that was not set.

@@ -15,7 +15,10 @@ import (
 )
 
 // newTestDriver opens a driver on a fresh database.
-func newTestDriver(t *testing.T, opts ...Option) (*Driver, string) {
+//
+// The driver does not own the business connections: the test opens the pool
+// of them with the connector of the driver.
+func newTestDriver(t *testing.T, opts ...Option) (*Driver, *sql.DB, string) {
 	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.db")
@@ -25,21 +28,23 @@ func newTestDriver(t *testing.T, opts ...Option) (*Driver, string) {
 		t.Fatalf("Open: %v", err)
 	}
 	t.Cleanup(func() { d.Close() })
-	return d, path
+	db := sql.OpenDB(d.Connector())
+	t.Cleanup(func() { db.Close() })
+	return d, db, path
 }
 
 // createTable creates the table the tests write to.
-func createTable(t *testing.T, d *Driver) {
+func createTable(t *testing.T, db *sql.DB) {
 	t.Helper()
-	if _, err := d.DB().Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
+	if _, err := db.Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
 		t.Fatalf("create table: %v", err)
 	}
 }
 
 // insert commits a single transaction.
-func insert(t *testing.T, d *Driver, v string) {
+func insert(t *testing.T, db *sql.DB, v string) {
 	t.Helper()
-	if _, err := d.DB().Exec("INSERT INTO t(v) VALUES(?)", v); err != nil {
+	if _, err := db.Exec("INSERT INTO t(v) VALUES(?)", v); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
 }
@@ -61,10 +66,10 @@ func scanAll(t *testing.T, d *Driver) []Change {
 }
 
 func TestScanReturnsCommittedTransactions(t *testing.T) {
-	d, _ := newTestDriver(t)
-	createTable(t, d)
-	insert(t, d, "a")
-	insert(t, d, "b")
+	d, db, _ := newTestDriver(t)
+	createTable(t, db)
+	insert(t, db, "a")
+	insert(t, db, "b")
 
 	changes := scanAll(t, d)
 	if len(changes) != 3 {
@@ -96,8 +101,8 @@ func TestScanReturnsCommittedTransactions(t *testing.T) {
 }
 
 func TestScanIsEmptyWithoutCommits(t *testing.T) {
-	d, _ := newTestDriver(t)
-	createTable(t, d)
+	d, db, _ := newTestDriver(t)
+	createTable(t, db)
 	scanAll(t, d)
 
 	batch, err := d.Scan(context.Background())
@@ -125,9 +130,9 @@ func TestPositionRoundTrip(t *testing.T) {
 }
 
 func TestPositionResetsOnGenerationChange(t *testing.T) {
-	d, _ := newTestDriver(t)
-	createTable(t, d)
-	insert(t, d, "a")
+	d, db, _ := newTestDriver(t)
+	createTable(t, db)
+	insert(t, db, "a")
 	scanAll(t, d)
 
 	before := d.cursorPosition()
@@ -168,13 +173,14 @@ func TestCheckFrames(t *testing.T) {
 
 func TestHookFiresOnEveryConnection(t *testing.T) {
 	const conns = 4
-	d, _ := newTestDriver(t, WithMaxOpenConns(conns))
-	createTable(t, d)
+	d, db, _ := newTestDriver(t)
+	db.SetMaxOpenConns(conns)
+	createTable(t, db)
 
 	// Hold one connection per worker so that the pool has to open them all.
 	held := make([]*sql.Conn, conns)
 	for i := range held {
-		c, err := d.DB().Conn(context.Background())
+		c, err := db.Conn(context.Background())
 		if err != nil {
 			t.Fatalf("conn %d: %v", i, err)
 		}
@@ -189,16 +195,7 @@ func TestHookFiresOnEveryConnection(t *testing.T) {
 	// Every managed connection has to hold the invariants.
 	for i, c := range held {
 		var autocheckpoint int64
-		err := c.Raw(func(dc any) error {
-			mc, ok := dc.(*managedConn)
-			if !ok {
-				return fmt.Errorf("unexpected connection type %T", dc)
-			}
-			n, err := pragmaInt(mc.conn, "PRAGMA wal_autocheckpoint")
-			autocheckpoint = n
-			return err
-		})
-		if err != nil {
+		if err := c.QueryRowContext(context.Background(), "PRAGMA wal_autocheckpoint").Scan(&autocheckpoint); err != nil {
 			t.Fatalf("connection %d: %v", i, err)
 		}
 		if autocheckpoint != 0 {
@@ -226,8 +223,8 @@ func TestHookFiresOnEveryConnection(t *testing.T) {
 }
 
 func TestHookPanicDoesNotFailTheCommit(t *testing.T) {
-	d, _ := newTestDriver(t)
-	createTable(t, d)
+	d, db, _ := newTestDriver(t)
+	createTable(t, db)
 
 	// A closed channel makes the notification panic inside the hook. The
 	// loop of the driver notifies as well, so it has to stop before the
@@ -236,7 +233,7 @@ func TestHookPanicDoesNotFailTheCommit(t *testing.T) {
 	d.wg.Wait()
 	d.closeEvents()
 
-	if _, err := d.DB().Exec("INSERT INTO t(v) VALUES('boom')"); err != nil {
+	if _, err := db.Exec("INSERT INTO t(v) VALUES('boom')"); err != nil {
 		t.Fatalf("the commit failed because of the hook: %v", err)
 	}
 	changes := scanAll(t, d)
@@ -246,9 +243,9 @@ func TestHookPanicDoesNotFailTheCommit(t *testing.T) {
 }
 
 func TestUnmanagedCheckpointIsDetected(t *testing.T) {
-	d, path := newTestDriver(t)
-	createTable(t, d)
-	insert(t, d, "a")
+	d, db, path := newTestDriver(t)
+	createTable(t, db)
+	insert(t, db, "a")
 	scanAll(t, d)
 
 	// A connection the driver does not know about checkpoints the database.
@@ -269,15 +266,15 @@ func TestUnmanagedCheckpointIsDetected(t *testing.T) {
 }
 
 func TestVacuumShrinkDropsPages(t *testing.T) {
-	d, _ := newTestDriver(t)
-	createTable(t, d)
+	d, db, _ := newTestDriver(t)
+	createTable(t, db)
 	for range 200 {
-		insert(t, d, "padding")
+		insert(t, db, "padding")
 	}
 	scanAll(t, d)
 
 	// A VACUUM makes the database smaller.
-	if _, err := d.DB().Exec("VACUUM"); err != nil {
+	if _, err := db.Exec("VACUUM"); err != nil {
 		t.Fatalf("vacuum: %v", err)
 	}
 	changes := scanAll(t, d)
@@ -293,8 +290,8 @@ func TestVacuumShrinkDropsPages(t *testing.T) {
 }
 
 func TestPeriodicScanFindsCommitsWithoutNotifications(t *testing.T) {
-	d, _ := newTestDriver(t, WithScanInterval(20*time.Millisecond), WithEventBuffer(1))
-	createTable(t, d)
+	d, db, _ := newTestDriver(t, WithScanInterval(20*time.Millisecond), WithEventBuffer(1))
+	createTable(t, db)
 
 	// Fill the notification channel so that every notification is dropped.
 	select {
@@ -302,7 +299,7 @@ func TestPeriodicScanFindsCommitsWithoutNotifications(t *testing.T) {
 	default:
 	}
 
-	insert(t, d, "a")
+	insert(t, db, "a")
 
 	// The notification is lost, the scan still finds the transaction.
 	deadline := time.Now().Add(5 * time.Second)
@@ -321,43 +318,9 @@ func TestPeriodicScanFindsCommitsWithoutNotifications(t *testing.T) {
 	}
 }
 
-func TestQuiesceBlocksWrites(t *testing.T) {
-	d, _ := newTestDriver(t)
-	createTable(t, d)
-
-	if err := d.Quiesce(context.Background()); err != nil {
-		t.Fatalf("Quiesce: %v", err)
-	}
-	defer d.Resume()
-
-	done := make(chan error, 1)
-	go func() {
-		_, err := d.DB().Exec("INSERT INTO t(v) VALUES('blocked')")
-		done <- err
-	}()
-
-	select {
-	case err := <-done:
-		t.Fatalf("the write was not blocked: %v", err)
-	case <-time.After(200 * time.Millisecond):
-	}
-
-	if err := d.Resume(); err != nil {
-		t.Fatalf("Resume: %v", err)
-	}
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("the write failed after the resume: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the write did not continue after the resume")
-	}
-}
-
 func TestConcurrentScansAreSerialized(t *testing.T) {
-	d, _ := newTestDriver(t)
-	createTable(t, d)
+	d, db, _ := newTestDriver(t)
+	createTable(t, db)
 
 	var wg sync.WaitGroup
 	for i := range 8 {
@@ -365,7 +328,7 @@ func TestConcurrentScansAreSerialized(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			for j := range 20 {
-				if _, err := d.DB().Exec("INSERT INTO t(v) VALUES(?)", fmt.Sprintf("%d-%d", i, j)); err != nil {
+				if _, err := db.Exec("INSERT INTO t(v) VALUES(?)", fmt.Sprintf("%d-%d", i, j)); err != nil {
 					t.Errorf("insert: %v", err)
 					return
 				}

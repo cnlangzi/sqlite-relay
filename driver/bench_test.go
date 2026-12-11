@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,7 +13,7 @@ import (
 // benchDriver opens a driver for a benchmark. The background work of the
 // driver is switched off, so that the benchmark measures what it says it
 // measures.
-func benchDriver(b *testing.B) *Driver {
+func benchDriver(b *testing.B) (*Driver, *sql.DB) {
 	b.Helper()
 	dir := b.TempDir()
 	path := filepath.Join(dir, "bench.db")
@@ -24,10 +25,12 @@ func benchDriver(b *testing.B) *Driver {
 		b.Fatalf("Open: %v", err)
 	}
 	b.Cleanup(func() { d.Close() })
-	if _, err := d.DB().Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
+	db := sql.OpenDB(d.Connector())
+	b.Cleanup(func() { db.Close() })
+	if _, err := db.Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
 		b.Fatalf("create table: %v", err)
 	}
-	return d
+	return d, db
 }
 
 // BenchmarkWalHook measures the cost the WAL hook adds to a commit.
@@ -35,7 +38,7 @@ func benchDriver(b *testing.B) *Driver {
 // The hook may only do bounded work, so this number is the budget the
 // business path spends on the notification.
 func BenchmarkWalHook(b *testing.B) {
-	d := benchDriver(b)
+	d, _ := benchDriver(b)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		d.walHook("main", i)
@@ -44,10 +47,10 @@ func BenchmarkWalHook(b *testing.B) {
 
 // BenchmarkCommit measures a commit on a connection the driver manages.
 func BenchmarkCommit(b *testing.B) {
-	d := benchDriver(b)
+	d, db := benchDriver(b)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := d.DB().Exec("INSERT INTO t(v) VALUES('x')"); err != nil {
+		if _, err := db.Exec("INSERT INTO t(v) VALUES('x')"); err != nil {
 			b.Fatalf("insert: %v", err)
 		}
 	}
@@ -62,11 +65,11 @@ func BenchmarkCommit(b *testing.B) {
 // BenchmarkCaptureThroughput measures how many transactions the driver can
 // capture per second.
 func BenchmarkCaptureThroughput(b *testing.B) {
-	d := benchDriver(b)
+	d, db := benchDriver(b)
 	ctx := context.Background()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := d.DB().Exec("INSERT INTO t(v) VALUES('x')"); err != nil {
+		if _, err := db.Exec("INSERT INTO t(v) VALUES('x')"); err != nil {
 			b.Fatalf("insert: %v", err)
 		}
 		if _, err := d.Scan(ctx); err != nil {
@@ -79,7 +82,7 @@ func BenchmarkCaptureThroughput(b *testing.B) {
 // BenchmarkScanEmpty measures the cost of a capture round that finds
 // nothing.
 func BenchmarkScanEmpty(b *testing.B) {
-	d := benchDriver(b)
+	d, _ := benchDriver(b)
 	ctx := context.Background()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -95,7 +98,7 @@ func BenchmarkScanEmpty(b *testing.B) {
 // The delay has two parts: the time the commit itself takes and the time
 // between the notification of the WAL hook and the capture that follows it.
 func BenchmarkCaptureLatency(b *testing.B) {
-	d := benchDriver(b)
+	d, db := benchDriver(b)
 	ctx := context.Background()
 	var notifyToScan, commitToScan time.Duration
 	b.ResetTimer()
@@ -105,7 +108,7 @@ func BenchmarkCaptureLatency(b *testing.B) {
 			<-d.Events()
 		}
 		start := time.Now()
-		if _, err := d.DB().Exec("INSERT INTO t(v) VALUES('x')"); err != nil {
+		if _, err := db.Exec("INSERT INTO t(v) VALUES('x')"); err != nil {
 			b.Fatalf("insert: %v", err)
 		}
 		<-d.Events()
@@ -124,11 +127,11 @@ func BenchmarkCaptureLatency(b *testing.B) {
 // BenchmarkCheckpoint measures the cost of a checkpoint that writes a whole
 // WAL back into the database file.
 func BenchmarkCheckpoint(b *testing.B) {
-	d := benchDriver(b)
+	d, db := benchDriver(b)
 	ctx := context.Background()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := d.DB().Exec("INSERT INTO t(v) VALUES('x')"); err != nil {
+		if _, err := db.Exec("INSERT INTO t(v) VALUES('x')"); err != nil {
 			b.Fatalf("insert: %v", err)
 		}
 		batch, err := d.Scan(ctx)
@@ -148,11 +151,11 @@ func BenchmarkCheckpoint(b *testing.B) {
 
 // BenchmarkSnapshot measures the cost of a snapshot.
 func BenchmarkSnapshot(b *testing.B) {
-	d := benchDriver(b)
+	d, db := benchDriver(b)
 	ctx := context.Background()
 	dir := b.TempDir()
 	for range 100 {
-		if _, err := d.DB().Exec("INSERT INTO t(v) VALUES('x')"); err != nil {
+		if _, err := db.Exec("INSERT INTO t(v) VALUES('x')"); err != nil {
 			b.Fatalf("insert: %v", err)
 		}
 	}

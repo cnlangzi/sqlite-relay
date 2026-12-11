@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/cnlangzi/sqlite-relay/internal/conn"
 )
 
 // TestBackfillNeverPassesAck is the core invariant of the driver: SQLite
@@ -18,13 +20,13 @@ import (
 // As long as that holds, SQLite cannot reset the WAL and overwrite frames
 // the consumer has not persisted yet.
 func TestBackfillNeverPassesAck(t *testing.T) {
-	d, _ := newTestDriver(t,
+	d, db, _ := newTestDriver(t,
 		WithScanInterval(10*time.Millisecond),
 		// Keep the WAL bounded, the test writes for a few seconds.
 		WithReclaimBytes(1<<20),
 		WithReclaimInterval(100*time.Millisecond),
 	)
-	createTable(t, d)
+	createTable(t, db)
 
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
@@ -38,7 +40,7 @@ func TestBackfillNeverPassesAck(t *testing.T) {
 				return
 			default:
 			}
-			if _, err := d.DB().Exec("INSERT INTO t(v) VALUES('x')"); err != nil {
+			if _, err := db.Exec("INSERT INTO t(v) VALUES('x')"); err != nil {
 				return
 			}
 		}
@@ -91,14 +93,14 @@ func TestBackfillNeverPassesAck(t *testing.T) {
 // TestCheckpointStaysBehindTheAck checks that a checkpoint does not write
 // back frames the consumer has not acknowledged.
 func TestCheckpointStaysBehindTheAck(t *testing.T) {
-	d, _ := newTestDriver(t,
+	d, db, _ := newTestDriver(t,
 		WithScanInterval(10*time.Millisecond),
 		// The reclaim must not interfere with the measurement.
 		WithReclaimBytes(1<<30),
 		WithReclaimInterval(time.Hour),
 	)
-	createTable(t, d)
-	insert(t, d, "a")
+	createTable(t, db)
+	insert(t, db, "a")
 
 	// Capture the transaction but do not acknowledge it.
 	batch, err := d.Scan(context.Background())
@@ -139,13 +141,13 @@ func TestCheckpointStaysBehindTheAck(t *testing.T) {
 // TestReclaimKeepsTheWALBounded checks that the WAL space is given back to
 // SQLite while the consumer keeps up.
 func TestReclaimKeepsTheWALBounded(t *testing.T) {
-	d, path := newTestDriver(t,
+	d, db, path := newTestDriver(t,
 		WithScanInterval(10*time.Millisecond),
 		WithReclaimBytes(256<<10),
 		WithReclaimInterval(200*time.Millisecond),
 		WithReclaimTimeout(5*time.Second),
 	)
-	createTable(t, d)
+	createTable(t, db)
 
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
@@ -158,7 +160,7 @@ func TestReclaimKeepsTheWALBounded(t *testing.T) {
 				return
 			default:
 			}
-			if _, err := d.DB().Exec("INSERT INTO t(v) VALUES(?)", fmt.Sprintf("value-%d", i)); err != nil {
+			if _, err := db.Exec("INSERT INTO t(v) VALUES(?)", fmt.Sprintf("value-%d", i)); err != nil {
 				return
 			}
 			time.Sleep(time.Millisecond)
@@ -220,15 +222,15 @@ func TestReclaimKeepsTheWALBounded(t *testing.T) {
 // TestTruncateStartsANewGeneration checks that the WAL can be shrunk and
 // that the increments continue in the new generation.
 func TestTruncateStartsANewGeneration(t *testing.T) {
-	d, path := newTestDriver(t,
+	d, db, path := newTestDriver(t,
 		WithScanInterval(10*time.Millisecond),
 		WithReclaimBytes(32<<10),
 		WithReclaimInterval(50*time.Millisecond),
 		WithReclaimTimeout(5*time.Second),
 		WithTruncateOnReclaim(true),
 	)
-	createTable(t, d)
-	insert(t, d, "a")
+	createTable(t, db)
+	insert(t, db, "a")
 
 	// Acknowledge everything so that the reclaim may run.
 	for {
@@ -267,7 +269,7 @@ func TestTruncateStartsANewGeneration(t *testing.T) {
 
 	// The increments continue in the new generation.
 	before := d.cursorPosition()
-	insert(t, d, "b")
+	insert(t, db, "b")
 	changes := scanAll(t, d)
 	if len(changes) == 0 {
 		t.Fatal("the increment after the truncate was lost")
@@ -280,10 +282,10 @@ func TestTruncateStartsANewGeneration(t *testing.T) {
 // TestSnapshotIsValidAndComplete checks that a snapshot is a valid database
 // and that the increments after it bring the database up to date.
 func TestSnapshotIsValidAndComplete(t *testing.T) {
-	d, path := newTestDriver(t, WithScanInterval(10*time.Millisecond))
-	createTable(t, d)
+	d, db, path := newTestDriver(t, WithScanInterval(10*time.Millisecond))
+	createTable(t, db)
 	for i := range 50 {
-		insert(t, d, fmt.Sprintf("value-%d", i))
+		insert(t, db, fmt.Sprintf("value-%d", i))
 	}
 	scanAll(t, d)
 
@@ -302,7 +304,7 @@ func TestSnapshotIsValidAndComplete(t *testing.T) {
 
 	// The increments after the snapshot.
 	for i := range 20 {
-		insert(t, d, fmt.Sprintf("later-%d", i))
+		insert(t, db, fmt.Sprintf("later-%d", i))
 	}
 	batch, err := d.Scan(context.Background())
 	if err != nil {
@@ -336,10 +338,10 @@ func TestSnapshotIsValidAndComplete(t *testing.T) {
 // TestSnapshotSurvivesAConcurrentWrite checks that a snapshot is not torn
 // when the database is written while it is taken.
 func TestSnapshotSurvivesAConcurrentWrite(t *testing.T) {
-	d, _ := newTestDriver(t, WithScanInterval(10*time.Millisecond))
-	createTable(t, d)
+	d, db, _ := newTestDriver(t, WithScanInterval(10*time.Millisecond))
+	createTable(t, db)
 	for i := range 20 {
-		insert(t, d, fmt.Sprintf("value-%d", i))
+		insert(t, db, fmt.Sprintf("value-%d", i))
 	}
 
 	stop := make(chan struct{})
@@ -353,7 +355,7 @@ func TestSnapshotSurvivesAConcurrentWrite(t *testing.T) {
 				return
 			default:
 			}
-			if _, err := d.DB().Exec("INSERT INTO t(v) VALUES('noise')"); err != nil {
+			if _, err := db.Exec("INSERT INTO t(v) VALUES('noise')"); err != nil {
 				return
 			}
 			// Keep the database small, the snapshot copies it.
@@ -419,4 +421,174 @@ func readRows(t *testing.T, path string) []string {
 		t.Fatalf("rows: %v", err)
 	}
 	return out
+}
+
+// countingQuiescer counts the holds of the driver.
+type countingQuiescer struct {
+	conn.Quiescer
+	mu       sync.Mutex
+	holds    int
+	released int
+}
+
+// Hold stops the business connections and counts the call.
+func (q *countingQuiescer) Hold(ctx context.Context) (func(), error) {
+	release, err := q.Quiescer.Hold(ctx)
+	q.mu.Lock()
+	q.holds++
+	q.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		q.mu.Lock()
+		q.released++
+		q.mu.Unlock()
+		release()
+	}, nil
+}
+
+// counts returns the number of the holds and of the releases.
+func (q *countingQuiescer) counts() (int, int) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.holds, q.released
+}
+
+// TestTheReclaimStopsTheReads checks that the reclaim holds the reads of
+// the business back while it writes the log back.
+//
+// A reader holds a read mark on the log: a checkpoint that runs while a
+// reader is there cannot write the whole log back.
+func TestTheReclaimStopsTheReads(t *testing.T) {
+	gate := &countingQuiescer{Quiescer: conn.NewGate()}
+	d, db, _ := newTestDriver(t,
+		WithQuiescer(gate),
+		WithScanInterval(10*time.Millisecond),
+		WithReclaimBytes(32<<10),
+		WithReclaimInterval(time.Hour),
+		WithReclaimTimeout(5*time.Second),
+	)
+	createTable(t, db)
+	insert(t, db, "a")
+	ackAll(t, d)
+
+	res, err := d.reclaim(context.Background())
+	if err != nil {
+		t.Fatalf("reclaim: %v", err)
+	}
+	holds, released := gate.counts()
+	if holds == 0 {
+		t.Fatal("the reclaim did not hold the business")
+	}
+	if released != holds {
+		t.Errorf("the reclaim gave the hold back %d times, want %d", released, holds)
+	}
+	if !res.Done {
+		t.Errorf("the reclaim did not write the log back: %+v", res)
+	}
+}
+
+// TestTheReclaimKeepsTheGateOfTheCallerClosed checks that the reclaim does
+// not open a gate that the caller closed.
+//
+// The gate belongs to the caller: the reclaim borrows it and gives it back
+// the way it found it.
+func TestTheReclaimKeepsTheGateOfTheCallerClosed(t *testing.T) {
+	gate := &countingQuiescer{Quiescer: conn.NewGate()}
+	d, db, _ := newTestDriver(t,
+		WithQuiescer(gate),
+		WithScanInterval(10*time.Millisecond),
+		WithReclaimBytes(32<<10),
+		WithReclaimInterval(time.Hour),
+		WithReclaimTimeout(5*time.Second),
+	)
+	createTable(t, db)
+	insert(t, db, "a")
+	ackAll(t, d)
+
+	if err := gate.Quiesce(context.Background()); err != nil {
+		t.Fatalf("Quiesce: %v", err)
+	}
+	defer gate.Resume()
+
+	res, err := d.reclaim(context.Background())
+	if err != nil {
+		t.Fatalf("reclaim: %v", err)
+	}
+	if !res.Done {
+		t.Errorf("the reclaim did not write the log back: %+v", res)
+	}
+	if !gate.Quiesced() {
+		t.Error("the reclaim opened the gate of the caller")
+	}
+}
+
+// TestTheQuiesceDoesNotWaitForTheReadPin checks that the read pin of the
+// driver does not hold a quiesce of the business back.
+//
+// The pin is a read transaction of the driver: it holds a read mark on the
+// log, but it belongs to the driver and not to the business.
+func TestTheQuiesceDoesNotWaitForTheReadPin(t *testing.T) {
+	gate := conn.NewGate()
+	d, db, _ := newTestDriver(t, WithQuiescer(gate), WithScanInterval(10*time.Millisecond))
+	createTable(t, db)
+	insert(t, db, "a")
+
+	// The driver takes a read pin and keeps it: the consumer does not
+	// acknowledge the frames of the log.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		d.ckptMu.Lock()
+		pinned := d.pin != nil
+		d.ckptMu.Unlock()
+		if pinned {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := gate.Quiesce(ctx); err != nil {
+		t.Fatalf("the quiesce waited for the read pin: %v", err)
+	}
+}
+
+// TestTheReclaimGivesTheHoldBackWhenItGivesUp checks that a reclaim that
+// cannot hold the business in time does not leave the gate closed.
+//
+// A reader that holds its rows open longer than the stall budget blocks the
+// hold: the reclaim gives up and the business continues.
+func TestTheReclaimGivesTheHoldBackWhenItGivesUp(t *testing.T) {
+	gate := &countingQuiescer{Quiescer: conn.NewGate()}
+	d, db, _ := newTestDriver(t,
+		WithQuiescer(gate),
+		WithScanInterval(time.Hour),
+		WithReclaimBytes(32<<10),
+		WithReclaimInterval(time.Hour),
+		// The stall budget is half of the busy timeout.
+		WithBusyTimeout(200*time.Millisecond),
+	)
+	createTable(t, db)
+	insert(t, db, "a")
+	ackAll(t, d)
+
+	// A reader that holds its rows open: the hold cannot drain.
+	rows, err := db.Query("SELECT count(*) FROM t")
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	defer rows.Close()
+
+	res, err := d.reclaim(context.Background())
+	if err != nil {
+		t.Fatalf("reclaim: %v", err)
+	}
+	if res.Done {
+		t.Errorf("the reclaim wrote the log back while a reader held it: %+v", res)
+	}
+	if gate.Quiesced() {
+		t.Error("the reclaim left the gate closed")
+	}
 }

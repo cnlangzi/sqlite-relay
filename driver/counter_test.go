@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"database/sql"
 	"encoding/binary"
 	"os"
 	"path/filepath"
@@ -18,7 +19,7 @@ import (
 // the image of the last committed transaction of the log that wrote page 1,
 // or the page 1 of the database file when the log holds no such image.
 func TestChangeCounterOfThePrimaryDatabase(t *testing.T) {
-	d, path := newTestDriver(t)
+	d, db, path := newTestDriver(t)
 
 	// The log holds no frame: the database file holds the counter.
 	want := fileCounter(t, path)
@@ -31,7 +32,7 @@ func TestChangeCounterOfThePrimaryDatabase(t *testing.T) {
 	}
 
 	// A transaction that writes page 1.
-	createTable(t, d)
+	createTable(t, db)
 	want = logPageOneCounter(t, path)
 	got, err = d.ChangeCounter()
 	if err != nil {
@@ -43,7 +44,7 @@ func TestChangeCounterOfThePrimaryDatabase(t *testing.T) {
 
 	// The counter does not change between two commits: a transaction that
 	// does not write page 1 does not change it.
-	insert(t, d, "a")
+	insert(t, db, "a")
 	got, err = d.ChangeCounter()
 	if err != nil {
 		t.Fatalf("ChangeCounter: %v", err)
@@ -66,7 +67,7 @@ func TestChangeCounterOfThePrimaryDatabase(t *testing.T) {
 // TestChangeCounterOfAnUnreadableDatabase checks that the change counter of
 // a database file that cannot be read is an error.
 func TestChangeCounterOfAnUnreadableDatabase(t *testing.T) {
-	d, path := newTestDriver(t)
+	d, _, path := newTestDriver(t)
 
 	// The database file is gone: the log holds no frame and the file holds
 	// the counter.
@@ -129,8 +130,10 @@ func TestChangeCounterIsReadFromTheDiskBeforeTheFirstScan(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	defer d.Close()
+	db := sql.OpenDB(d.Connector())
+	defer db.Close()
 
-	createTable(t, d)
+	createTable(t, db)
 	want := logPageOneCounter(t, path)
 	got, err := d.ChangeCounter()
 	if err != nil {
