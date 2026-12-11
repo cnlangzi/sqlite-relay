@@ -104,6 +104,9 @@ func (c config) withDefaults() config {
 type Option func(*config)
 
 // WithDSN sets the DSN of the primary database.
+//
+// It is a mattn DSN that points at a file on disk. A database that lives in
+// memory has no WAL and cannot be captured.
 func WithDSN(dsn string) Option {
 	return func(c *config) {
 		c.DSN = dsn
