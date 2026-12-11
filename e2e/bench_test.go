@@ -69,10 +69,10 @@ func newBenchPrimary(b *testing.B, cfg benchConfig) *benchPrimary {
 	b.Cleanup(cancel)
 
 	dbPath := filepath.Join(dir, databaseID)
-	drv, err := driver.Open(ctx, driver.Config{
-		DSN:          dbPath + "?_journal_mode=WAL",
-		ScanInterval: 20 * time.Millisecond,
-	})
+	drv, err := driver.Open(ctx,
+		driver.WithDSN(dbPath+"?_journal_mode=WAL"),
+		driver.WithScanInterval(20*time.Millisecond),
+	)
 	if err != nil {
 		b.Fatalf("open the driver: %v", err)
 	}

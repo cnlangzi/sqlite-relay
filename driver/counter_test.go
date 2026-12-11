@@ -18,7 +18,7 @@ import (
 // the image of the last committed transaction of the log that wrote page 1,
 // or the page 1 of the database file when the log holds no such image.
 func TestChangeCounterOfThePrimaryDatabase(t *testing.T) {
-	d, path := newTestDriver(t, Config{})
+	d, path := newTestDriver(t)
 
 	// The log holds no frame: the database file holds the counter.
 	want := fileCounter(t, path)
@@ -66,7 +66,7 @@ func TestChangeCounterOfThePrimaryDatabase(t *testing.T) {
 // TestChangeCounterOfAnUnreadableDatabase checks that the change counter of
 // a database file that cannot be read is an error.
 func TestChangeCounterOfAnUnreadableDatabase(t *testing.T) {
-	d, path := newTestDriver(t, Config{})
+	d, path := newTestDriver(t)
 
 	// The database file is gone: the log holds no frame and the file holds
 	// the counter.
@@ -124,7 +124,7 @@ func logPageOneCounter(t *testing.T, path string) uint32 {
 func TestChangeCounterIsReadFromTheDiskBeforeTheFirstScan(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.db")
-	d, err := Open(context.Background(), Config{DSN: path + "?_journal_mode=WAL", ScanInterval: 20 * time.Millisecond})
+	d, err := Open(context.Background(), WithDSN(path+"?_journal_mode=WAL"), WithScanInterval(20*time.Millisecond))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

@@ -29,10 +29,10 @@ const testDatabaseID = "primary.db"
 func newTestDriver(t *testing.T, dir string) (*driver.Driver, string) {
 	t.Helper()
 	path := filepath.Join(dir, testDatabaseID)
-	d, err := driver.Open(context.Background(), driver.Config{
-		DSN:          path + "?_journal_mode=WAL",
-		ScanInterval: 20 * time.Millisecond,
-	})
+	d, err := driver.Open(context.Background(),
+		driver.WithDSN(path+"?_journal_mode=WAL"),
+		driver.WithScanInterval(20*time.Millisecond),
+	)
 	if err != nil {
 		t.Fatalf("open the driver: %v", err)
 	}
@@ -46,10 +46,10 @@ func newTestDriver(t *testing.T, dir string) (*driver.Driver, string) {
 // the database closes: the driver that opens it sees a new generation.
 func reopenTestDriver(t *testing.T, path string) *driver.Driver {
 	t.Helper()
-	d, err := driver.Open(context.Background(), driver.Config{
-		DSN:          path + "?_journal_mode=WAL",
-		ScanInterval: 20 * time.Millisecond,
-	})
+	d, err := driver.Open(context.Background(),
+		driver.WithDSN(path+"?_journal_mode=WAL"),
+		driver.WithScanInterval(20*time.Millisecond),
+	)
 	if err != nil {
 		t.Fatalf("open the driver: %v", err)
 	}

@@ -15,15 +15,12 @@ import (
 )
 
 // newTestDriver opens a driver on a fresh database.
-func newTestDriver(t *testing.T, cfg Config) (*Driver, string) {
+func newTestDriver(t *testing.T, opts ...Option) (*Driver, string) {
 	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.db")
-	cfg.DSN = path + "?_journal_mode=WAL"
-	if cfg.ScanInterval == 0 {
-		cfg.ScanInterval = 20 * time.Millisecond
-	}
-	d, err := Open(context.Background(), cfg)
+	opts = append([]Option{WithDSN(path + "?_journal_mode=WAL"), WithScanInterval(20 * time.Millisecond)}, opts...)
+	d, err := Open(context.Background(), opts...)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -64,7 +61,7 @@ func scanAll(t *testing.T, d *Driver) []Change {
 }
 
 func TestScanReturnsCommittedTransactions(t *testing.T) {
-	d, _ := newTestDriver(t, Config{})
+	d, _ := newTestDriver(t)
 	createTable(t, d)
 	insert(t, d, "a")
 	insert(t, d, "b")
@@ -99,7 +96,7 @@ func TestScanReturnsCommittedTransactions(t *testing.T) {
 }
 
 func TestScanIsEmptyWithoutCommits(t *testing.T) {
-	d, _ := newTestDriver(t, Config{})
+	d, _ := newTestDriver(t)
 	createTable(t, d)
 	scanAll(t, d)
 
@@ -128,7 +125,7 @@ func TestPositionRoundTrip(t *testing.T) {
 }
 
 func TestPositionResetsOnGenerationChange(t *testing.T) {
-	d, _ := newTestDriver(t, Config{})
+	d, _ := newTestDriver(t)
 	createTable(t, d)
 	insert(t, d, "a")
 	scanAll(t, d)
@@ -171,7 +168,7 @@ func TestCheckFrames(t *testing.T) {
 
 func TestHookFiresOnEveryConnection(t *testing.T) {
 	const conns = 4
-	d, _ := newTestDriver(t, Config{MaxOpenConns: conns})
+	d, _ := newTestDriver(t, WithMaxOpenConns(conns))
 	createTable(t, d)
 
 	// Hold one connection per worker so that the pool has to open them all.
@@ -229,7 +226,7 @@ func TestHookFiresOnEveryConnection(t *testing.T) {
 }
 
 func TestHookPanicDoesNotFailTheCommit(t *testing.T) {
-	d, _ := newTestDriver(t, Config{})
+	d, _ := newTestDriver(t)
 	createTable(t, d)
 
 	// A closed channel makes the notification panic inside the hook. The
@@ -249,7 +246,7 @@ func TestHookPanicDoesNotFailTheCommit(t *testing.T) {
 }
 
 func TestUnmanagedCheckpointIsDetected(t *testing.T) {
-	d, path := newTestDriver(t, Config{})
+	d, path := newTestDriver(t)
 	createTable(t, d)
 	insert(t, d, "a")
 	scanAll(t, d)
@@ -272,7 +269,7 @@ func TestUnmanagedCheckpointIsDetected(t *testing.T) {
 }
 
 func TestVacuumShrinkDropsPages(t *testing.T) {
-	d, _ := newTestDriver(t, Config{})
+	d, _ := newTestDriver(t)
 	createTable(t, d)
 	for range 200 {
 		insert(t, d, "padding")
@@ -296,7 +293,7 @@ func TestVacuumShrinkDropsPages(t *testing.T) {
 }
 
 func TestPeriodicScanFindsCommitsWithoutNotifications(t *testing.T) {
-	d, _ := newTestDriver(t, Config{ScanInterval: 20 * time.Millisecond, EventBuffer: 1})
+	d, _ := newTestDriver(t, WithScanInterval(20*time.Millisecond), WithEventBuffer(1))
 	createTable(t, d)
 
 	// Fill the notification channel so that every notification is dropped.
@@ -325,7 +322,7 @@ func TestPeriodicScanFindsCommitsWithoutNotifications(t *testing.T) {
 }
 
 func TestQuiesceBlocksWrites(t *testing.T) {
-	d, _ := newTestDriver(t, Config{})
+	d, _ := newTestDriver(t)
 	createTable(t, d)
 
 	if err := d.Quiesce(context.Background()); err != nil {
@@ -359,7 +356,7 @@ func TestQuiesceBlocksWrites(t *testing.T) {
 }
 
 func TestConcurrentScansAreSerialized(t *testing.T) {
-	d, _ := newTestDriver(t, Config{})
+	d, _ := newTestDriver(t)
 	createTable(t, d)
 
 	var wg sync.WaitGroup

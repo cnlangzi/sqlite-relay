@@ -45,10 +45,10 @@ func toPosition(p spool.Pos) driver.Position {
 func newPrimary(t *testing.T, dir string) (*driver.Driver, string) {
 	t.Helper()
 	path := filepath.Join(dir, "primary.db")
-	d, err := driver.Open(context.Background(), driver.Config{
-		DSN:          path + "?_journal_mode=WAL",
-		ScanInterval: 20 * time.Millisecond,
-	})
+	d, err := driver.Open(context.Background(),
+		driver.WithDSN(path+"?_journal_mode=WAL"),
+		driver.WithScanInterval(20*time.Millisecond),
+	)
 	if err != nil {
 		t.Fatalf("open the driver: %v", err)
 	}
@@ -200,11 +200,11 @@ func TestAcceptanceResumesAfterRestart(t *testing.T) {
 
 	// The driver continues at the position the spool acknowledged.
 	resume := toPosition(ack.Pos)
-	d2, err := driver.Open(ctx, driver.Config{
-		DSN:            filepath.Join(dir, "primary.db") + "?_journal_mode=WAL",
-		ScanInterval:   20 * time.Millisecond,
-		ResumePosition: &resume,
-	})
+	d2, err := driver.Open(ctx,
+		driver.WithDSN(filepath.Join(dir, "primary.db")+"?_journal_mode=WAL"),
+		driver.WithScanInterval(20*time.Millisecond),
+		driver.WithResumePosition(resume),
+	)
 	if err != nil {
 		t.Fatalf("open the driver again: %v", err)
 	}

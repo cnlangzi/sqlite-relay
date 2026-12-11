@@ -18,10 +18,10 @@ import (
 func newTestDriver(t *testing.T) (*driver.Driver, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "primary.db")
-	d, err := driver.Open(context.Background(), driver.Config{
-		DSN:          path + "?_journal_mode=WAL",
-		ScanInterval: 20 * time.Millisecond,
-	})
+	d, err := driver.Open(context.Background(),
+		driver.WithDSN(path+"?_journal_mode=WAL"),
+		driver.WithScanInterval(20*time.Millisecond),
+	)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -271,10 +271,10 @@ func TestTheSnapshotOfADatabaseWithoutAWriteAheadLog(t *testing.T) {
 	if err := d.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	d2, err := driver.Open(context.Background(), driver.Config{
-		DSN:          path + "?_journal_mode=WAL",
-		ScanInterval: 20 * time.Millisecond,
-	})
+	d2, err := driver.Open(context.Background(),
+		driver.WithDSN(path+"?_journal_mode=WAL"),
+		driver.WithScanInterval(20*time.Millisecond),
+	)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

@@ -106,9 +106,7 @@ The primary side owns the primary database, its spool and the protocol
 server.
 
 ```go
-drv, err := driver.Open(ctx, driver.Config{
-    DSN: "file:/var/lib/app/app.db?_journal_mode=WAL",
-})
+drv, err := driver.Open(ctx, driver.WithDSN("file:/var/lib/app/app.db?_journal_mode=WAL"))
 if err != nil {
     return err
 }
