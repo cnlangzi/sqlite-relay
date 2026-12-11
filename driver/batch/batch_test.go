@@ -35,6 +35,33 @@ func newTestWriter(t *testing.T, opts ...Option) (*Writer, *sql.DB) {
 	return w, db
 }
 
+// newTestWriterWithDeferredKey starts a writer on a fresh database whose
+// foreign keys are checked when the transaction commits.
+//
+// The commit of a batch that breaks a foreign key fails, which is the way
+// to reach the path of a failed commit.
+func newTestWriterWithDeferredKey(t *testing.T) (*Writer, *sql.DB) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "test.db")
+	db, err := sql.Open("sqlite3", path+"?_journal_mode=WAL&_foreign_keys=on")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if _, err := db.Exec("CREATE TABLE parent(id INTEGER PRIMARY KEY)"); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.Exec("CREATE TABLE child(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)"); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	w, err := New(db, WithMaxLinger(50*time.Millisecond))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { w.Close() })
+	return w, db
+}
+
 // newTestDriver opens a driver on a fresh database.
 func newTestDriver(t *testing.T) *driver.Driver {
 	t.Helper()
@@ -213,14 +240,27 @@ func TestTheActionsOfABatchRunInOrder(t *testing.T) {
 	}
 }
 
-// TestAFailingActionDoesNotTakeTheBatchDown checks that an action that
-// fails keeps its own error and leaves the writes of the other actions
-// alone.
-func TestAFailingActionDoesNotTakeTheBatchDown(t *testing.T) {
+// TestAFailingActionTakesTheBatchDown checks that an action that fails
+// rolls the whole batch back: the writes of the actions that ran before it
+// do not land, the action that failed keeps its own error and the action
+// that did not run is marked as not executed.
+func TestAFailingActionTakesTheBatchDown(t *testing.T) {
 	w, db := newTestWriter(t, WithMaxLinger(50*time.Millisecond))
 	ctx := context.Background()
 	failure := errors.New("the action failed")
 
+	first, err := w.Exec(ctx, func(tx *Tx) error {
+		return insert(tx, "first")
+	})
+	if err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+	second, err := w.Exec(ctx, func(tx *Tx) error {
+		return insert(tx, "second")
+	})
+	if err != nil {
+		t.Fatalf("exec: %v", err)
+	}
 	failing, err := w.Exec(ctx, func(tx *Tx) error {
 		if err := insert(tx, "bad"); err != nil {
 			return err
@@ -230,33 +270,54 @@ func TestAFailingActionDoesNotTakeTheBatchDown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("exec: %v", err)
 	}
+	never, err := w.Exec(ctx, func(tx *Tx) error {
+		return insert(tx, "never")
+	})
+	if err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+
+	// The action that failed keeps its own error.
+	err = failing.Await(ctx)
+	if !errors.Is(err, failure) {
+		t.Errorf("the failing action reports %v, want %v", err, failure)
+	}
+	if errors.Is(err, ErrBatchFailed) {
+		t.Errorf("the failing action reports %v, it is the error of the action", err)
+	}
+	// The actions that ran before it went down with the batch.
+	for i, ticket := range []*Ticket{first, second} {
+		err := ticket.Await(ctx)
+		if !errors.Is(err, ErrBatchFailed) {
+			t.Errorf("the action %d reports %v, want %v", i, err, ErrBatchFailed)
+		}
+		if errors.Is(err, ErrNotExecuted) {
+			t.Errorf("the action %d reports %v, it ran", i, err)
+		}
+	}
+	// The action that did not run at all is marked as not executed.
+	if err := never.Await(ctx); !errors.Is(err, ErrNotExecuted) {
+		t.Errorf("the action that did not run reports %v, want %v", err, ErrNotExecuted)
+	}
+	// The batch is gone: none of its writes landed.
+	if n := countRows(t, db, ""); n != 0 {
+		t.Errorf("the failed batch left %d rows behind, want 0", n)
+	}
+}
+
+// TestAPanickingActionTakesTheBatchDown checks that an action that panics
+// is caught and takes the whole batch down with it, and that the writer
+// goes on with the next batch.
+func TestAPanickingActionTakesTheBatchDown(t *testing.T) {
+	w, db := newTestWriter(t, WithMaxLinger(50*time.Millisecond))
+	ctx := context.Background()
+
 	working, err := w.Exec(ctx, func(tx *Tx) error {
 		return insert(tx, "good")
 	})
 	if err != nil {
 		t.Fatalf("exec: %v", err)
 	}
-
-	if err := failing.Await(ctx); !errors.Is(err, failure) {
-		t.Errorf("the failing action reports %v, want %v", err, failure)
-	}
-	if err := working.Await(ctx); err != nil {
-		t.Errorf("the working action failed: %v", err)
-	}
-	if n := countRows(t, db, "v = 'bad'"); n != 0 {
-		t.Errorf("the failed action left %d rows behind, want 0", n)
-	}
-	if n := countRows(t, db, "v = 'good'"); n != 1 {
-		t.Errorf("the working action left %d rows behind, want 1", n)
-	}
-}
-
-// TestAPanickingActionDoesNotTakeTheBatchDown checks that an action that
-// panics is caught and does not take the batch down with it.
-func TestAPanickingActionDoesNotTakeTheBatchDown(t *testing.T) {
-	w, db := newTestWriter(t, WithMaxLinger(50*time.Millisecond))
-	ctx := context.Background()
-
 	panicking, err := w.Exec(ctx, func(tx *Tx) error {
 		if err := insert(tx, "bad"); err != nil {
 			return err
@@ -266,31 +327,38 @@ func TestAPanickingActionDoesNotTakeTheBatchDown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("exec: %v", err)
 	}
-	working, err := w.Exec(ctx, func(tx *Tx) error {
-		return insert(tx, "good")
-	})
-	if err != nil {
-		t.Fatalf("exec: %v", err)
-	}
 
 	if err := panicking.Await(ctx); err == nil {
 		t.Error("the panicking action reports no error")
 	}
-	if err := working.Await(ctx); err != nil {
-		t.Errorf("the working action failed: %v", err)
+	err = working.Await(ctx)
+	if !errors.Is(err, ErrBatchFailed) {
+		t.Errorf("the working action reports %v, want %v", err, ErrBatchFailed)
 	}
-	if n := countRows(t, db, "v = 'bad'"); n != 0 {
-		t.Errorf("the panicking action left %d rows behind, want 0", n)
+	if n := countRows(t, db, ""); n != 0 {
+		t.Errorf("the failed batch left %d rows behind, want 0", n)
 	}
-	if n := countRows(t, db, "v = 'good'"); n != 1 {
-		t.Errorf("the working action left %d rows behind, want 1", n)
+
+	// The writer goes on with the next batch.
+	next, err := w.Exec(ctx, func(tx *Tx) error {
+		return insert(tx, "next")
+	})
+	if err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+	if err := next.Await(ctx); err != nil {
+		t.Errorf("the action of the next batch failed: %v", err)
+	}
+	if n := countRows(t, db, "v = 'next'"); n != 1 {
+		t.Errorf("the next batch left %d rows behind, want 1", n)
 	}
 }
 
-// TestAFailedBatchFailsEveryAction checks that an action that ends the
-// transaction takes the whole batch down and that the actions that did not
-// run are marked as not executed.
-func TestAFailedBatchFailsEveryAction(t *testing.T) {
+// TestAnActionThatEndsTheTransactionVoidsTheBatch checks that an action
+// that ends the transaction of its batch voids the whole batch: every
+// action of it gets an error and no write of the batch lands in the
+// database.
+func TestAnActionThatEndsTheTransactionVoidsTheBatch(t *testing.T) {
 	w, db := newTestWriter(t, WithMaxLinger(50*time.Millisecond))
 	ctx := context.Background()
 
@@ -300,7 +368,7 @@ func TestAFailedBatchFailsEveryAction(t *testing.T) {
 		}
 		// The action ends the transaction with raw SQL, the writer owns
 		// the transaction.
-		_, err := tx.Exec("ROLLBACK")
+		_, err := tx.Exec("COMMIT")
 		return err
 	})
 	if err != nil {
@@ -318,14 +386,95 @@ func TestAFailedBatchFailsEveryAction(t *testing.T) {
 		t.Fatal("the batch did not fail")
 	}
 	other := never.Await(ctx)
-	if !errors.Is(other, failure) {
-		t.Errorf("the action reports %v, want the failure of the batch", other)
+	if !errors.Is(other, ErrBatchFailed) {
+		t.Errorf("the action reports %v, want %v", other, ErrBatchFailed)
 	}
 	if !errors.Is(other, ErrNotExecuted) {
 		t.Errorf("the action reports %v, want %v", other, ErrNotExecuted)
 	}
+	// The statement was refused, so the write of the action did not land.
 	if n := countRows(t, db, ""); n != 0 {
-		t.Errorf("the failed batch left %d rows behind, want 0", n)
+		t.Errorf("the voided batch left %d rows behind, want 0", n)
+	}
+}
+
+// TestAnActionThatCommitsWithAStatementOfItsOwnVoidsTheBatch checks that an
+// action cannot commit the transaction of its batch with a statement that
+// holds more than one statement.
+func TestAnActionThatCommitsWithAStatementOfItsOwnVoidsTheBatch(t *testing.T) {
+	w, db := newTestWriter(t, WithMaxLinger(50*time.Millisecond))
+	ctx := context.Background()
+
+	ending, err := w.Exec(ctx, func(tx *Tx) error {
+		// The statement holds a commit of its own.
+		_, err := tx.Exec("INSERT INTO t(v) VALUES('a'); COMMIT")
+		return err
+	})
+	if err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+	never, err := w.Exec(ctx, func(tx *Tx) error {
+		return insert(tx, "b")
+	})
+	if err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+
+	if err := ending.Await(ctx); err == nil {
+		t.Fatal("the batch did not fail")
+	}
+	other := never.Await(ctx)
+	if !errors.Is(other, ErrBatchFailed) {
+		t.Errorf("the action reports %v, want %v", other, ErrBatchFailed)
+	}
+	if !errors.Is(other, ErrNotExecuted) {
+		t.Errorf("the action reports %v, want %v", other, ErrNotExecuted)
+	}
+	// The statement was refused, so the write of the action did not land.
+	if n := countRows(t, db, ""); n != 0 {
+		t.Errorf("the voided batch left %d rows behind, want 0", n)
+	}
+}
+
+// TestAFailedCommitFailsEveryAction checks that a batch whose commit fails
+// rolls back: every action of it gets an error and no write of the batch
+// lands in the database.
+func TestAFailedCommitFailsEveryAction(t *testing.T) {
+	w, db := newTestWriterWithDeferredKey(t)
+	ctx := context.Background()
+
+	first, err := w.Exec(ctx, func(tx *Tx) error {
+		// The foreign key is checked when the transaction commits.
+		_, err := tx.Exec("INSERT INTO child(pid) VALUES(42)")
+		return err
+	})
+	if err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+	second, err := w.Exec(ctx, func(tx *Tx) error {
+		_, err := tx.Exec("INSERT INTO child(pid) VALUES(42)")
+		return err
+	})
+	if err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+
+	for i, ticket := range []*Ticket{first, second} {
+		err := ticket.Await(ctx)
+		if err == nil {
+			t.Errorf("the action %d reports no error", i)
+			continue
+		}
+		if errors.Is(err, ErrNotExecuted) {
+			t.Errorf("the action %d reports %v, it ran", i, err)
+		}
+	}
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM child").Scan(&n); err != nil {
+		t.Fatalf("count rows: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("the failed commit left %d rows behind, want 0", n)
 	}
 }
 
@@ -361,6 +510,46 @@ func TestAnActionWhoseContextIsDoneIsSkipped(t *testing.T) {
 	}
 	if n := countRows(t, db, ""); n != 1 {
 		t.Errorf("the database holds %d rows, want 1", n)
+	}
+}
+
+// TestASkippedActionKeepsTheReasonWhyItDidNotRun checks that an action that
+// was skipped keeps the reason why it did not run, even when the batch it
+// belongs to fails.
+func TestASkippedActionKeepsTheReasonWhyItDidNotRun(t *testing.T) {
+	w, db := newTestWriter(t, WithMaxLinger(100*time.Millisecond))
+	ctx := context.Background()
+	skippedCtx, cancel := context.WithCancel(ctx)
+
+	skipped, err := w.Exec(skippedCtx, func(tx *Tx) error {
+		return insert(tx, "skipped")
+	})
+	if err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+	failing, err := w.Exec(ctx, func(tx *Tx) error {
+		return errors.New("the action failed")
+	})
+	if err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+
+	// The writer collects the batch: the context of the first action is
+	// done before it runs, the second action fails.
+	cancel()
+
+	if err := failing.Await(ctx); err == nil {
+		t.Error("the failing action reports no error")
+	}
+	err = skipped.Await(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("the skipped action reports %v, want %v", err, context.Canceled)
+	}
+	if !errors.Is(err, ErrNotExecuted) {
+		t.Errorf("the skipped action reports %v, want %v", err, ErrNotExecuted)
+	}
+	if n := countRows(t, db, ""); n != 0 {
+		t.Errorf("the failed batch left %d rows behind, want 0", n)
 	}
 }
 
@@ -685,27 +874,39 @@ func TestANilActionIsRejected(t *testing.T) {
 	}
 }
 
-// TestTheCountersOfTheWriter checks the counters of the writer after a batch
-// with a failing action.
+// TestTheCountersOfTheWriter checks the counters of the writer after a
+// batch with a failing action.
+//
+// The batch is rolled back, so the write of the action that ran before the
+// failing one did not survive either.
 func TestTheCountersOfTheWriter(t *testing.T) {
 	w, _ := newTestWriter(t, WithMaxLinger(50*time.Millisecond))
 	ctx := context.Background()
 
+	working, err := w.Exec(ctx, func(tx *Tx) error {
+		return insert(tx, "x")
+	})
+	if err != nil {
+		t.Fatalf("exec: %v", err)
+	}
 	failing, err := w.Exec(ctx, func(tx *Tx) error {
 		return errors.New("the action failed")
 	})
 	if err != nil {
 		t.Fatalf("exec: %v", err)
 	}
-	working, err := w.Exec(ctx, func(tx *Tx) error { return nil })
+	never, err := w.Exec(ctx, func(tx *Tx) error { return nil })
 	if err != nil {
 		t.Fatalf("exec: %v", err)
 	}
 	if err := failing.Await(ctx); err == nil {
 		t.Error("the failing action reports no error")
 	}
-	if err := working.Await(ctx); err != nil {
-		t.Errorf("the working action failed: %v", err)
+	if err := working.Await(ctx); !errors.Is(err, ErrBatchFailed) {
+		t.Errorf("the working action reports %v, want %v", err, ErrBatchFailed)
+	}
+	if err := never.Await(ctx); !errors.Is(err, ErrNotExecuted) {
+		t.Errorf("the action that did not run reports %v, want %v", err, ErrNotExecuted)
 	}
 
 	stats := w.Stats()
@@ -715,11 +916,11 @@ func TestTheCountersOfTheWriter(t *testing.T) {
 	if stats.Ops != 2 {
 		t.Errorf("the writer ran %d actions, want 2", stats.Ops)
 	}
-	if stats.FailedOps != 1 {
-		t.Errorf("the writer counted %d failed actions, want 1", stats.FailedOps)
+	if stats.FailedOps != 2 {
+		t.Errorf("the writer counted %d failed actions, want 2", stats.FailedOps)
 	}
-	if stats.SkippedOps != 0 {
-		t.Errorf("the writer counted %d skipped actions, want 0", stats.SkippedOps)
+	if stats.SkippedOps != 1 {
+		t.Errorf("the writer counted %d skipped actions, want 1", stats.SkippedOps)
 	}
 	if stats.QueueLen != 0 {
 		t.Errorf("the queue holds %d actions, want 0", stats.QueueLen)
