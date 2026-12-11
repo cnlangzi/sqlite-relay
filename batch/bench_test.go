@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cnlangzi/sqlite-relay/batch"
 	"github.com/cnlangzi/sqlite-relay/driver"
-	"github.com/cnlangzi/sqlite-relay/driver/batch"
 )
 
 // benchDriver opens a driver for a benchmark.
