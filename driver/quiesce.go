@@ -84,12 +84,13 @@ func (g *gate) waitStatement(ctx context.Context, query string, conn *managedCon
 	if !g.active() {
 		return nil
 	}
+	// A statement that continues a transaction that was opened before the
+	// quiesce is not blocked, otherwise the transaction could never finish.
+	if conn != nil && conn.inTransaction() {
+		return nil
+	}
 	write := isWriteStatement(query)
-	if !write {
-		if !g.readsBlocked() {
-			return nil
-		}
-	} else if conn != nil && conn.inTransaction() {
+	if !write && !g.readsBlocked() {
 		return nil
 	}
 	return g.wait(ctx, write)
@@ -104,17 +105,25 @@ func (g *gate) readsBlocked() bool {
 
 // writeKeywords are the leading keywords of statements that change the
 // database.
+//
+// The statements of a transaction that is already open belong here as well.
+// They change nothing of the database, but a statement that continues a
+// transaction that was opened before the quiesce must not be held back,
+// otherwise the transaction could never finish.
 var writeKeywords = map[string]bool{
-	"BEGIN":   true,
-	"INSERT":  true,
-	"UPDATE":  true,
-	"DELETE":  true,
-	"REPLACE": true,
-	"CREATE":  true,
-	"DROP":    true,
-	"ALTER":   true,
-	"VACUUM":  true,
-	"REINDEX": true,
+	"BEGIN":     true,
+	"INSERT":    true,
+	"UPDATE":    true,
+	"DELETE":    true,
+	"REPLACE":   true,
+	"CREATE":    true,
+	"DROP":      true,
+	"ALTER":     true,
+	"VACUUM":    true,
+	"REINDEX":   true,
+	"ROLLBACK":  true,
+	"RELEASE":   true,
+	"SAVEPOINT": true,
 }
 
 // isWriteStatement reports whether the statement changes the database.
