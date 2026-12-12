@@ -12,7 +12,12 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  # Two runs of the same tag must not write the release at the same time.
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
   prepare:
@@ -83,13 +88,14 @@ jobs:
           DATE: ${{ needs.prepare.outputs.date }}
         run: |
           set -euo pipefail
-          # The binary is built in the container of musl: it carries its own
-          # C library and it runs on every distribution.
+          # The binary is built in the container of Alpine: its compiler
+          # targets musl and the binary carries its own C library, so it
+          # runs on every distribution.
           docker run --rm \
             --platform "${{ matrix.platform }}" \
             -v "$PWD:/src" -w /src \
             -e CGO_ENABLED=1 \
-            -e CC=musl-gcc \
+            -e CC=gcc \
             -e CGO_LDFLAGS=-static \
             -e GOOS="${{ matrix.goos }}" \
             -e GOARCH="${{ matrix.goarch }}" \
@@ -114,9 +120,11 @@ jobs:
         include:
           - goos: darwin
             goarch: amd64
+            arch: x86_64
             os: macos-latest
           - goos: darwin
             goarch: arm64
+            arch: arm64
             os: macos-15
     steps:
       - uses: actions/checkout@v7
@@ -128,7 +136,10 @@ jobs:
       - name: Build the binary
         env:
           CGO_ENABLED: '1'
-          CC: clang -arch ${{ matrix.goarch }}
+          # The compiler of macOS names the architecture the way the linker
+          # of the system does: the architecture of the runner does not
+          # decide.
+          CC: clang -arch ${{ matrix.arch }}
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -148,6 +159,9 @@ jobs:
     needs: [prepare, build-linux, build-darwin]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      # The job writes the release of the tag.
+      contents: write
     steps:
       - uses: actions/checkout@v7
         with:

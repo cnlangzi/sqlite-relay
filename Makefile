@@ -18,7 +18,12 @@ GOARCH ?= $(shell $(GO) env GOARCH)
 VERSION ?= dev
 COMMIT ?= none
 DATE ?= unknown
-LDFLAGS ?= -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(DATE)
+# The flags of the version of the build. The linker sets the three values:
+# they are part of every build, so that a build reports its version even
+# when the environment carries flags of the linker of its own.
+VERSION_LDFLAGS := -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(DATE)
+# The extra flags of the linker. They follow the flags of the version.
+LDFLAGS ?=
 DIST ?= dist
 
 .DEFAULT_GOAL := help
@@ -33,7 +38,7 @@ build: ## Compile every package
 
 binary: ## Build the program into $(DIST) with the build information
 	mkdir -p $(DIST)
-	GOOS=$(GOOS) GOARCH=$(GOARCH) $(GO) build -ldflags "$(LDFLAGS)" -o $(DIST)/sqlite-relay ./cmd/sqlite-relay
+	GOOS=$(GOOS) GOARCH=$(GOARCH) $(GO) build -ldflags "$(VERSION_LDFLAGS) $(LDFLAGS)" -o $(DIST)/sqlite-relay ./cmd/sqlite-relay
 
 tests: ## Run the tests with the race detector (PKGS=./driver/... to scope them)
 	$(GO) test -race $(PKGS)

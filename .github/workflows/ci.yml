@@ -58,15 +58,16 @@ jobs:
       - name: Build the binaries
         run: |
           set -euo pipefail
-          # The binaries are built in the container of musl: they carry
-          # their own C library and they run on every distribution. The
-          # binary of arm64 is built under the emulation of QEMU.
+          # The binaries are built in the container of Alpine: its compiler
+          # targets musl and the binaries carry their own C library, so they
+          # run on every distribution. The binary of arm64 is built under
+          # the emulation of QEMU.
           for arch in amd64 arm64; do
             docker run --rm \
               --platform "linux/$arch" \
               -v "$PWD:/src" -w /src \
               -e CGO_ENABLED=1 \
-              -e CC=musl-gcc \
+              -e CC=gcc \
               -e CGO_LDFLAGS=-static \
               -e GOOS=linux \
               -e GOARCH="$arch" \
