@@ -12,4 +12,7 @@ go 1.27
 // and changes nothing else.
 replace github.com/mattn/go-sqlite3 => github.com/cnlangzi/go-sqlite3 v1.14.53-relay.1
 
-require github.com/mattn/go-sqlite3 v1.14.53
+require (
+	github.com/mattn/go-sqlite3 v1.14.53
+	gopkg.in/yaml.v3 v3.0.1
+)

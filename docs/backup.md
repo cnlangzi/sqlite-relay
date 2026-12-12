@@ -64,6 +64,69 @@ A list that is not empty holds the peers that may connect: the name of
 `-peer-id` has to be in it. An empty list allows every peer that knows the
 token.
 
+## The cold backup of a configuration file
+
+A deployment that runs more than one peer reads them from a configuration
+file. The subcommand `run` reads the file and runs every peer of it in one
+process:
+
+```bash
+sqlite-relay run -config /etc/relay/peers.yaml
+```
+
+```yaml
+peers:
+  - role: backup
+    root: /var/lib/relay/backups
+    token: /etc/relay/token
+    database: app.db
+    stream: 1
+    peer-id: backup-1
+    addr: 10.0.0.5:9000
+  - role: slave
+    root: /var/lib/relay/replicas
+    token: /etc/relay/token
+    database: app.db
+    stream: 1
+    peer-id: replica-1
+    addr: 10.0.0.6:9000
+```
+
+| Key | Meaning |
+|---|---|
+| `role` | the role of the peer: `backup` for the cold backup, `slave` for the replica |
+| `root` | the directory of the peer: the database, its state and the status of the peer live below it |
+| `token` | the path of the file that holds the shared token |
+| `database` | the name of the database of the deployment, the identity of the chain |
+| `stream` | the number of the stream of the deployment |
+| `peer-id` | the name of the peer: the source tells the peers of a deployment apart by it |
+| `addr` | the address of the source, `host:port` |
+| `verify` | check the integrity of the backup database before a snapshot is installed, off by default |
+| `checkpoint-bytes` | the size the log of the replica may grow to; it belongs to the replica alone and a cold backup may not hold it |
+
+The keys of an entry are the flags of the program without their leading dash.
+An entry that holds a key the program does not know ends the program: a key
+that is spelled wrong would fall back to a default and the peer would not
+reach the source.
+
+Two peers of the file may not share the directory `<root>/<database>` and may
+not name the same deployment, that is the same `addr`, `database`, `stream`
+and `peer-id`. The program checks the whole file before it opens a peer: an
+invalid file leaves no directory behind and the program ends with the code
+one.
+
+The cold backup of the file holds a directory of its own and writes its
+status into `<root>/<database>/status.json`. The name of the peer is the
+prefix of the lines of the log of the program.
+
+`SIGUSR1` pauses every cold backup of the file and `SIGUSR2` resumes them:
+the business may read the database of every cold backup of the file while
+they are paused. The replicas of the file answer neither of the two signals.
+
+The source checks the name of every peer of the file against
+`protocol.Config.AllowedPeers` as well: the `peer-id` of an entry has to be
+in the list when the list is not empty.
+
 ## The directory layout
 
 ```text
