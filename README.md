@@ -1,6 +1,6 @@
 # SQLite Relay
 
-SQLite Relay keeps a second copy of a live SQLite database in sync. The primary side reads the committed transactions out of the write-ahead log of the primary database, writes them into a durable spool as a chain of immutable segments and pushes the segments to the peers, which apply the pages of the increments into a plain SQLite file that is a copy of the primary database. The repository ships Go packages and one example program, `examples/relay`, that runs both sides of a relay in one process. There is no relay binary to install: an application embeds the packages and owns the process, the listener and the deployment.
+SQLite Relay keeps a second copy of a live SQLite database in sync. The primary side reads the committed transactions out of the write-ahead log of the primary database, writes them into a durable spool as a chain of immutable segments and pushes the segments to the peers, which apply the pages of the increments into a plain SQLite file that is a copy of the primary database. The repository ships Go packages, the program `sqlite-relay` that runs a role of a relay and one example program, `examples/relay`, that runs both sides of a relay in one process. The releases of the repository carry the program as a prebuilt binary; an application that embeds the packages owns the process, the listener and the deployment.
 
 The two sides share one chain of segments. The chain carries an **epoch** (its generation) and **sequence numbers** (the counter of the transactions of the chain). The driver turns the committed transactions of the log into **increments**, the **spool** stores them in **segments**, and the protocol server of the primary side pushes the segments to the peers.
 
@@ -56,12 +56,26 @@ flowchart LR
 ## Installation
 
 ```bash
-go get github.com/cnlangzi/sqlite-relay@main
+go get github.com/cnlangzi/sqlite-relay@latest
 ```
 
-The repository carries no tag, so the version query is needed: `go get`
-without one asks for the latest release and the module has none. The query
-resolves a pseudo-version of the default branch.
+The releases of the repository carry the program `sqlite-relay` as a prebuilt
+binary. Every release holds four archives:
+
+| Archive | Platform |
+|---|---|
+| `sqlite-relay_v0.2.0_linux_amd64.tar.gz` | Linux on amd64 |
+| `sqlite-relay_v0.2.0_linux_arm64.tar.gz` | Linux on arm64 |
+| `sqlite-relay_v0.2.0_darwin_amd64.tar.gz` | macOS on Intel |
+| `sqlite-relay_v0.2.0_darwin_arm64.tar.gz` | macOS on Apple silicon |
+
+The Linux binaries are statically linked: they carry their own C library and
+they run on every distribution. Every release carries a `checksums.txt` with
+the sha256 of its archives, so that the download can be verified:
+
+```bash
+sha256sum -c checksums.txt
+```
 
 The `go.mod` of the consuming program needs the `replace` of the fork:
 
@@ -251,7 +265,9 @@ sqlite-relay slave -root /var/lib/relay/replicas -token /etc/relay/token \
     -database app.db -stream 1 -peer-id replica-1 -addr 10.0.0.5:9000
 ```
 
-The program is built with `go build ./cmd/sqlite-relay`.
+The program is built with `make binary` or downloaded from the release. It
+reports its build with `sqlite-relay version`: the version, the commit and the
+date of the build.
 
 `backup` is the cold backup: the business reads the file of the backup
 database while the program is paused. `slave` is the replica: the business
@@ -463,8 +479,8 @@ driver in the meantime, so the frames of the write-ahead log stay in the log.
 8. **The consuming program needs the `replace` of the fork.** See
    [Installation](#installation). Without it the program does not compile.
 9. **The tested platform is Linux/amd64 with SQLite 3.54.1**, the version
-    `mattn/go-sqlite3` v1.14.53 carries. The library carries no tagged
-    release, so its API is not frozen.
+    `mattn/go-sqlite3` v1.14.53 carries. The API of the library is not
+    frozen: every release carries the packages of its tag.
 
 ## Documentation
 
@@ -486,6 +502,7 @@ driver in the meantime, so the frames of the write-ahead log stay in the log.
 
 ```bash
 make build   # compile every package
+make binary  # build the program into dist/
 make tests   # run the tests with the race detector
 make e2e     # run the end-to-end tests of the relay
 make lint    # check the formatting and run golangci-lint

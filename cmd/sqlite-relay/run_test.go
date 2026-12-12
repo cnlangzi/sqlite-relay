@@ -14,9 +14,9 @@ import (
 // program with the run subcommand and without a configuration file ends with
 // the code two and reports the usage.
 func TestTheProgramWithARunWithoutAConfigReportsTheUsage(t *testing.T) {
-	var stderr bytes.Buffer
+	var stdout, stderr bytes.Buffer
 
-	if code := dispatch([]string{runCommand}, &stderr); code != 2 {
+	if code := dispatch([]string{runCommand}, &stdout, &stderr); code != 2 {
 		t.Fatalf("the exit code is %d, want 2", code)
 	}
 	if !strings.Contains(stderr.String(), "usage: sqlite-relay") {
@@ -27,10 +27,10 @@ func TestTheProgramWithARunWithoutAConfigReportsTheUsage(t *testing.T) {
 // TestTheProgramWithAConfigThatIsNotThereFails checks that the program ends
 // with the code one when the configuration file cannot be read.
 func TestTheProgramWithAConfigThatIsNotThereFails(t *testing.T) {
-	var stderr bytes.Buffer
+	var stdout, stderr bytes.Buffer
 
 	path := filepath.Join(t.TempDir(), "peers.yaml")
-	if code := dispatch([]string{runCommand, "-config", path}, &stderr); code != 1 {
+	if code := dispatch([]string{runCommand, "-config", path}, &stdout, &stderr); code != 1 {
 		t.Fatalf("the exit code is %d, want 1", code)
 	}
 }
@@ -192,9 +192,9 @@ peers:
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
 			path := writeConfig(t, dir, tt.config)
-			var stderr bytes.Buffer
+			var stdout, stderr bytes.Buffer
 
-			if code := dispatch([]string{runCommand, "-config", path}, &stderr); code != 1 {
+			if code := dispatch([]string{runCommand, "-config", path}, &stdout, &stderr); code != 1 {
 				t.Fatalf("the exit code is %d, want 1: %q", code, stderr.String())
 			}
 			for _, want := range tt.want {
@@ -240,9 +240,9 @@ func TestTheProgramWithAPeerThatCannotBeOpenedFails(t *testing.T) {
     peer-id: backups/backup-1
     addr: 127.0.0.1:9000
 `)
-	var stderr bytes.Buffer
+	var stdout, stderr bytes.Buffer
 
-	if code := dispatch([]string{runCommand, "-config", path}, &stderr); code != 1 {
+	if code := dispatch([]string{runCommand, "-config", path}, &stdout, &stderr); code != 1 {
 		t.Fatalf("the exit code is %d, want 1: %q", code, stderr.String())
 	}
 }

@@ -11,15 +11,34 @@ export SQLITE_RELAY_E2E_ROOT
 GOLANGCI_LINT_VERSION ?= v2.15.0
 GOLANGCI_LINT_PKG := github.com/golangci/golangci-lint/v2/cmd/golangci-lint
 
+# The build of the program. The workflow of the release hands the three
+# values of the build to the target as the environment.
+GOOS ?= $(shell $(GO) env GOOS)
+GOARCH ?= $(shell $(GO) env GOARCH)
+VERSION ?= dev
+COMMIT ?= none
+DATE ?= unknown
+# The flags of the version of the build. The linker sets the three values:
+# they are part of every build, so that a build reports its version even
+# when the environment carries flags of the linker of its own.
+VERSION_LDFLAGS := -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(DATE)
+# The extra flags of the linker. They follow the flags of the version.
+LDFLAGS ?=
+DIST ?= dist
+
 .DEFAULT_GOAL := help
 
-.PHONY: help build tests e2e bench vet lint fmt fmt-check tools
+.PHONY: help build binary tests e2e bench vet lint fmt fmt-check tools
 
 help: ## Show the available targets
 	@awk -F':.*## ' '/^[a-z0-9-]+:.*## / && $$1 != "help" { printf "%-12s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 
 build: ## Compile every package
 	$(GO) build $(PKGS)
+
+binary: ## Build the program into $(DIST) with the build information
+	mkdir -p $(DIST)
+	GOOS=$(GOOS) GOARCH=$(GOARCH) $(GO) build -ldflags "$(VERSION_LDFLAGS) $(LDFLAGS)" -o $(DIST)/sqlite-relay ./cmd/sqlite-relay
 
 tests: ## Run the tests with the race detector (PKGS=./driver/... to scope them)
 	$(GO) test -race $(PKGS)

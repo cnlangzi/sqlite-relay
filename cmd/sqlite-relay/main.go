@@ -19,6 +19,10 @@
 //
 //	sqlite-relay run -config /etc/relay/peers.yaml
 //
+// Report the build of the program with:
+//
+//	sqlite-relay version
+//
 // The program writes the status of its role into <root>/<database>/status.json
 // and its log into the standard error.
 //
@@ -50,16 +54,16 @@ const (
 )
 
 func main() {
-	os.Exit(dispatch(os.Args[1:], os.Stderr))
+	os.Exit(dispatch(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-// dispatch runs the role the arguments name.
+// dispatch runs the subcommand the arguments name.
 //
-// It returns the exit code of the program: the code zero when the role
-// ended, the code two when the arguments name no subcommand and the code
-// one when the role failed. The run subcommand ends with the code two when
-// it has no configuration file.
-func dispatch(args []string, stderr io.Writer) int {
+// It returns the exit code of the program: the code zero when the
+// subcommand ended, the code two when the arguments name no subcommand and
+// the code one when the subcommand failed. The run subcommand ends with the
+// code two when it has no configuration file.
+func dispatch(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		usage(stderr)
 		return 2
@@ -84,6 +88,11 @@ func dispatch(args []string, stderr io.Writer) int {
 			_, _ = fmt.Fprintf(stderr, "sqlite-relay %s: %v\n", runCommand, err)
 			return 1
 		}
+	case versionCommand:
+		if err := runVersion(args[1:], stdout); err != nil {
+			_, _ = fmt.Fprintf(stderr, "sqlite-relay %s: %v\n", versionCommand, err)
+			return 1
+		}
 	default:
 		usage(stderr)
 		return 2
@@ -93,6 +102,6 @@ func dispatch(args []string, stderr io.Writer) int {
 
 // usage writes the usage of the program into the writer.
 func usage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "usage: sqlite-relay <backup|slave> [flags]")
+	_, _ = fmt.Fprintln(w, "usage: sqlite-relay <backup|slave|version> [flags]")
 	_, _ = fmt.Fprintln(w, "       sqlite-relay run -config <path>")
 }
