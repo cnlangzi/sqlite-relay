@@ -1,0 +1,46 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"os/signal"
+	"syscall"
+
+	"github.com/cnlangzi/sqlite-relay/internal/cli"
+	"github.com/cnlangzi/sqlite-relay/slave"
+)
+
+// runSlave runs the replica until the program is stopped.
+func runSlave(args []string) error {
+	fs := flag.NewFlagSet(slaveRole, flag.ExitOnError)
+	var flags cli.Flags
+	flags.Bind(fs)
+	checkpoint := fs.Int64("checkpoint-bytes", 0, "the size the log of the replica may grow to before it is checkpointed")
+	verify := fs.Bool("verify", false, "check the integrity of the replica before a snapshot is installed")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := flags.Check(); err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	peer, err := slave.Open(ctx, slave.Config{
+		Root:               flags.Root,
+		Protocol:           flags.Protocol(),
+		WALCheckpointBytes: *checkpoint,
+		Verify:             *verify,
+	})
+	if err != nil {
+		return err
+	}
+	go cli.Report(ctx, flags.StatusPath(), slaveRole, peer.Stats, func(st slave.Stats) string { return st.LastError })
+
+	if err := peer.Run(ctx, flags.Addr); err != nil && !errors.Is(err, context.Canceled) {
+		return err
+	}
+	return nil
+}

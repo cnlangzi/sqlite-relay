@@ -21,11 +21,12 @@ import (
 	"github.com/cnlangzi/sqlite-relay/slave"
 )
 
-// The names of the programs of the relay.
+// The names of the roles of the relay. They are the subcommands of the
+// program of the relay.
 const (
-	// backupProgram is the name of the program of the cold backup.
+	// backupProgram is the subcommand of the cold backup.
 	backupProgram = "backup"
-	// slaveProgram is the name of the program of the replica.
+	// slaveProgram is the subcommand of the replica.
 	slaveProgram = "slave"
 )
 
@@ -50,9 +51,9 @@ const (
 
 // TestMain builds the programs of the relay and runs the tests.
 //
-// The programs are the deployment form of the roles: the tests start them
-// the way a deployment starts them. They are built once and they are removed
-// when the tests are over.
+// The program is the deployment form of the roles: the tests start it the
+// way a deployment starts it, with the subcommand of the role as the first
+// argument. It is built once and it is removed when the tests are over.
 func TestMain(m *testing.M) {
 	code := m.Run()
 	if programDir != "" {
@@ -64,47 +65,26 @@ func TestMain(m *testing.M) {
 // programDir is the directory the programs of the relay were built into.
 var programDir string
 
-// programs holds the paths of the programs of the relay.
-type programs struct {
-	// backup is the path of the program of the cold backup.
-	backup string
-	// slave is the path of the program of the replica.
-	slave string
-}
-
-// buildPrograms builds the programs of the relay.
+// buildProgram builds the program of the relay.
 //
-// The programs are built out of the module of the tests: the go command
-// finds them in the module it runs in.
-func buildPrograms() (programs, error) {
+// The program is built out of the module of the tests: the go command finds
+// it in the module it runs in.
+func buildProgram() (string, error) {
 	dir, err := os.MkdirTemp("", "sqlite-relay-e2e-bin-")
 	if err != nil {
-		return programs{}, fmt.Errorf("create the directory of the programs: %w", err)
+		return "", fmt.Errorf("create the directory of the program: %w", err)
 	}
 	programDir = dir
-	backup, err := buildProgram(dir, backupProgram, "github.com/cnlangzi/sqlite-relay/cmd/backup")
-	if err != nil {
-		return programs{}, err
-	}
-	slave, err := buildProgram(dir, slaveProgram, "github.com/cnlangzi/sqlite-relay/cmd/slave")
-	if err != nil {
-		return programs{}, err
-	}
-	return programs{backup: backup, slave: slave}, nil
-}
-
-// buildProgram builds one program of the relay into the directory.
-func buildProgram(dir, name, pkg string) (string, error) {
-	bin := filepath.Join(dir, name)
-	cmd := exec.Command("go", "build", "-o", bin, pkg)
+	bin := filepath.Join(dir, "sqlite-relay")
+	cmd := exec.Command("go", "build", "-o", bin, "github.com/cnlangzi/sqlite-relay/cmd/sqlite-relay")
 	if b, err := cmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("build %s: %v: %s", pkg, err, b)
+		return "", fmt.Errorf("build the program: %v: %s", err, b)
 	}
 	return bin, nil
 }
 
-// builtPrograms builds the programs of the relay once.
-var builtPrograms = sync.OnceValues(buildPrograms)
+// builtProgram builds the program of the relay once.
+var builtProgram = sync.OnceValues(buildProgram)
 
 // startBackupProgram starts the cold backup program against the primary.
 //
@@ -115,11 +95,11 @@ func (r *relay) startBackupProgram(peerID string) *child {
 	if r.remote == "" {
 		r.t.Fatal("the backup program needs the address of the primary")
 	}
-	bin, err := builtPrograms()
+	bin, err := builtProgram()
 	if err != nil {
-		r.t.Fatalf("build the programs of the relay: %v", err)
+		r.t.Fatalf("build the program of the relay: %v", err)
 	}
-	c := r.spawnProgram(bin.backup,
+	c := r.spawnProgram(bin, backupProgram,
 		"-root", filepath.Join(r.dir, backupRoot),
 		"-token", filepath.Join(r.dir, tokenName),
 		"-database", databaseID,
@@ -140,11 +120,11 @@ func (r *relay) startReplicaProgram(peerID string) *child {
 	if r.remote == "" {
 		r.t.Fatal("the replica program needs the address of the primary")
 	}
-	bin, err := builtPrograms()
+	bin, err := builtProgram()
 	if err != nil {
-		r.t.Fatalf("build the programs of the relay: %v", err)
+		r.t.Fatalf("build the program of the relay: %v", err)
 	}
-	c := r.spawnProgram(bin.slave,
+	c := r.spawnProgram(bin, slaveProgram,
 		"-root", filepath.Join(r.dir, replicaRoot),
 		"-token", filepath.Join(r.dir, tokenName),
 		"-database", databaseID,

@@ -24,10 +24,10 @@ cold backup in [docs/backup.md](backup.md).
 
 ## The program
 
-The program `cmd/slave` is the deployment form of the replica:
+The program `sqlite-relay slave` is the deployment form of the replica:
 
 ```bash
-cmd/slave -root /var/lib/relay/replicas -token /etc/relay/token \
+sqlite-relay slave -root /var/lib/relay/replicas -token /etc/relay/token \
     -database app.db -stream 1 -peer-id replica-1 -addr 10.0.0.5:9000
 ```
 
@@ -55,8 +55,13 @@ own with a growing backoff, so that it survives a source that is not there
 for a moment.
 
 The flags of the program are the flags of the cold backup program
-`cmd/backup`, apart from the one that belongs to the replica alone: the
-replica produces a log and it checkpoints it, the cold backup does not.
+`sqlite-relay backup`, apart from the one that belongs to the replica alone:
+the replica produces a log and it checkpoints it, the cold backup does not.
+
+The source checks the name of the peer against `protocol.Config.AllowedPeers`.
+A list that is not empty holds the peers that may connect: the name of
+`-peer-id` has to be in it. An empty list allows every peer that knows the
+token.
 
 ## The directory layout
 
