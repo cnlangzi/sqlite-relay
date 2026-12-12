@@ -239,22 +239,30 @@ log grows until the reader is done.
 
 ### The programs of the relay
 
-The repository holds two programs that run the roles of a relay. They name
-the deployment with the same flags and they differ in the role they play:
+The repository holds one program that runs the roles of a relay. The
+subcommand names the role, the flags that name the deployment are the same
+for both of them:
 
 ```bash
-cmd/backup -root /var/lib/relay/backups -token /etc/relay/token \
+sqlite-relay backup -root /var/lib/relay/backups -token /etc/relay/token \
     -database app.db -stream 1 -peer-id backup-1 -addr 10.0.0.5:9000
 
-cmd/slave -root /var/lib/relay/replicas -token /etc/relay/token \
+sqlite-relay slave -root /var/lib/relay/replicas -token /etc/relay/token \
     -database app.db -stream 1 -peer-id replica-1 -addr 10.0.0.5:9000
 ```
 
-`cmd/backup` is the cold backup: the business reads the file of the backup
-database while the program is paused. `cmd/slave` is the replica: the
-business reads the database of the replica while the program writes to it.
-Both of them write their status into `<root>/<database>/status.json` and
-their log into the standard error.
+The program is built with `go build ./cmd/sqlite-relay`.
+
+`backup` is the cold backup: the business reads the file of the backup
+database while the program is paused. `slave` is the replica: the business
+reads the database of the replica while the program writes to it. Both of them
+write their status into `<root>/<database>/status.json` and their log into
+the standard error.
+
+The source checks the name of the peer against `protocol.Config.AllowedPeers`.
+A list that is not empty holds the peers that may connect: the name of
+`-peer-id` has to be in it. An empty list allows every peer that knows the
+token.
 
 ### Pause and resume
 
