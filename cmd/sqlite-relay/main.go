@@ -57,12 +57,12 @@ func main() {
 	os.Exit(dispatch(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-// dispatch runs the role the arguments name.
+// dispatch runs the subcommand the arguments name.
 //
-// It returns the exit code of the program: the code zero when the role
-// ended, the code two when the arguments name no subcommand and the code
-// one when the role failed. The run subcommand ends with the code two when
-// it has no configuration file.
+// It returns the exit code of the program: the code zero when the
+// subcommand ended, the code two when the arguments name no subcommand and
+// the code one when the subcommand failed. The run subcommand ends with the
+// code two when it has no configuration file.
 func dispatch(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		usage(stderr)
@@ -89,7 +89,7 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 	case versionCommand:
-		if err := runVersion(stdout); err != nil {
+		if err := runVersion(args[1:], stdout); err != nil {
 			_, _ = fmt.Fprintf(stderr, "sqlite-relay %s: %v\n", versionCommand, err)
 			return 1
 		}
