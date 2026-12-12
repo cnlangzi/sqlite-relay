@@ -13,14 +13,19 @@ import (
 
 // runSlave runs the replica until the program is stopped.
 func runSlave(args []string) error {
+	// The replica has no pause and no resume. The signals of the backup
+	// would end it, and every role of the binary runs under the same name:
+	// a signal sent by that name reaches all of them.
+	signal.Ignore(syscall.SIGUSR1, syscall.SIGUSR2)
+
 	fs := flag.NewFlagSet(slaveRole, flag.ExitOnError)
 	var flags cli.Flags
 	flags.Bind(fs)
-	checkpoint := fs.Int64("checkpoint-bytes", 0, "the size the log of the replica may grow to before it is checkpointed")
+	checkpoint := fs.Int64("checkpoint-bytes", 0, "the size the log of the replica may grow to before it is checkpointed, 4 MB by default")
 	verify := fs.Bool("verify", false, "check the integrity of the replica before a snapshot is installed")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
+	// The flag set ends the program on a flag it cannot parse: the error
+	// of the parse never reaches the caller.
+	_ = fs.Parse(args)
 	if err := flags.Check(); err != nil {
 		return err
 	}

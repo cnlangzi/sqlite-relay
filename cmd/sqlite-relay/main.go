@@ -23,7 +23,7 @@
 //	SIGUSR2        resume the backup
 //	SIGTERM, SIGINT  stop the program
 //
-// The cold backup answers the two signals, the replica does not.
+// The cold backup answers the two signals, the replica ignores them.
 package main
 
 import (

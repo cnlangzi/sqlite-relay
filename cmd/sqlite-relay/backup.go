@@ -18,9 +18,9 @@ func runBackup(args []string) error {
 	var flags cli.Flags
 	flags.Bind(fs)
 	verify := fs.Bool("verify", false, "check the integrity of the backup database before a snapshot is installed")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
+	// The flag set ends the program on a flag it cannot parse: the error
+	// of the parse never reaches the caller.
+	_ = fs.Parse(args)
 	if err := flags.Check(); err != nil {
 		return err
 	}

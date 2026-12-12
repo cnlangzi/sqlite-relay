@@ -50,9 +50,10 @@ its log. The durations in it are nanoseconds. It is a live snapshot of the
 running program, it is rewritten every second and it does not have to
 survive a crash.
 
-The program stops when it is sent `SIGTERM` or `SIGINT`. It reconnects on its
-own with a growing backoff, so that it survives a source that is not there
-for a moment.
+The program stops when it is sent `SIGTERM` or `SIGINT`. It ignores
+`SIGUSR1` and `SIGUSR2`: they belong to the cold backup and the replica has
+no pause. It reconnects on its own with a growing backoff, so that it
+survives a source that is not there for a moment.
 
 The flags of the program are the flags of the cold backup program
 `sqlite-relay backup`, apart from the one that belongs to the replica alone:
