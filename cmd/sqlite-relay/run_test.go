@@ -125,6 +125,28 @@ func TestTheProgramWithAnInvalidConfigFails(t *testing.T) {
 			want:   []string{"empty"},
 		},
 		{
+			name: "a file with two documents",
+			config: `peers:
+  - role: backup
+    root: %root%/backups
+    token: /etc/relay/token
+    database: primary.db
+    stream: 1
+    peer-id: backup-1
+    addr: 127.0.0.1:9000
+---
+peers:
+  - role: slave
+    root: %root%/replicas
+    token: /etc/relay/token
+    database: primary.db
+    stream: 1
+    peer-id: replica-1
+    addr: 127.0.0.1:9001
+`,
+			want: []string{"document"},
+		},
+		{
 			name: "peers that share a directory",
 			config: `peers:
   - role: backup

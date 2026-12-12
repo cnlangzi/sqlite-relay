@@ -85,12 +85,6 @@ func (f Flags) Protocol() protocol.Config {
 	}
 }
 
-// StatusPath returns the path of the file that holds the status of the
-// program.
-func (f Flags) StatusPath() string {
-	return StatusPath(f.Root, f.Database)
-}
-
 // StatusPath returns the path of the file that holds the status of the peer
 // of a deployment.
 //

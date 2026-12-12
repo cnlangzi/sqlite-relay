@@ -115,6 +115,14 @@ func readPeers(path string) ([]peerEntry, error) {
 		}
 		return nil, err
 	}
+	// The file holds one list of peers. A second document would hold peers
+	// that never run.
+	var extra yaml.Node
+	if err := dec.Decode(&extra); err == nil {
+		return nil, errors.New("the configuration file holds more than one document")
+	} else if !errors.Is(err, io.EOF) {
+		return nil, err
+	}
 	if len(file.Peers) == 0 {
 		return nil, errors.New("the configuration file holds no peer")
 	}

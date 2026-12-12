@@ -56,8 +56,9 @@ func main() {
 // dispatch runs the role the arguments name.
 //
 // It returns the exit code of the program: the code zero when the role
-// ended, the code two when the arguments do not name a deployment and the
-// code one when the deployment failed.
+// ended, the code two when the arguments name no subcommand and the code
+// one when the role failed. The run subcommand ends with the code two when
+// it has no configuration file.
 func dispatch(args []string, stderr io.Writer) int {
 	if len(args) == 0 {
 		usage(stderr)

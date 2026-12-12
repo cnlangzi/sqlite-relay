@@ -107,7 +107,8 @@ peers:
 The keys of an entry are the flags of the program without their leading dash.
 An entry that holds a key the program does not know ends the program: a key
 that is spelled wrong would fall back to a default and the peer would not
-reach the source.
+reach the source. The file holds one list of peers: a file with a second
+document ends the program, the peers of that document would never run.
 
 Two peers of the file may not share the directory `<root>/<database>` and may
 not name the same deployment, that is the same `addr`, `database`, `stream`
