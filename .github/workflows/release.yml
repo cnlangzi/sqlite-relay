@@ -1,0 +1,191 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'The tag of the release, for example v0.2.0'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: Prepare the build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.build.outputs.version }}
+      commit: ${{ steps.build.outputs.commit }}
+      date: ${{ steps.build.outputs.date }}
+    steps:
+      - name: Resolve the tag
+        id: tag
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag="$REF_NAME"
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          fi
+          if [ -z "$tag" ]; then
+            echo "::error::the input tag is empty: the name of the tag of the release is needed"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.tag.outputs.tag }}
+      - name: Compute the build information
+        id: build
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          echo "version=$TAG" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    name: Build the linux binaries
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            platform: linux/amd64
+          - goos: linux
+            goarch: arm64
+            platform: linux/arm64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - name: Build the binary
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          DATE: ${{ needs.prepare.outputs.date }}
+        run: |
+          set -euo pipefail
+          # The binary is built in the container of musl: it carries its own
+          # C library and it runs on every distribution.
+          docker run --rm \
+            --platform "${{ matrix.platform }}" \
+            -v "$PWD:/src" -w /src \
+            -e CGO_ENABLED=1 \
+            -e CC=musl-gcc \
+            -e CGO_LDFLAGS=-static \
+            -e GOOS="${{ matrix.goos }}" \
+            -e GOARCH="${{ matrix.goarch }}" \
+            -e VERSION -e COMMIT -e DATE \
+            golang:1.27-alpine \
+            sh -c 'apk add --no-cache build-base make && make binary'
+          # The container writes the build as root.
+          sudo chown -R "$(id -u):$(id -g)" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sqlite-relay_${{ matrix.goos }}_${{ matrix.goarch }}
+          path: dist/sqlite-relay
+          if-no-files-found: error
+
+  build-darwin:
+    name: Build the darwin binaries
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - goos: darwin
+            goarch: amd64
+            os: macos-latest
+          - goos: darwin
+            goarch: arm64
+            os: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build the binary
+        env:
+          CGO_ENABLED: '1'
+          CC: clang -arch ${{ matrix.goarch }}
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          DATE: ${{ needs.prepare.outputs.date }}
+        run: |
+          set -euo pipefail
+          make binary
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sqlite-relay_${{ matrix.goos }}_${{ matrix.goarch }}
+          path: dist/sqlite-relay
+          if-no-files-found: error
+
+  package:
+    name: Package the release
+    needs: [prepare, build-linux, build-darwin]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Build the archives
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for goos in linux darwin; do
+            for goarch in amd64 arm64; do
+              name="sqlite-relay_${goos}_${goarch}"
+              stage="out/$name"
+              mkdir -p "$stage"
+              cp "dist/$name/sqlite-relay" "$stage/"
+              cp LICENSE README.md "$stage/"
+              tar -czf "out/sqlite-relay_${TAG}_${goos}_${goarch}.tar.gz" -C "$stage" sqlite-relay LICENSE README.md
+              rm -rf "$stage"
+            done
+          done
+          (cd out && sha256sum sqlite-relay_*.tar.gz > checksums.txt)
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          files=(out/sqlite-relay_*.tar.gz out/checksums.txt)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --clobber
+          else
+            args=(--generate-notes --title "$TAG")
+            case "$TAG" in
+              *-*) args+=(--prerelease) ;;
+            esac
+            gh release create "$TAG" "${args[@]}" "${files[@]}"
+          fi
