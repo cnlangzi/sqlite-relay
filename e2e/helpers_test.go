@@ -171,6 +171,9 @@ type relay struct {
 	coldBackup *child
 	// replica is the process of the replica program.
 	replica *child
+	// run is the process of the program that runs the peers of a
+	// configuration file.
+	run *child
 }
 
 // newRelay creates the work directory of a test.
@@ -203,7 +206,7 @@ func newRelay(t testing.TB) *relay {
 
 // stopAll kills the processes that are still running.
 func (r *relay) stopAll() {
-	for _, c := range []*child{r.primary, r.backup, r.coldBackup, r.replica} {
+	for _, c := range []*child{r.primary, r.backup, r.coldBackup, r.replica, r.run} {
 		if c != nil {
 			c.kill()
 		}

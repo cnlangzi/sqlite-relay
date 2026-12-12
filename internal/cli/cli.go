@@ -59,7 +59,7 @@ func (f *Flags) Bind(fs *flag.FlagSet) {
 }
 
 // Check reports the settings that have no default.
-func (f *Flags) Check() error {
+func (f Flags) Check() error {
 	switch {
 	case f.Root == "":
 		return errors.New("the root directory is empty")
@@ -76,7 +76,7 @@ func (f *Flags) Check() error {
 }
 
 // Protocol returns the settings of the connection to the source.
-func (f *Flags) Protocol() protocol.Config {
+func (f Flags) Protocol() protocol.Config {
 	return protocol.Config{
 		TokenFile:  f.Token,
 		DatabaseID: f.Database,
@@ -85,15 +85,12 @@ func (f *Flags) Protocol() protocol.Config {
 	}
 }
 
-// Dir returns the directory of the role of the program.
-func (f *Flags) Dir() string {
-	return filepath.Join(f.Root, f.Database)
-}
-
-// StatusPath returns the path of the file that holds the status of the
-// program.
-func (f *Flags) StatusPath() string {
-	return filepath.Join(f.Dir(), statusName)
+// StatusPath returns the path of the file that holds the status of the peer
+// of a deployment.
+//
+// The directory of the peer holds its database, its state and its status.
+func StatusPath(root, database string) string {
+	return filepath.Join(root, database, statusName)
 }
 
 // Report writes the status of a role into the file of the program.

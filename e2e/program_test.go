@@ -28,6 +28,9 @@ const (
 	backupProgram = "backup"
 	// slaveProgram is the subcommand of the replica.
 	slaveProgram = "slave"
+	// runProgram is the subcommand that runs the peers of a configuration
+	// file.
+	runProgram = "run"
 )
 
 // The directories of the programs of the relay in the work directory.
@@ -134,6 +137,63 @@ func (r *relay) startReplicaProgram(peerID string) *child {
 	)
 	r.replica = c
 	return c
+}
+
+// startRunProgram starts the program of the relay with a configuration file
+// that holds a cold backup and a replica.
+//
+// The program runs both peers in one process: the file names the role and
+// the deployment of every peer.
+func (r *relay) startRunProgram() *child {
+	r.t.Helper()
+	if r.remote == "" {
+		r.t.Fatal("the program needs the address of the primary")
+	}
+	bin, err := builtProgram()
+	if err != nil {
+		r.t.Fatalf("build the program of the relay: %v", err)
+	}
+	path := r.writeRunConfig()
+	c := r.spawnProgram(bin, runProgram, "-config", path)
+	r.run = c
+	return c
+}
+
+// writeRunConfig writes the configuration file of the program.
+//
+// The file holds a cold backup and a replica: they share the source and they
+// have a peer name of their own.
+func (r *relay) writeRunConfig() string {
+	r.t.Helper()
+	path := filepath.Join(r.dir, "peers.yaml")
+	var b strings.Builder
+	b.WriteString("peers:\n")
+	for _, p := range []struct {
+		role   string
+		root   string
+		peerID string
+		// checkpoint is the size the log of the replica may grow to. It is
+		// zero for a peer that has no log.
+		checkpoint int64
+	}{
+		{role: backupProgram, root: filepath.Join(r.dir, backupRoot), peerID: backupPeerID},
+		{role: slaveProgram, root: filepath.Join(r.dir, replicaRoot), peerID: replicaPeerID, checkpoint: 4 << 20},
+	} {
+		fmt.Fprintf(&b, "  - role: %s\n", p.role)
+		fmt.Fprintf(&b, "    root: %q\n", p.root)
+		fmt.Fprintf(&b, "    token: %q\n", filepath.Join(r.dir, tokenName))
+		fmt.Fprintf(&b, "    database: %s\n", databaseID)
+		fmt.Fprintf(&b, "    stream: %d\n", streamID)
+		fmt.Fprintf(&b, "    peer-id: %s\n", p.peerID)
+		fmt.Fprintf(&b, "    addr: %q\n", r.remote)
+		if p.checkpoint > 0 {
+			fmt.Fprintf(&b, "    checkpoint-bytes: %d\n", p.checkpoint)
+		}
+	}
+	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+		r.t.Fatalf("write the configuration file: %v", err)
+	}
+	return path
 }
 
 // spawnProgram starts a program of the relay.

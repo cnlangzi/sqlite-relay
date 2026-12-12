@@ -33,19 +33,31 @@ func runSlave(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	peer, err := slave.Open(ctx, slave.Config{
+	peer, err := openSlave(ctx, slave.Config{
 		Root:               flags.Root,
 		Protocol:           flags.Protocol(),
 		WALCheckpointBytes: *checkpoint,
 		Verify:             *verify,
-	})
+	}, slaveRole)
 	if err != nil {
 		return err
 	}
-	go cli.Report(ctx, flags.StatusPath(), slaveRole, peer.Stats, func(st slave.Stats) string { return st.LastError })
 
 	if err := peer.Run(ctx, flags.Addr); err != nil && !errors.Is(err, context.Canceled) {
 		return err
 	}
 	return nil
+}
+
+// openSlave opens the replica of a deployment.
+//
+// The status of the replica is written into the file of the peer and the
+// lines of the log carry the name.
+func openSlave(ctx context.Context, cfg slave.Config, name string) (*slave.Peer, error) {
+	peer, err := slave.Open(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	go cli.Report(ctx, cli.StatusPath(cfg.Root, cfg.Protocol.DatabaseID), name, peer.Stats, func(st slave.Stats) string { return st.LastError })
+	return peer, nil
 }

@@ -14,6 +14,11 @@
 //	sqlite-relay slave -root /var/lib/relay/replicas -token /etc/relay/token \
 //	    -database app.db -stream 1 -peer-id replica-1 -addr 10.0.0.5:9000
 //
+// Run a deployment of several peers with a configuration file: every peer of
+// the file names its role and its deployment.
+//
+//	sqlite-relay run -config /etc/relay/peers.yaml
+//
 // The program writes the status of its role into <root>/<database>/status.json
 // and its log into the standard error.
 //
@@ -23,10 +28,13 @@
 //	SIGUSR2        resume the backup
 //	SIGTERM, SIGINT  stop the program
 //
-// The cold backup answers the two signals, the replica ignores them.
+// The cold backup answers the two signals, the replica ignores them. A
+// program that runs the peers of a configuration file pauses every cold
+// backup of the file and leaves the replicas alone.
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -48,8 +56,9 @@ func main() {
 // dispatch runs the role the arguments name.
 //
 // It returns the exit code of the program: the code zero when the role
-// ended, the code two when the arguments do not name a role and the code
-// one when the role failed.
+// ended, the code two when the arguments name no subcommand and the code
+// one when the role failed. The run subcommand ends with the code two when
+// it has no configuration file.
 func dispatch(args []string, stderr io.Writer) int {
 	if len(args) == 0 {
 		usage(stderr)
@@ -66,6 +75,15 @@ func dispatch(args []string, stderr io.Writer) int {
 			_, _ = fmt.Fprintf(stderr, "sqlite-relay %s: %v\n", slaveRole, err)
 			return 1
 		}
+	case runCommand:
+		if err := runRun(args[1:]); err != nil {
+			if errors.Is(err, errUsage) {
+				usage(stderr)
+				return 2
+			}
+			_, _ = fmt.Fprintf(stderr, "sqlite-relay %s: %v\n", runCommand, err)
+			return 1
+		}
 	default:
 		usage(stderr)
 		return 2
@@ -76,4 +94,5 @@ func dispatch(args []string, stderr io.Writer) int {
 // usage writes the usage of the program into the writer.
 func usage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "usage: sqlite-relay <backup|slave> [flags]")
+	_, _ = fmt.Fprintln(w, "       sqlite-relay run -config <path>")
 }
