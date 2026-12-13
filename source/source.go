@@ -113,7 +113,8 @@ type Stats struct {
 	// Spool is the state of the spool.
 	Spool spool.Stats
 	// Pending is the work the spool holds: the increments that are not
-	// published yet.
+	// published yet. The bytes of the segment that is open are reported in
+	// OpenBytes.
 	Pending spool.Pending
 	// CapturedSeq is the highest sequence number that is durable in the
 	// spool.
@@ -368,8 +369,8 @@ func (p *Peer) Stats() Stats {
 
 	st.Driver = p.drv.Stats()
 	st.Spool = p.sp.Stats()
-	// The work of the spool is unknown when the chain of the segments is
-	// broken: the spool reports the break.
+	// The chain of the spool is not broken: the runtime repairs a broken
+	// chain when it opens the spool.
 	if pending, err := p.sp.Pending(); err == nil {
 		st.Pending = pending
 	}
@@ -430,8 +431,8 @@ func (p *Peer) peerStats() []PeerStat {
 		st.AppliedSeq = effectiveSeq(a.Epoch, a.Seq, epoch)
 		st.LastAck = a.UpdatedAt
 	}
-	// The volume the peers did not collect is unknown when the chain of the
-	// segments is broken: the spool reports the break.
+	// The chain of the spool is not broken: the runtime repairs a broken
+	// chain when it opens the spool.
 	if segs, err := p.sp.Segments(); err == nil {
 		for _, st := range states {
 			st.UnackedSegments, st.UnackedBytes, st.UnackedAge = unackedFor(segs, st.AppliedSeq)

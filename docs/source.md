@@ -327,7 +327,7 @@ losses within one generation of the log.
 |---|---|
 | `Driver` | the state of the driver: the generation of the log, the capture cursor, the acknowledged position, the checkpoint and the reclaim |
 | `Spool` | the state of the spool: the segments, the bytes, the durable sequence, the acknowledged sequence, the age of the backlog and the warnings |
-| `Pending` | the work the spool holds: the segments that are not published yet, their bytes, the age of the oldest one and whether the thresholds say that the spool should sync |
+| `Pending` | the work the spool holds: the segments that are not published yet, the bytes of the closed segments, the bytes of the segment that is open, the age of the oldest one and whether the thresholds say that the spool should sync |
 | `CapturedSeq` | the highest sequence number that is durable in the spool |
 | `PeerSeq` | the threshold of the collection: the segments up to this sequence number may be collected |
 | `LagSeq` | the number of the sequence numbers above the threshold of the collection |
