@@ -81,6 +81,19 @@ func testConfig(t *testing.T, dir string) Config {
 	}
 }
 
+// chainConfig returns the configuration of a runtime whose collection does not
+// run.
+//
+// A runtime that never had a peer collects the segments of the spool as soon
+// as they are published: the chain of the spool is gone. The tests that look
+// at the chain switch the collection off.
+func chainConfig(t *testing.T, dir string) Config {
+	t.Helper()
+	cfg := testConfig(t, dir)
+	cfg.GCInterval = time.Hour
+	return cfg
+}
+
 // startPeer opens the runtime and lets it serve the listener.
 func startPeer(t *testing.T, cfg Config) *Peer {
 	t.Helper()

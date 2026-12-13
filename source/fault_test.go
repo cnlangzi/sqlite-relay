@@ -16,7 +16,7 @@ import (
 // clean close does not help: the frames it names are gone.
 func TestTheChainIsRebuiltWhenTheLogLostItsTail(t *testing.T) {
 	dir := t.TempDir()
-	cfg := testConfig(t, dir)
+	cfg := chainConfig(t, dir)
 	d, path := newTestDriver(t, dir)
 	cfg.Driver = d
 	createTable(t, d)
@@ -70,7 +70,7 @@ func TestTheChainIsRebuiltWhenTheLogLostItsTail(t *testing.T) {
 // hole: the peers need a new baseline.
 func TestTheChainIsRebuiltWhenTheLogIsGone(t *testing.T) {
 	dir := t.TempDir()
-	cfg := testConfig(t, dir)
+	cfg := chainConfig(t, dir)
 	d, path := newTestDriver(t, dir)
 	cfg.Driver = d
 	createTable(t, d)
@@ -132,7 +132,7 @@ func TestTheChainIsRebuiltWhenTheLogIsGone(t *testing.T) {
 // fewer frames than the chain and the generation of the log did not change.
 func TestTheChainIsRebuiltWhenTheLogIsCorrupt(t *testing.T) {
 	dir := t.TempDir()
-	cfg := testConfig(t, dir)
+	cfg := chainConfig(t, dir)
 	d, path := newTestDriver(t, dir)
 	cfg.Driver = d
 	createTable(t, d)
@@ -188,7 +188,7 @@ func TestTheChainIsRebuiltWhenTheLogIsCorrupt(t *testing.T) {
 // the directory is writable again.
 func TestTheRuntimeReportsAReadOnlyDirectory(t *testing.T) {
 	dir := t.TempDir()
-	cfg := testConfig(t, dir)
+	cfg := chainConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
 	createTable(t, d)
@@ -244,7 +244,7 @@ func setReadOnly(t *testing.T, dir string, readOnly bool) {
 // The counter is the one of the newest page 1 image the chain holds.
 func TestTheChainCounterOfTheEndOfTheChain(t *testing.T) {
 	dir := t.TempDir()
-	cfg := testConfig(t, dir)
+	cfg := chainConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
 
@@ -294,7 +294,7 @@ func TestTheChainCounterOfTheEndOfTheChain(t *testing.T) {
 // the end of the chain is unknown when the segment cannot be read.
 func TestTheChainCounterOfAnUnreadableSegment(t *testing.T) {
 	dir := t.TempDir()
-	cfg := testConfig(t, dir)
+	cfg := chainConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
 	createTable(t, d)

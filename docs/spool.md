@@ -183,8 +183,9 @@ There are two acknowledgements:
   own and it is written to `peers/<peer-id>.ack`.
 
 A peer acknowledgement that goes back costs a repeated transmission and
-nothing else. The source side never removes a segment that no peer
-acknowledged.
+nothing else. The source side does not remove a segment that no peer
+acknowledged, unless no peer ever connected: a chain that no peer holds is
+of no use to anyone.
 
 ## The recovery
 
@@ -239,11 +240,20 @@ one peer did not apply stays on the disk.
 The set of the peers is not declared in the configuration: it is the set of
 the peers that connected. The source writes the acknowledgement of a peer
 into `peers/<peer-id>.ack` and the collection looks at the files that are
-there. A peer that never connected does not hold the threshold back, and a
-peer that is gone holds it back until the spool runs out of room.
+there. A peer that never connected is not in that set, and a peer that is
+gone holds it back until the spool runs out of room.
 
 The capture acknowledgement never removes a segment. The data of a segment
 that no peer applied is still needed.
+
+`Collect` removes every published segment. It does not look at the threshold
+and it does not wait for the retention of the configuration: it is the
+collection of a chain that no peer holds. The source side uses it when no
+peer ever connected: there is no backup to keep, the segments are of no use
+to anyone and a peer that comes later takes a snapshot. The temporary files
+and the durable capture acknowledgement stay: a segment that was not
+published holds no increment that is durable, and the acknowledgement says
+that the increments are in the spool.
 
 A peer that is paused or that lost the network stops its acknowledgement. The
 segments that are not acknowledged stay on the disk and the spool runs into
@@ -265,8 +275,8 @@ it and the spool is usable again.
 A collection that removed every segment takes the durable acknowledgement with
 it: the segments are the truth and there is none of them left, so the
 acknowledgement starts at zero again after a restart. The increments of the
-segments that were collected are applied by the peers and are not captured
-again.
+segments that were collected are not lost: the peers that applied them hold
+them and the primary database holds the ones that no peer applied.
 
 ## The capacity and the monitoring
 

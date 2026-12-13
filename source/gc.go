@@ -40,6 +40,9 @@ func (p *Peer) gcLoop(ctx context.Context) {
 // The acknowledgements are written before the segments are removed: a segment
 // that is removed may not be sent again.
 //
+// A source that never had a peer collects the segments of the spool freely:
+// nothing holds them back.
+//
 // The spool is not allowed to grow for ever: a peer that is the most behind
 // does not hold the threshold back when the spool holds more bytes than it
 // should. The peer finds the gap when it comes back and it takes a new
@@ -48,6 +51,13 @@ func (p *Peer) collect(ctx context.Context) error {
 	p.checkBaseline()
 	if err := p.storeAcks(ctx); err != nil {
 		return err
+	}
+	free, err := p.neverHadPeer()
+	if err != nil {
+		return err
+	}
+	if free {
+		return p.collectFreely(ctx)
 	}
 	p.rejoinCaughtUp()
 	for {
@@ -68,6 +78,42 @@ func (p *Peer) collect(ctx context.Context) error {
 			return nil
 		}
 	}
+}
+
+// neverHadPeer reports that no peer ever connected to the source.
+//
+// The peers of the spool are the ones that consumed the chain before the
+// runtime started, the peers of the protocol are the ones that showed up
+// since. A source that never had a peer has no backup to keep: the segments
+// of the spool are of no use to anyone.
+func (p *Peer) neverHadPeer() (bool, error) {
+	acks, err := p.sp.PeerAcks()
+	if err != nil {
+		return false, err
+	}
+	if len(acks) > 0 {
+		return false, nil
+	}
+	return len(p.proto.PeerAcks()) == 0, nil
+}
+
+// collectFreely collects the segments of the spool when no peer ever
+// connected.
+//
+// The retention of the configuration does not hold the segments back: no peer
+// needs them and a peer that comes later takes a snapshot. The durable
+// acknowledgement of the spool stays: the increments are in the spool and the
+// driver may write the frames of the log back into the database.
+func (p *Peer) collectFreely(ctx context.Context) error {
+	ack, err := p.sp.Durable()
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	p.threshold = ack.Seq
+	p.mu.Unlock()
+	_, err = p.sp.Collect(ctx)
+	return err
 }
 
 // checkBaseline clears the demand for a new baseline when the peers applied

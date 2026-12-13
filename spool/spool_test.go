@@ -441,6 +441,131 @@ func TestGarbageCollectionKeepsTheSegmentsThatAreTooYoung(t *testing.T) {
 	}
 }
 
+// TestTheCollectionRemovesEveryPublishedSegment checks that the collection
+// removes the published segments of a chain that no peer holds.
+//
+// The retention of the configuration does not hold the segments back: no peer
+// needs them.
+func TestTheCollectionRemovesEveryPublishedSegment(t *testing.T) {
+	s := newTestSpool(t, Config{Mode: ModeFull, Retention: time.Hour})
+	for i := range 3 {
+		appendTx(t, s, testTx(uint64(i+1), 1))
+		if err := s.Flush(context.Background()); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+	}
+	ack, err := s.Durable()
+	if err != nil {
+		t.Fatalf("Durable: %v", err)
+	}
+	if ack.Seq != 3 {
+		t.Fatalf("the durable sequence number is %d, want 3", ack.Seq)
+	}
+
+	res, err := s.Collect(context.Background())
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if res.Segments != 3 {
+		t.Errorf("the collection removed %d segments, want 3", res.Segments)
+	}
+	segs, err := s.Segments()
+	if err != nil {
+		t.Fatalf("Segments: %v", err)
+	}
+	if len(segs) != 0 {
+		t.Errorf("the spool holds %d segments, want 0", len(segs))
+	}
+	entries, err := os.ReadDir(s.segDir)
+	if err != nil {
+		t.Fatalf("read the segments directory: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("the segments directory holds %d files, want 0", len(entries))
+	}
+	// The durable acknowledgement stays: the increments are in the spool.
+	ack, err = s.Durable()
+	if err != nil {
+		t.Fatalf("Durable: %v", err)
+	}
+	if ack.Seq != 3 {
+		t.Errorf("the durable sequence number is %d after the collection, want 3", ack.Seq)
+	}
+}
+
+// TestTheCollectionKeepsTheSequenceNumbers checks that the chain continues
+// where it ended after the collection.
+//
+// The acknowledgements of the peers name the sequence numbers of the
+// segments that are gone: the numbers may not be used again.
+func TestTheCollectionKeepsTheSequenceNumbers(t *testing.T) {
+	root := t.TempDir()
+	cfg := Config{Root: root, DatabaseID: "app.db", Mode: ModeFull}
+	s := newTestSpool(t, cfg)
+	for i := range 3 {
+		appendTx(t, s, testTx(uint64(i+1), 1))
+		if err := s.Flush(context.Background()); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+	}
+	if _, err := s.Collect(context.Background()); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+
+	s2 := reopen(t, s, cfg)
+	appendTx(t, s2, testTx(4, 1))
+	if err := s2.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	segs, err := s2.Segments()
+	if err != nil {
+		t.Fatalf("Segments: %v", err)
+	}
+	if len(segs) != 1 {
+		t.Fatalf("the spool holds %d segments, want 1", len(segs))
+	}
+	if segs[0].SeqStart != 4 {
+		t.Errorf("the segment of the chain starts at the sequence number %d, want 4", segs[0].SeqStart)
+	}
+}
+
+// TestTheCollectionKeepsTheSegmentsThatWereNotPublished checks that the
+// collection does not touch the segments that wait for the barrier.
+//
+// A segment that was not published holds no increment that is durable.
+func TestTheCollectionKeepsTheSegmentsThatWereNotPublished(t *testing.T) {
+	s := newTestSpool(t, Config{Mode: ModeNormal})
+	appendTx(t, s, testTx(1, 1))
+	if err := s.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if err := s.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	appendTx(t, s, testTx(2, 1))
+	if err := s.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	if _, err := s.Collect(context.Background()); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	segs, err := s.Segments()
+	if err != nil {
+		t.Fatalf("Segments: %v", err)
+	}
+	if len(segs) != 0 {
+		t.Errorf("the spool holds %d segments, want 0", len(segs))
+	}
+	entries, err := os.ReadDir(s.tmpDir)
+	if err != nil {
+		t.Fatalf("read the temporary directory: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Errorf("the temporary directory holds %d files, want 1", len(entries))
+	}
+}
+
 func TestPeerAckThatWentBackRemovesLess(t *testing.T) {
 	s := newTestSpool(t, Config{Mode: ModeFull})
 	for i := range 3 {

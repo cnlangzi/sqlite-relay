@@ -22,9 +22,11 @@ func TestTheRelayContinuesAfterACleanRestartOfThePrimary(t *testing.T) {
 	// restart of the primary.
 	r.writeSettings(settings{Retention: 3600})
 	r.startPrimary()
+	// The backup holds the chain of the segments: the primary collects the
+	// segments of the spool when no peer ever connected.
+	r.startBackup()
 	r.createSchema()
 	r.insert(100)
-	r.startBackup()
 	r.waitCatchUp()
 
 	if err := r.primary.stop(); err != nil {
@@ -59,9 +61,11 @@ func TestTheRelayRebuildsTheChainWhenTheSegmentsAreBroken(t *testing.T) {
 	// needs a chain of more than one segment.
 	r.writeSettings(settings{SegmentMaxBytes: 64 << 10, Retention: 3600})
 	r.startPrimary()
+	// The backup holds the chain of the segments: the primary collects the
+	// segments of the spool when no peer ever connected.
+	r.startBackup()
 	r.createSchema()
 	r.insert(200)
-	r.startBackup()
 	r.waitCatchUp()
 
 	epoch := r.sourceStats().Spool.Epoch
@@ -105,9 +109,11 @@ func TestTheRelayResumesAfterACrashOfThePrimary(t *testing.T) {
 	// crash of the primary.
 	r.writeSettings(settings{Retention: 3600})
 	r.startPrimary()
+	// The backup holds the chain of the segments: the primary collects the
+	// segments of the spool when no peer ever connected.
+	r.startBackup()
 	r.createSchema()
 	r.insert(100)
-	r.startBackup()
 	r.waitCatchUp()
 
 	err := r.primary.crash()
@@ -144,9 +150,11 @@ func TestTheRelayRebuildsTheChainWhenThePrimaryLostTransactions(t *testing.T) {
 	// The log of the primary keeps its frames: the test truncates them.
 	r.writeSettings(settings{Retention: 3600, ReclaimInterval: 3600})
 	r.startPrimary()
+	// The backup holds the chain of the segments: the primary collects the
+	// segments of the spool when no peer ever connected.
+	r.startBackup()
 	r.createSchema()
 	r.insert(100)
-	r.startBackup()
 	r.waitCatchUp()
 
 	epoch := r.sourceStats().Spool.Epoch

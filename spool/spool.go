@@ -894,6 +894,55 @@ func (s *Spool) GC(ctx context.Context, threshold uint64) (GCResult, error) {
 	return res, nil
 }
 
+// Collect removes every published segment.
+//
+// The collection does not look at the threshold and it does not wait for the
+// retention of the configuration: it is the collection of a chain that no peer
+// holds. The temporary files stay: a segment that was not published holds no
+// increment that is durable. The durable capture acknowledgement stays: the
+// increments it names are in the spool, even when the segments that hold them
+// are gone.
+//
+// The sequence numbers of the segments that are gone may not be used again:
+// the acknowledgements of the peers name them. The state of the stream holds
+// the number of the next transaction, so that the chain continues where it
+// ended after a restart.
+func (s *Spool) Collect(ctx context.Context) (GCResult, error) {
+	if err := ctx.Err(); err != nil {
+		return GCResult{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.broken {
+		return GCResult{}, s.brokenError()
+	}
+	if s.closed {
+		return GCResult{}, errClosed
+	}
+
+	if err := s.writeStreamState(); err != nil {
+		return GCResult{}, err
+	}
+
+	var res GCResult
+	for _, seg := range s.segs {
+		// A segment that is gone is removed: the collection may be
+		// retried after a failure.
+		if err := os.Remove(seg.Path); err != nil && !os.IsNotExist(err) {
+			return res, fmt.Errorf("spool: remove %s: %w", seg.Path, err)
+		}
+		res.Segments++
+		res.Bytes += seg.Bytes
+	}
+	s.segs = nil
+	if res.Segments > 0 && s.cfg.Mode.syncs() {
+		if err := s.syncDir(s.segDir); err != nil {
+			return res, fmt.Errorf("spool: sync the segments directory: %w", err)
+		}
+	}
+	return res, nil
+}
+
 // Reset empties the spool.
 //
 // The segments and the temporary files are removed, the epoch is raised, the

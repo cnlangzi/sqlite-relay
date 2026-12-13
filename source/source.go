@@ -105,11 +105,11 @@ type Stats struct {
 	// CapturedSeq is the highest sequence number that is durable in the
 	// spool.
 	CapturedSeq uint64
-	// PeerSeq is the highest sequence number every peer acknowledged. It
-	// is the threshold of the garbage collection.
+	// PeerSeq is the threshold of the garbage collection: the segments up
+	// to this sequence number may be collected.
 	PeerSeq uint64
-	// LagSeq is the number of the sequence numbers the peers did not
-	// acknowledge yet.
+	// LagSeq is the number of the sequence numbers above the threshold of
+	// the collection.
 	LagSeq uint64
 	// Lag is the time since the last acknowledgement of the peer that is
 	// the most behind among the peers that hold the threshold back.
