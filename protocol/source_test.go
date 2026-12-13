@@ -69,7 +69,7 @@ func TestSourceRejectsBadHandshake(t *testing.T) {
 			cfg := testConfig(t)
 			cfg.AllowedPeers = []string{cfg.PeerID}
 			src := &fakeSource{}
-			addr, _, _ := startSource(t, cfg, src)
+			addr, source, _ := startSource(t, cfg, src)
 
 			cl := dialClient(t, addr)
 			cl.write(c.hello(t, cfg))
@@ -86,6 +86,9 @@ func TestSourceRejectsBadHandshake(t *testing.T) {
 			}
 			if m.Code != c.code {
 				t.Errorf("the code is %s, want %s", m.Code, c.code)
+			}
+			if names := source.ConnectedPeers(); len(names) != 0 {
+				t.Errorf("the source holds the peers %v, want none", names)
 			}
 			types := []MessageType{typ}
 			types = append(types, cl.readUntilClose()...)
@@ -988,6 +991,58 @@ func TestTheSourceCountsItsSessions(t *testing.T) {
 	}
 	if !waitFor(t, 5*time.Second, func() bool { return source.Sessions() == 2 }) {
 		t.Errorf("the source accepted %d sessions, want 2", source.Sessions())
+	}
+}
+
+// TestTheSourceNamesThePeersThatAreOnTheLine checks that the source names
+// the peers that are on the line and that a peer that comes back is on the
+// line once.
+func TestTheSourceNamesThePeersThatAreOnTheLine(t *testing.T) {
+	cfg := testConfig(t)
+	src := &fakeSource{}
+	addr, source, _ := startSource(t, cfg, src)
+
+	if names := source.ConnectedPeers(); len(names) != 0 {
+		t.Fatalf("the source holds the peers %v, want none", names)
+	}
+
+	first := dialClient(t, addr)
+	first.write(testHelloOf(t, cfg, "peer-2", testToken))
+	second := dialClient(t, addr)
+	second.write(testHello(t, cfg, testToken))
+	for _, cl := range []*testClient{first, second} {
+		if _, _, err := cl.read(); err != nil {
+			t.Fatalf("read: %v", err)
+		}
+	}
+	if !waitFor(t, 5*time.Second, func() bool { return len(source.ConnectedPeers()) == 2 }) {
+		t.Fatalf("the source holds the peers %v, want both of them", source.ConnectedPeers())
+	}
+	// The names are sorted.
+	if names := source.ConnectedPeers(); names[0] != cfg.PeerID || names[1] != "peer-2" {
+		t.Errorf("the source holds the peers %v, want %s and peer-2", names, cfg.PeerID)
+	}
+
+	// The peer comes back: the old session ends and the name is in the list
+	// once.
+	again := dialClient(t, addr)
+	again.write(testHello(t, cfg, testToken))
+	if _, _, err := again.read(); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if !waitFor(t, 5*time.Second, func() bool {
+		names := source.ConnectedPeers()
+		return len(names) == 2 && names[0] == cfg.PeerID && names[1] == "peer-2"
+	}) {
+		t.Errorf("the source holds the peers %v, want %s and peer-2", source.ConnectedPeers(), cfg.PeerID)
+	}
+
+	// The peers go away.
+	first.conn.Close()
+	second.conn.Close()
+	again.conn.Close()
+	if !waitFor(t, 5*time.Second, func() bool { return len(source.ConnectedPeers()) == 0 }) {
+		t.Errorf("the source holds the peers %v, want none", source.ConnectedPeers())
 	}
 }
 

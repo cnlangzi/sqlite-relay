@@ -90,6 +90,9 @@ type PeerStat struct {
 	Lag time.Duration
 	// LagSeq is the number of the sequence numbers the peer did not apply.
 	LagSeq uint64
+	// Connected reports that the peer is on the line: it has a session
+	// that ran the handshake.
+	Connected bool
 	// UnackedSegments is the number of the published segments the peer did
 	// not apply: a segment the peer did not apply is one whose last
 	// sequence number is above the sequence number the peer applied. It is
@@ -133,7 +136,7 @@ type Stats struct {
 	LastAck time.Time
 	// Peers holds the state of every peer the runtime knows.
 	Peers []PeerStat
-	// Connected reports that a peer is on the line.
+	// Connected reports that at least one peer is on the line.
 	Connected bool
 	// Sessions is the number of the sessions the source accepted since it
 	// started.
@@ -374,7 +377,6 @@ func (p *Peer) Stats() Stats {
 	if pending, err := p.sp.Pending(); err == nil {
 		st.Pending = pending
 	}
-	st.Connected = p.proto.Connected()
 	st.Sessions = p.proto.Sessions()
 	st.Resyncs = p.proto.Resyncs()
 	st.CapturedSeq = st.Spool.DurableSeq
@@ -385,6 +387,14 @@ func (p *Peer) Stats() Stats {
 		}
 		if !st.Peers[i].LastAck.IsZero() {
 			st.Peers[i].Lag = time.Since(st.Peers[i].LastAck)
+		}
+	}
+	// The runtime is connected when a peer is on the line: the flag and the
+	// peers come from the same snapshot.
+	for _, peer := range st.Peers {
+		if peer.Connected {
+			st.Connected = true
+			break
 		}
 	}
 	// The peers that were released do not hold the chain back: the lag of
@@ -408,8 +418,9 @@ func (p *Peer) Stats() Stats {
 
 // peerStats returns the state of every peer the runtime knows.
 //
-// The peers of the protocol are the ones that are on the line, the peers of
-// the spool are the ones that consumed the chain before the runtime started.
+// The peers of the protocol are the ones that showed up while the runtime
+// runs, the peers of the spool are the ones that consumed the chain before
+// the runtime started.
 func (p *Peer) peerStats() []PeerStat {
 	epoch := p.sp.Epoch()
 	states := map[string]*PeerStat{}
@@ -430,6 +441,17 @@ func (p *Peer) peerStats() []PeerStat {
 		}
 		st.AppliedSeq = effectiveSeq(a.Epoch, a.Seq, epoch)
 		st.LastAck = a.UpdatedAt
+	}
+	// The handshake of a peer and the acknowledgement of the peer are two
+	// steps: a peer that is on the line is in the list before its
+	// acknowledgement is recorded.
+	for _, id := range p.proto.ConnectedPeers() {
+		st, ok := states[id]
+		if !ok {
+			st = &PeerStat{ID: id}
+			states[id] = st
+		}
+		st.Connected = true
 	}
 	// The chain of the spool is not broken: the runtime repairs a broken
 	// chain when it opens the spool.

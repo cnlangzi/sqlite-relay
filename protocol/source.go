@@ -60,10 +60,8 @@ type Source struct {
 	mu sync.Mutex
 	// peers holds the acknowledgement of every peer that showed up.
 	peers map[string]PeerAck
-	// active holds the sessions that run now.
-	active map[*sourceSession]struct{}
-	// byPeer holds the session of every peer. A peer that comes back takes
-	// over from the session it had.
+	// byPeer holds the session of every peer that is on the line. A peer that
+	// comes back takes over from the session it had.
 	byPeer  map[string]*sourceSession
 	lastErr error
 	// sessions counts the sessions the source accepted.
@@ -98,7 +96,6 @@ func NewSourceWithSnapshot(cfg Config, src SegmentSource, provider SnapshotProvi
 		src:      src,
 		provider: provider,
 		peers:    map[string]PeerAck{},
-		active:   map[*sourceSession]struct{}{},
 		byPeer:   map[string]*sourceSession{},
 	}, nil
 }
@@ -175,7 +172,23 @@ func (s *Source) LastError() error {
 func (s *Source) Connected() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.active) > 0
+	return len(s.byPeer) > 0
+}
+
+// ConnectedPeers returns the names of the peers that are on the line.
+//
+// The names are sorted and every name is in the list once: a peer that comes
+// back takes the place of the session it had. The list is empty when no peer
+// is on the line.
+func (s *Source) ConnectedPeers() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, 0, len(s.byPeer))
+	for id := range s.byPeer {
+		out = append(out, id)
+	}
+	slices.Sort(out)
+	return out
 }
 
 // Sessions returns the number of the sessions the source accepted.
@@ -272,7 +285,6 @@ func (s *Source) setSession(sess *sourceSession) {
 	s.mu.Lock()
 	old := s.byPeer[sess.peerID]
 	s.byPeer[sess.peerID] = sess
-	s.active[sess] = struct{}{}
 	s.mu.Unlock()
 	if old != nil {
 		old.end()
@@ -283,7 +295,6 @@ func (s *Source) setSession(sess *sourceSession) {
 func (s *Source) clearSession(sess *sourceSession) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.active, sess)
 	if s.byPeer[sess.peerID] == sess {
 		delete(s.byPeer, sess.peerID)
 	}
