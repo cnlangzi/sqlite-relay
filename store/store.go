@@ -19,6 +19,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io"
 	"runtime"
 	"sync"
 	"time"
@@ -48,6 +49,12 @@ type config struct {
 	maxOpenReadConns int
 	// busyTimeout is the busy timeout of every connection.
 	busyTimeout time.Duration
+	// slowLog reports whether the log of the slow statements is on.
+	slowLog bool
+	// slowThreshold is the time a statement has to take to be logged.
+	slowThreshold time.Duration
+	// slowWriter is where the lines of the log go.
+	slowWriter io.Writer
 	// batch are the options of the batch writer.
 	batch []batch.Option
 	// driver are the options of the driver.
@@ -108,6 +115,26 @@ func WithMaxOpenReadConns(n int) Option {
 func WithBusyTimeout(d time.Duration) Option {
 	return func(c *config) {
 		c.busyTimeout = d
+	}
+}
+
+// WithSlowLog logs the statements of the business that take longer than the
+// threshold.
+//
+// The lines go into the writer the caller gives. A writer that is nil writes
+// to the standard error. A threshold that is not greater than zero is a
+// hundred milliseconds.
+//
+// The business is never held back by the log: the statements that the log
+// cannot take are dropped, and the count of the dropped ones shows up in the
+// log itself.
+//
+// The log is off when the option is not given.
+func WithSlowLog(threshold time.Duration, w io.Writer) Option {
+	return func(c *config) {
+		c.slowLog = true
+		c.slowThreshold = threshold
+		c.slowWriter = w
 	}
 }
 
@@ -211,6 +238,9 @@ type Store struct {
 	read   *sql.DB
 	writer *batch.Writer
 	gate   driver.Quiescer
+	// slow is the log of the slow statements. It is nil when the log is
+	// off.
+	slow *slowLog
 
 	closeOnce sync.Once
 }
@@ -245,17 +275,31 @@ func Open(ctx context.Context, opts ...Option) (*Store, error) {
 	}
 
 	gate := conn.NewGate()
+
+	// The log of the slow statements. It watches the connections of both
+	// pools.
+	var slow *slowLog
+	if cfg.slowLog {
+		slow = newSlowLog(cfg.slowThreshold, cfg.slowWriter)
+	}
+
 	dopts := append([]driver.Option{
 		driver.WithDSN(cfg.dsn),
 		driver.WithBusyTimeout(cfg.busyTimeout),
 		driver.WithQuiescer(gate),
 	}, cfg.driver...)
+	if slow != nil {
+		dopts = append(dopts, driver.WithSlowObserver(slow.observe))
+	}
 	d, err := driver.Open(ctx, dopts...)
 	if err != nil {
+		if slow != nil {
+			slow.close()
+		}
 		return nil, err
 	}
 
-	s := &Store{drv: d, gate: gate}
+	s := &Store{drv: d, gate: gate, slow: slow}
 
 	// The write pool. It holds a single connection: the batch writer is
 	// the only writer of the database.
@@ -265,11 +309,15 @@ func Open(ctx context.Context, opts ...Option) (*Store, error) {
 
 	// The read pool. Its connections are read only: they write nothing and
 	// they checkpoint nothing.
-	read, err := conn.New(cfg.readDSN,
+	copts := []conn.Option{
 		conn.WithGate(gate),
 		conn.WithBusyTimeout(cfg.busyTimeout),
 		conn.WithReadOnly(),
-	)
+	}
+	if slow != nil {
+		copts = append(copts, conn.WithSlowObserver(slow.observe))
+	}
+	read, err := conn.New(cfg.readDSN, copts...)
 	if err != nil {
 		_ = s.Close()
 		return nil, err
@@ -361,7 +409,9 @@ func (s *Store) Driver() *driver.Driver {
 //
 // The writer is drained first: the actions that were submitted before the
 // close run and their tickets settle. Then the pools are closed and the
-// driver stops.
+// driver stops. The log of the slow statements goes last: the events that
+// the business produced before the close are written before the call
+// returns.
 //
 // The call returns the errors of the writer, of the pools and of the driver.
 func (s *Store) Close() error {
@@ -381,6 +431,9 @@ func (s *Store) Close() error {
 		}
 		if s.drv != nil {
 			err = errors.Join(err, s.drv.Close())
+		}
+		if s.slow != nil {
+			s.slow.close()
 		}
 	})
 	return err

@@ -444,6 +444,30 @@ keeps the transactions that do not fit into the spool and writes them as soon
 as the spool has room again. It hands no capture acknowledgement to the
 driver in the meantime, so the frames of the write-ahead log stay in the log.
 
+SQLite has no slow query log. The store writes one when
+`store.WithSlowLog` is set: the threshold is the time a statement has to
+take, and the lines go into the writer the caller gives. A writer that is
+nil writes to the standard error.
+
+```go
+st, err := store.Open(ctx,
+    store.WithDSN("file:/var/lib/app/app.db?_journal_mode=WAL"),
+    store.WithReadDSN("file:/var/lib/app/app.db"),
+    store.WithSlowLog(100*time.Millisecond, nil),
+)
+```
+
+A line holds the pool the statement ran on, what it did, the time it took
+and the statement itself. The arguments of the statement are not in it.
+
+```
+2026-12-13T17:01:02.345+08:00 sqlite-relay: slow statement: pool=read kind=query duration=152.412ms sql="SELECT balance FROM accounts WHERE name = ?"
+```
+
+The business never waits for the log: the statements that the log cannot
+take are dropped, and the log tells how many it dropped. The log is off when
+the option is not given.
+
 ## Caveats
 
 1. **Only the driver may write to or checkpoint the primary database.** A

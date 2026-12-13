@@ -27,6 +27,7 @@ type Connector struct {
 	gate        Gate
 	registry    *Registry
 	readOnly    bool
+	observer    SlowObserver
 	drv         *sqlite3.SQLiteDriver
 }
 
@@ -81,6 +82,16 @@ func WithReadOnly() Option {
 	}
 }
 
+// WithSlowObserver sets the observer of the statements of the connections.
+//
+// The observer is called when a statement of a connection ends. The
+// connection reads no clock when no observer is set.
+func WithSlowObserver(o SlowObserver) Option {
+	return func(c *Connector) {
+		c.observer = o
+	}
+}
+
 // New returns the connector of the connections of a pool.
 //
 // The connector opens no connection of its own: the caller opens the pool it
@@ -117,13 +128,21 @@ func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) {
 		_ = conn.Close()
 		return nil, fmt.Errorf("conn: unexpected connection type %T", conn)
 	}
-	mc := &Conn{conn: sc, gate: c.gate, hook: c.hook, registry: c.registry}
+	mc := &Conn{conn: sc, gate: c.gate, hook: c.hook, registry: c.registry, observer: c.observer, pool: c.pool()}
 	if c.registry != nil && !c.readOnly {
 		// A read only connection holds no hook that could get lost: it is
 		// not patrolled.
 		c.registry.add(mc)
 	}
 	return mc, nil
+}
+
+// pool is the name of the pool the connections of the connector belong to.
+func (c *Connector) pool() string {
+	if c.readOnly {
+		return poolRead
+	}
+	return poolWrite
 }
 
 // Driver implements driver.Connector.

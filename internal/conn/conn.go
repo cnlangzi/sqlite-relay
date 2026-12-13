@@ -3,9 +3,12 @@ package conn
 import (
 	"context"
 	"database/sql/driver"
+	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"sync"
+	"time"
 
 	"github.com/mattn/go-sqlite3"
 )
@@ -18,6 +21,11 @@ type Conn struct {
 	gate     Gate
 	hook     Hook
 	registry *Registry
+	// observer watches the statements of the connection. It is nil when
+	// nobody watches them.
+	observer SlowObserver
+	// pool is the pool the connection belongs to.
+	pool string
 
 	mu   sync.Mutex
 	inTx bool
@@ -42,7 +50,7 @@ func (c *Conn) Prepare(query string) (driver.Stmt, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Stmt{stmt: stmt, conn: c}, nil
+	return &Stmt{stmt: stmt, conn: c, query: query}, nil
 }
 
 // PrepareContext implements driver.ConnPrepareContext.
@@ -61,7 +69,7 @@ func (c *Conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, e
 	if err != nil {
 		return nil, err
 	}
-	return &Stmt{stmt: stmt, conn: c}, nil
+	return &Stmt{stmt: stmt, conn: c, query: query}, nil
 }
 
 // Close implements driver.Conn.
@@ -177,6 +185,50 @@ func (c *Conn) inTransaction() bool {
 	return c.inTx
 }
 
+// start returns the time a statement began.
+//
+// It is the zero time when nobody watches the statements of the connection:
+// the connection reads no clock for a statement that nobody asked about.
+//
+// The clock is read after the gate, so that the wait of the gate is not
+// part of the time of the statement.
+func (c *Conn) start() time.Time {
+	if c.observer == nil {
+		return time.Time{}
+	}
+	return time.Now()
+}
+
+// report tells the observer that a statement ended.
+func (c *Conn) report(start time.Time, kind, query string, err error) {
+	if c.observer == nil {
+		return
+	}
+	c.observer(SlowEvent{
+		Pool:     c.pool,
+		Kind:     kind,
+		SQL:      query,
+		Duration: time.Since(start),
+		Err:      err,
+	})
+}
+
+// rows wraps the rows of a query.
+//
+// The wrapper counts the rows in the gate when the query was counted and it
+// reports the query to the observer of the connection. A query that nobody
+// watches and that holds no count of the gate keeps the rows of SQLite.
+func (c *Conn) rows(rows driver.Rows, counted bool, start time.Time, query string) driver.Rows {
+	if !counted && c.observer == nil {
+		return rows
+	}
+	r := &Rows{Rows: rows, conn: c, start: start, query: query}
+	if counted {
+		r.gate = c.gate
+	}
+	return r
+}
+
 // Stmt is a prepared statement of a managed connection.
 //
 // The gate is applied when the statement runs and not when it is prepared:
@@ -185,6 +237,8 @@ func (c *Conn) inTransaction() bool {
 type Stmt struct {
 	stmt driver.Stmt
 	conn *Conn
+	// query is the text of the statement.
+	query string
 }
 
 // Close implements driver.Stmt.
@@ -206,7 +260,10 @@ func (s *Stmt) Exec(args []driver.Value) (driver.Result, error) {
 	if counted {
 		defer s.conn.release()
 	}
-	return s.stmt.Exec(args) //nolint:staticcheck // a driver has to implement the deprecated methods of driver.Stmt
+	start := s.conn.start()
+	res, err := s.stmt.Exec(args) //nolint:staticcheck // a driver has to implement the deprecated methods of driver.Stmt
+	s.conn.report(start, kindExec, s.query, err)
+	return res, err
 }
 
 // Query implements driver.Stmt.
@@ -215,17 +272,16 @@ func (s *Stmt) Query(args []driver.Value) (driver.Rows, error) {
 	if err != nil {
 		return nil, err
 	}
+	start := s.conn.start()
 	rows, err := s.stmt.Query(args) //nolint:staticcheck // a driver has to implement the deprecated methods of driver.Stmt
 	if err != nil {
 		if counted {
 			s.conn.release()
 		}
+		s.conn.report(start, kindQuery, s.query, err)
 		return nil, err
 	}
-	if !counted {
-		return rows, nil
-	}
-	return &Rows{Rows: rows, gate: s.conn.gate}, nil
+	return s.conn.rows(rows, counted, start, s.query), nil
 }
 
 // ExecContext implements driver.StmtExecContext.
@@ -237,7 +293,10 @@ func (s *Stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (drive
 	if counted {
 		defer s.conn.release()
 	}
-	return s.stmt.Exec(namedToValue(args)) //nolint:staticcheck // the statement is held as a driver.Stmt, whose methods are deprecated
+	start := s.conn.start()
+	res, err := s.stmt.Exec(namedToValue(args)) //nolint:staticcheck // the statement is held as a driver.Stmt, whose methods are deprecated
+	s.conn.report(start, kindExec, s.query, err)
+	return res, err
 }
 
 // QueryContext implements driver.StmtQueryContext.
@@ -246,17 +305,16 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driv
 	if err != nil {
 		return nil, err
 	}
+	start := s.conn.start()
 	rows, err := s.stmt.Query(namedToValue(args)) //nolint:staticcheck // the statement is held as a driver.Stmt, whose methods are deprecated
 	if err != nil {
 		if counted {
 			s.conn.release()
 		}
+		s.conn.report(start, kindQuery, s.query, err)
 		return nil, err
 	}
-	if !counted {
-		return rows, nil
-	}
-	return &Rows{Rows: rows, gate: s.conn.gate}, nil
+	return s.conn.rows(rows, counted, start, s.query), nil
 }
 
 // namedToValue turns the arguments of a statement into the values the
@@ -282,11 +340,13 @@ type Tx struct {
 
 // Commit implements driver.Tx.
 func (t *Tx) Commit() error {
+	start := t.conn.start()
 	err := t.tx.Commit()
 	t.conn.clearInTx()
 	if t.counted {
 		t.conn.release()
 	}
+	t.conn.report(start, kindCommit, "COMMIT", err)
 	return err
 }
 
@@ -306,13 +366,21 @@ func (t *Tx) Rollback() error {
 // that the column metadata of a query survives the gate.
 type Rows struct {
 	driver.Rows
+	conn *Conn
+	// gate is the gate of the connection. It is nil when the rows hold no
+	// count of it.
 	gate Gate
-	once sync.Once
+	// start is the time the query began. It is the zero time when nobody
+	// watches the statements of the connection.
+	start time.Time
+	// query is the text of the statement.
+	query string
+	once  sync.Once
 }
 
 // Close implements driver.Rows.
 func (r *Rows) Close() error {
-	r.leave()
+	r.leave(nil)
 	return r.Rows.Close()
 }
 
@@ -320,7 +388,7 @@ func (r *Rows) Close() error {
 func (r *Rows) Next(dest []driver.Value) error {
 	err := r.Rows.Next(dest)
 	if err != nil {
-		r.leave()
+		r.leave(err)
 	}
 	return err
 }
@@ -366,6 +434,18 @@ func (r *Rows) ColumnTypeScanType(index int) reflect.Type {
 }
 
 // leave reports that the rows are over.
-func (r *Rows) leave() {
-	r.once.Do(func() { r.gate.Release() })
+//
+// It gives the count of the gate back and it tells the observer of the
+// connection that the query ended. Both happen once.
+func (r *Rows) leave(err error) {
+	r.once.Do(func() {
+		if r.gate != nil {
+			r.gate.Release()
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			r.conn.report(r.start, kindQuery, r.query, err)
+			return
+		}
+		r.conn.report(r.start, kindQuery, r.query, nil)
+	})
 }

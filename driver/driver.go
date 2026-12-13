@@ -63,6 +63,8 @@ type config struct {
 	ResumePosition *Position
 	// Quiescer stops and resumes the business connections.
 	Quiescer Quiescer
+	// SlowObserver watches the statements of the business connections.
+	SlowObserver SlowObserver
 }
 
 // Defaults of the configuration.
@@ -182,6 +184,18 @@ func WithQuiescer(q Quiescer) Option {
 func WithEventBuffer(n int) Option {
 	return func(c *config) {
 		c.EventBuffer = n
+	}
+}
+
+// WithSlowObserver sets the observer of the statements of the business
+// connections.
+//
+// The observer is called when a statement of a business connection ends. The
+// control connections of the driver are not watched: they are not the
+// statements of the business.
+func WithSlowObserver(o SlowObserver) Option {
+	return func(c *config) {
+		c.SlowObserver = o
 	}
 }
 
@@ -324,6 +338,7 @@ func Open(ctx context.Context, opts ...Option) (*Driver, error) {
 		conn.WithBusyTimeout(cfg.BusyTimeout),
 		conn.WithRegistry(d.conns),
 		conn.WithGate(d.gate),
+		conn.WithSlowObserver(cfg.SlowObserver),
 	)
 	if err != nil {
 		cleanup()
