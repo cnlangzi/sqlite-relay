@@ -327,12 +327,13 @@ losses within one generation of the log.
 |---|---|
 | `Driver` | the state of the driver: the generation of the log, the capture cursor, the acknowledged position, the checkpoint and the reclaim |
 | `Spool` | the state of the spool: the segments, the bytes, the durable sequence, the acknowledged sequence, the age of the backlog and the warnings |
+| `Pending` | the work the spool holds: the segments that are not published yet, their bytes, the age of the oldest one and whether the thresholds say that the spool should sync |
 | `CapturedSeq` | the highest sequence number that is durable in the spool |
 | `PeerSeq` | the threshold of the collection: the segments up to this sequence number may be collected |
 | `LagSeq` | the number of the sequence numbers above the threshold of the collection |
 | `Lag` | the time since the last acknowledgement of the peer that is the most behind among the peers that hold the threshold back |
 | `LastAck` | the time of the last acknowledgement of the peer that is the most behind among the peers that hold the threshold back |
-| `Peers` | the state of every peer: the sequence number it applied, the time of its last acknowledgement and whether it was released |
+| `Peers` | the state of every peer: the sequence number it applied, the time of its last acknowledgement, whether it was released and the volume of the segments it did not apply |
 | `Connected` | a peer is on the line |
 | `Sessions` | the number of the sessions the source accepted since it started |
 | `Resyncs` | the number of the resyncs the source asked the peers for since it started |
@@ -340,6 +341,17 @@ losses within one generation of the log.
 | `SnapshotRequired` | the chain is broken and the peers need a new baseline |
 | `SnapshotReason` | why the chain is broken |
 | `LastError` | the description of the last failure |
+
+Every peer of `Peers` holds the volume it did not collect yet: `UnackedSegments`
+counts the published segments whose last sequence number is above the sequence
+number the peer applied, `UnackedBytes` holds their bytes and `UnackedAge` the
+age of the oldest one. The number of the events the peer did not apply
+(`LagSeq`) does not depend on the segments: it stays exact when the segments
+are collected.
+
+The volume of a peer that was released is a lower bound: the segments it
+missed may have been collected already, it does not hold the threshold of the
+collection back any more.
 
 ## Benchmarks
 

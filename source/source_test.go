@@ -496,6 +496,52 @@ func TestStatsReportTheStateOfTheRuntime(t *testing.T) {
 	}
 }
 
+// TestTheStatsShowThePendingWorkOfTheSpool checks that the statistics report
+// the work the spool holds: the segments that are not published yet.
+func TestTheStatsShowThePendingWorkOfTheSpool(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	// The spool publishes the segments in batches: the work waits for the
+	// barrier.
+	cfg.Spool.Mode = spool.ModeNormal
+	cfg.Spool.SyncInterval = time.Hour
+	// The barrier is due as soon as a segment waits for it.
+	cfg.Spool.SyncBytes = 1
+	// The segments cannot be published: the directory of the segments is
+	// read-only.
+	spoolDir := filepath.Join(cfg.Spool.Root, testDatabaseID)
+	if err := os.MkdirAll(spoolDir, 0o755); err != nil {
+		t.Fatalf("create the directory of the spool: %v", err)
+	}
+	segments := filepath.Join(spoolDir, "segments")
+	if err := os.MkdirAll(segments, 0o555); err != nil {
+		t.Fatalf("create the directory of the segments: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(segments, 0o755) })
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+
+	p := startPeer(t, cfg)
+	insert(t, d, "a")
+
+	// The segment waits for the barrier: the spool holds the work and the
+	// barrier is due.
+	if !waitFor(t, func() bool {
+		pending := p.Stats().Pending
+		return pending.Segments > 0 && pending.Due
+	}) {
+		t.Fatalf("the statistics report no pending work: %+v", p.Stats().Pending)
+	}
+	pending := p.Stats().Pending
+	if pending.Bytes <= 0 {
+		t.Errorf("the pending work holds %d bytes, want more than 0", pending.Bytes)
+	}
+	if pending.Age <= 0 {
+		t.Errorf("the pending work is %v old, want more than 0", pending.Age)
+	}
+}
+
 // TestTheRuntimeRepairsABrokenChain checks that the runtime starts a new
 // chain when the driver could not capture the increments of a new generation
 // of the log.
