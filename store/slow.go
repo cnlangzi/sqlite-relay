@@ -42,6 +42,10 @@ type slowLog struct {
 	events chan conn.SlowEvent
 	// dropped counts the events the queue did not take.
 	dropped atomic.Uint64
+	// count counts the events that took longer than the threshold.
+	count atomic.Uint64
+	// max is the time the slowest event took, in nanoseconds.
+	max atomic.Int64
 	// reported is the number of the events the log told about.
 	reported uint64
 	// stop is closed when the log has to drain.
@@ -90,10 +94,29 @@ func (l *slowLog) observe(ev conn.SlowEvent) {
 	if l.closed {
 		return
 	}
+	l.count.Add(1)
+	l.observeMax(ev.Duration)
 	select {
 	case l.events <- ev:
 	default:
 		l.dropped.Add(1)
+	}
+}
+
+// observeMax keeps the time of the slowest statement.
+//
+// The events of the log arrive on the path of the business: the counter is
+// moved without a lock of its own.
+func (l *slowLog) observeMax(d time.Duration) {
+	n := int64(d)
+	for {
+		slowest := l.max.Load()
+		if n <= slowest {
+			return
+		}
+		if l.max.CompareAndSwap(slowest, n) {
+			return
+		}
 	}
 }
 

@@ -183,6 +183,18 @@ if err := ticket.Await(ctx); err != nil {
 rows, err := st.Query(ctx, "SELECT name, balance FROM accounts WHERE name = ?", name)
 ```
 
+The store holds the state of the primary database in memory and hands it
+out: `st.Stats()` returns a snapshot of the throughput of the business, of
+the slow statements and of the capture of the driver. The store writes no
+file of its own and it starts no server of its own: the caller decides how
+to show the snapshot.
+
+```go
+snapshot := st.Stats()
+fmt.Printf("writes: %d (%v/s), reads: %d (%v/s)\n",
+    snapshot.Writes, snapshot.WriteRate, snapshot.Reads, snapshot.ReadRate)
+```
+
 A connection that the application opens itself with `sql.Open("sqlite3", ...)`
 is outside of the contract: it carries no WAL hook and the driver does not
 know about it. The driver notices that the frames of the write-ahead log were
@@ -432,6 +444,18 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `DiskFreeBytes` | the bytes left on the file system of the spool |
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `Broken` | the chain of the segments has a hole |
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `BrokenReason` | why the chain of the segments is broken |
+| `store.Store.Stats()` | `Uptime` | the time the store has been open |
+| `store.Store.Stats()` | `Writes` | the write transactions the writer dispatched |
+| `store.Store.Stats()` | `Reads` | the queries the business ran on the read pool |
+| `store.Store.Stats()` | `WriteRate` | the write transactions of the window per second |
+| `store.Store.Stats()` | `ReadRate` | the queries of the window per second |
+| `store.Store.Stats()` | `Interval` | the length of the window the rates were measured over |
+| `store.Store.Stats()` | `Batch` | the state of the batch writer |
+| `store.Store.Stats()` | `Driver` | the state of the driver of the primary database |
+| `store.Store.Stats()` | `Slow` | the state of the log of the slow statements |
+| `store.Store.Stats().Slow` (`store.SlowStats`) | `Count` | the statements that took longer than the threshold |
+| `store.Store.Stats().Slow` (`store.SlowStats`) | `Dropped` | the slow statements the log could not write |
+| `store.Store.Stats().Slow` (`store.SlowStats`) | `Max` | the time the slowest statement took |
 
 The spool of the primary side grows while a peer is offline: the source
 keeps the segments that peer did not acknowledge. `spool.Config.MaxBytes` is
@@ -467,6 +491,11 @@ and the statement itself. The arguments of the statement are not in it.
 The business never waits for the log: the statements that the log cannot
 take are dropped, and the log tells how many it dropped. The log is off when
 the option is not given.
+
+The store counts the slow statements in its snapshot:
+`store.Store.Stats().Slow` holds how many statements took longer than the
+threshold, how many of them the log could not write and how long the
+slowest one took.
 
 ## Caveats
 
