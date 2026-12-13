@@ -418,6 +418,10 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `source.Peer.Stats()` | `LagSeq` | the sequence numbers the peers did not acknowledge yet |
 | `source.Peer.Stats()` | `Lag` | the time since the last acknowledgement of the slowest peer that holds the threshold back |
 | `source.Peer.Stats()` | `Peers` | the state of every peer: the sequence number it applied, the time of its last acknowledgement and whether it was released |
+| `source.Peer.Stats().Peers` (`source.PeerStat`) | `UnackedSegments` | the published segments the peer did not apply |
+| `source.Peer.Stats().Peers` (`source.PeerStat`) | `UnackedBytes` | the bytes of those segments |
+| `source.Peer.Stats().Peers` (`source.PeerStat`) | `UnackedAge` | the age of the oldest of those segments |
+| `source.Peer.Stats()` | `Pending` | the work the spool holds: the segments that are not published yet, the bytes of the closed segments, the bytes of the segment that is open, the age of the oldest one and whether the spool should sync |
 | `source.Peer.Stats()` | `SpoolFull` | the spool reached its limit and the capture stands still |
 | `source.Peer.Stats()` | `SnapshotRequired` | the chain is broken and the peers need a new baseline |
 | `source.Peer.Stats()` | `SnapshotReason` | why the chain is broken |
@@ -462,6 +466,11 @@ keeps the segments that peer did not acknowledge. `spool.Config.MaxBytes` is
 the brake: the spool refuses the transactions that do not fit into it.
 `spool.Config.WarnBytes` is the line the spool warns about, and
 `spool.Stats.Warn` reports that the spool is over it.
+
+The volume of every peer is in the statistics of the runtime: the published
+segments the peer did not apply, their bytes and the age of the oldest one.
+The volume of a peer that was released is a lower bound: the segments it
+missed may have been collected already.
 
 A full spool stops the capture without stopping the business. The runtime
 keeps the transactions that do not fit into the spool and writes them as soon

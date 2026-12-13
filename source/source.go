@@ -90,6 +90,16 @@ type PeerStat struct {
 	Lag time.Duration
 	// LagSeq is the number of the sequence numbers the peer did not apply.
 	LagSeq uint64
+	// UnackedSegments is the number of the published segments the peer did
+	// not apply: a segment the peer did not apply is one whose last
+	// sequence number is above the sequence number the peer applied. It is
+	// a lower bound for a peer that was released: the segments it missed
+	// may have been collected already.
+	UnackedSegments int
+	// UnackedBytes is the number of bytes those segments hold.
+	UnackedBytes int64
+	// UnackedAge is the age of the oldest of them.
+	UnackedAge time.Duration
 	// Released reports that the peer does not hold the threshold of the
 	// garbage collection back: the source let it go when the spool grew
 	// too large.
@@ -102,6 +112,10 @@ type Stats struct {
 	Driver driver.Stats
 	// Spool is the state of the spool.
 	Spool spool.Stats
+	// Pending is the work the spool holds: the increments that are not
+	// published yet. The bytes of the segment that is open are reported in
+	// OpenBytes.
+	Pending spool.Pending
 	// CapturedSeq is the highest sequence number that is durable in the
 	// spool.
 	CapturedSeq uint64
@@ -355,6 +369,11 @@ func (p *Peer) Stats() Stats {
 
 	st.Driver = p.drv.Stats()
 	st.Spool = p.sp.Stats()
+	// The chain of the spool is not broken: the runtime repairs a broken
+	// chain when it opens the spool.
+	if pending, err := p.sp.Pending(); err == nil {
+		st.Pending = pending
+	}
 	st.Connected = p.proto.Connected()
 	st.Sessions = p.proto.Sessions()
 	st.Resyncs = p.proto.Resyncs()
@@ -412,6 +431,13 @@ func (p *Peer) peerStats() []PeerStat {
 		st.AppliedSeq = effectiveSeq(a.Epoch, a.Seq, epoch)
 		st.LastAck = a.UpdatedAt
 	}
+	// The chain of the spool is not broken: the runtime repairs a broken
+	// chain when it opens the spool.
+	if segs, err := p.sp.Segments(); err == nil {
+		for _, st := range states {
+			st.UnackedSegments, st.UnackedBytes, st.UnackedAge = unackedFor(segs, st.AppliedSeq)
+		}
+	}
 	out := make([]PeerStat, 0, len(states))
 	for _, st := range states {
 		if p.isReleased(st.ID) {
@@ -421,6 +447,27 @@ func (p *Peer) peerStats() []PeerStat {
 	}
 	slices.SortFunc(out, func(a, b PeerStat) int { return cmp.Compare(a.ID, b.ID) })
 	return out
+}
+
+// unackedFor returns the published segments the peer with the given sequence
+// number did not apply: their number, their bytes and the age of the oldest
+// of them.
+func unackedFor(segs []spool.SegmentRef, seq uint64) (segments int, bytes int64, age time.Duration) {
+	oldest := time.Time{}
+	for _, seg := range segs {
+		if seg.SeqEnd <= seq {
+			continue
+		}
+		segments++
+		bytes += seg.Bytes
+		if oldest.IsZero() || seg.CreatedAt.Before(oldest) {
+			oldest = seg.CreatedAt
+		}
+	}
+	if !oldest.IsZero() {
+		age = time.Since(oldest)
+	}
+	return segments, bytes, age
 }
 
 // Close stops the runtime and releases the spool.
