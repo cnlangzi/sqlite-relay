@@ -132,7 +132,7 @@ driver.
 
 | Field | Meaning |
 |---|---|
-| `Uptime` | the time the store has been open |
+| `Uptime` | the time since the store was opened |
 | `Writes` | the write transactions the writer dispatched |
 | `Reads` | the queries the business ran on the read pool |
 | `WriteRate` | the write transactions of the window per second |
@@ -144,9 +144,9 @@ driver.
 
 `Slow` holds the counters of the log of the slow statements: `Count` is the
 number of the statements that took longer than the threshold, `Dropped` is
-the number of the statements the log could not write and `Max` is the time
-the slowest statement took. A store without the log holds no slow
-statement.
+the number of the statements that did not reach the log because the queue of
+the log could not take them, and `Max` is the time the slowest statement
+took. A store without the log holds no slow statement.
 
 The rates are sampled lazily: they are recomputed when the window of a
 second is full, and the window stands until then. The store does no work

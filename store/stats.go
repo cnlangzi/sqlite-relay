@@ -15,10 +15,11 @@ const statsInterval = time.Second
 
 // Stats is a snapshot of the state of the store.
 //
-// The snapshot is taken in memory: it writes no file of its own and it does
-// not hold the business back.
+// The snapshot is a copy of the counters of the store, of the driver and of
+// the log of the slow statements. It holds no handle of the store and it
+// changes nothing.
 type Stats struct {
-	// Uptime is the time the store has been open.
+	// Uptime is the time since the store was opened.
 	Uptime time.Duration
 	// Writes is the number of the write transactions the writer dispatched.
 	Writes uint64
@@ -44,7 +45,8 @@ type SlowStats struct {
 	// Count is the number of the statements that took longer than the
 	// threshold.
 	Count uint64
-	// Dropped is the number of the statements the log could not write.
+	// Dropped is the number of the statements that did not reach the log:
+	// the queue of the log could not take them.
 	Dropped uint64
 	// Max is the time the slowest of the statements took.
 	Max time.Duration
@@ -61,15 +63,19 @@ type SlowStats struct {
 // that the callers that read them see the same rate until the window is
 // over.
 //
-// The snapshot of a store that is closed holds the counters of the store.
-// The fields of the driver that are read out of the log are empty, because
-// the driver cannot read the log anymore.
+// The snapshot of a store that is closed holds the counters the store had
+// when it closed. The fields of the driver that are read out of the log are
+// empty, because the driver cannot read the log anymore.
 func (s *Store) Stats() Stats {
+	// The counters are read under the lock of the sampling: the counters of
+	// the snapshot and the rates of the window belong to the same instant,
+	// and the deltas of the window cannot go back.
+	s.statsMu.Lock()
 	batchStats := s.writer.Stats()
 	reads := s.reads.Load()
-
 	now := time.Now()
-	writeRate, readRate, interval := s.sample(now, batchStats.Batches, reads)
+	writeRate, readRate, interval := s.sampleLocked(now, batchStats.Batches, reads)
+	s.statsMu.Unlock()
 
 	return Stats{
 		Uptime:    now.Sub(s.openedAt),
@@ -84,14 +90,13 @@ func (s *Store) Stats() Stats {
 	}
 }
 
-// sample returns the rates of the window and the length of the window.
+// sampleLocked returns the rates of the window and the length of the window.
+//
+// The caller holds the lock of the sampling.
 //
 // The window is lazy: the rates are recomputed only when the window is
 // full. The first sample covers the time the store has been open.
-func (s *Store) sample(now time.Time, writes, reads uint64) (writeRate, readRate float64, interval time.Duration) {
-	s.statsMu.Lock()
-	defer s.statsMu.Unlock()
-
+func (s *Store) sampleLocked(now time.Time, writes, reads uint64) (writeRate, readRate float64, interval time.Duration) {
 	if s.lastSample.IsZero() {
 		s.lastSample = now
 		s.lastWrites = writes

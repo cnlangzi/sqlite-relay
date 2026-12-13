@@ -444,7 +444,7 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `DiskFreeBytes` | the bytes left on the file system of the spool |
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `Broken` | the chain of the segments has a hole |
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `BrokenReason` | why the chain of the segments is broken |
-| `store.Store.Stats()` | `Uptime` | the time the store has been open |
+| `store.Store.Stats()` | `Uptime` | the time since the store was opened |
 | `store.Store.Stats()` | `Writes` | the write transactions the writer dispatched |
 | `store.Store.Stats()` | `Reads` | the queries the business ran on the read pool |
 | `store.Store.Stats()` | `WriteRate` | the write transactions of the window per second |
@@ -454,7 +454,7 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `store.Store.Stats()` | `Driver` | the state of the driver of the primary database |
 | `store.Store.Stats()` | `Slow` | the state of the log of the slow statements |
 | `store.Store.Stats().Slow` (`store.SlowStats`) | `Count` | the statements that took longer than the threshold |
-| `store.Store.Stats().Slow` (`store.SlowStats`) | `Dropped` | the slow statements the log could not write |
+| `store.Store.Stats().Slow` (`store.SlowStats`) | `Dropped` | the slow statements the queue of the log could not take |
 | `store.Store.Stats().Slow` (`store.SlowStats`) | `Max` | the time the slowest statement took |
 
 The spool of the primary side grows while a peer is offline: the source

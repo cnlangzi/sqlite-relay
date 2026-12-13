@@ -440,9 +440,9 @@ func TestTheStatsHoldTheUptime(t *testing.T) {
 	}
 }
 
-// TestTheStatsHoldTheStateOfAClosedStore checks that the snapshot of a
-// store that is closed holds the state the store had when it closed.
-func TestTheStatsHoldTheStateOfAClosedStore(t *testing.T) {
+// TestTheStatsHoldTheCountersOfAClosedStore checks that the counters of a
+// store that is closed are the ones the store had when it closed.
+func TestTheStatsHoldTheCountersOfAClosedStore(t *testing.T) {
 	st, _ := newTestStore(t)
 	createTableWithThePool(t, st)
 	writeOne(t, st)

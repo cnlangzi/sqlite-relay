@@ -105,18 +105,11 @@ func (l *slowLog) observe(ev conn.SlowEvent) {
 
 // observeMax keeps the time of the slowest statement.
 //
-// The events of the log arrive on the path of the business: the counter is
-// moved without a lock of its own.
+// The caller holds the lock of the log, so the counter is moved under it.
+// The snapshot of the counters reads it without a lock.
 func (l *slowLog) observeMax(d time.Duration) {
-	n := int64(d)
-	for {
-		slowest := l.max.Load()
-		if n <= slowest {
-			return
-		}
-		if l.max.CompareAndSwap(slowest, n) {
-			return
-		}
+	if n := int64(d); n > l.max.Load() {
+		l.max.Store(n)
 	}
 }
 
