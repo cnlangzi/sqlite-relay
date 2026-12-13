@@ -171,6 +171,97 @@ func TestTheStatsShowThePeers(t *testing.T) {
 	}
 }
 
+// TestTheStatsShowTheUnacknowledgedVolumeOfThePeers checks that the
+// statistics tell what every peer did not collect: the segments it did not
+// apply, their bytes and the age of the oldest one.
+func TestTheStatsShowTheUnacknowledgedVolumeOfThePeers(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	// Every transaction is a segment of its own.
+	cfg.Spool.SegmentMaxBytes = 1
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+	insert(t, d, "a")
+	insert(t, d, "b")
+
+	src, addr := startPeerAt(t, cfg)
+	// The first peer applies the whole chain, the second one stops after
+	// the first transaction.
+	startTestPeer(t, cfg, "peer-1", &peerSink{limit: math.MaxUint64}, addr)
+	startTestPeer(t, cfg, "peer-2", &peerSink{limit: 1}, addr)
+
+	// The spool keeps the segments that the second peer did not apply: the
+	// volume of the chain is the volume of that peer.
+	if !waitFor(t, func() bool {
+		st := src.Stats()
+		one, ok1 := peerOf(st, "peer-1")
+		two, ok2 := peerOf(st, "peer-2")
+		return ok1 && ok2 && st.CapturedSeq > 0 && one.AppliedSeq == st.CapturedSeq &&
+			two.UnackedSegments == st.Spool.UnackedSegments &&
+			two.UnackedBytes == st.Spool.UnackedBytes &&
+			two.UnackedAge > 0
+	}) {
+		t.Fatalf("the statistics do not show the volume of the peer that is behind: %+v", src.Stats().Peers)
+	}
+
+	st := src.Stats()
+	one, _ := peerOf(st, "peer-1")
+	two, _ := peerOf(st, "peer-2")
+	// The peer that applied the whole chain has nothing left to collect.
+	if one.UnackedSegments != 0 || one.UnackedBytes != 0 || one.UnackedAge != 0 {
+		t.Errorf("the peer that kept up holds %d segments, %d bytes and an age of %v, want nothing",
+			one.UnackedSegments, one.UnackedBytes, one.UnackedAge)
+	}
+	// The number of the events the peer did not apply is still exact.
+	if two.LagSeq != st.CapturedSeq-two.AppliedSeq {
+		t.Errorf("the peer that is behind lags %d transactions, want %d",
+			two.LagSeq, st.CapturedSeq-two.AppliedSeq)
+	}
+}
+
+// TestTheStatsCountTheVolumeOfTheReleasedPeerAsALowerBound checks that the
+// volume of a peer that was released is a lower bound: the segments it
+// missed may have been collected already, the events it missed are still
+// counted.
+func TestTheStatsCountTheVolumeOfTheReleasedPeerAsALowerBound(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	// The spool warns about every byte it holds.
+	cfg.Spool.WarnBytes = 1
+	// Every transaction is a segment of its own: the collection may remove
+	// the segments one by one.
+	cfg.Spool.SegmentMaxBytes = 1
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+	for i := range 4 {
+		insert(t, d, fmt.Sprintf("row-%d", i))
+	}
+
+	src, addr := startPeerAt(t, cfg)
+	// The first peer keeps up, the second one applies nothing.
+	startTestPeer(t, cfg, "peer-1", &peerSink{limit: math.MaxUint64}, addr)
+	startTestPeer(t, cfg, "peer-2", &peerSink{}, addr)
+
+	// The peer that is behind is released and the segments it missed are
+	// collected: they do not hold the chain back any more.
+	if !waitFor(t, func() bool {
+		peer, ok := peerOf(src.Stats(), "peer-2")
+		return ok && peer.Released && peer.UnackedSegments == 0
+	}) {
+		t.Fatalf("the peer that was released still holds segments: %+v", src.Stats().Peers)
+	}
+	st := src.Stats()
+	peer, _ := peerOf(st, "peer-2")
+	// The events the peer missed are still counted: they are gone from the
+	// disk, they are not gone from the chain.
+	if peer.LagSeq != st.CapturedSeq-peer.AppliedSeq || peer.LagSeq == 0 {
+		t.Errorf("the peer that was released lags %d transactions, want the %d it missed",
+			peer.LagSeq, st.CapturedSeq-peer.AppliedSeq)
+	}
+}
+
 // TestTheRuntimeReleasesThePeerThatIsBehind checks that the runtime lets a
 // peer that is behind go when the spool grows too large and that the peer
 // has to take a new baseline when it comes back.
