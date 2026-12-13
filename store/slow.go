@@ -78,13 +78,16 @@ func newSlowLog(threshold time.Duration, w io.Writer) *slowLog {
 //
 // It runs on the path of the business: it takes the event into the queue
 // without waiting for room and it drops the events the queue cannot hold.
+//
+// The threshold is fixed when the log starts, so a statement that is fast
+// enough reads no lock at all.
 func (l *slowLog) observe(ev conn.SlowEvent) {
+	if ev.Duration < l.threshold {
+		return
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed {
-		return
-	}
-	if ev.Duration < l.threshold {
 		return
 	}
 	select {

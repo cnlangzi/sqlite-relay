@@ -21,6 +21,11 @@ import (
 // closed when the hold is given back.
 type Quiescer = conn.Quiescer
 
+// SlowEvent is a statement of the business that ended.
+//
+// The observer of a business connection gets it.
+type SlowEvent = conn.SlowEvent
+
 // SlowObserver watches the statements of the business connections.
 //
 // The observer is called when a statement of a business connection ends: the

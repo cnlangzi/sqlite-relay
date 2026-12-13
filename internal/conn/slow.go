@@ -4,8 +4,9 @@ import "time"
 
 // SlowEvent is a statement of the business that ended.
 //
-// The event holds the text of the statement and not its arguments: the
-// arguments hold the data of the business.
+// The event holds the text of the statement and not the arguments that were
+// bound to it: the arguments hold the data of the business. A literal that
+// the caller wrote into the statement is part of the text.
 type SlowEvent struct {
 	// Pool is the pool the statement ran on: "write" or "read".
 	Pool string

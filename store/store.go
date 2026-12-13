@@ -129,6 +129,10 @@ func WithBusyTimeout(d time.Duration) Option {
 // cannot take are dropped, and the count of the dropped ones shows up in the
 // log itself.
 //
+// The close of the store waits for the lines that are in the queue: a writer
+// that blocks holds the close back. The log writes in a goroutine of its
+// own, so a writer that panics takes the process down.
+//
 // The log is off when the option is not given.
 func WithSlowLog(threshold time.Duration, w io.Writer) Option {
 	return func(c *config) {

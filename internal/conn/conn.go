@@ -375,20 +375,26 @@ type Rows struct {
 	start time.Time
 	// query is the text of the statement.
 	query string
-	once  sync.Once
+	// releaseOnce gives the count of the gate back once.
+	releaseOnce sync.Once
+	// reportOnce tells the observer that the query ended once.
+	reportOnce sync.Once
 }
 
 // Close implements driver.Rows.
 func (r *Rows) Close() error {
-	r.leave(nil)
-	return r.Rows.Close()
+	r.release()
+	err := r.Rows.Close()
+	r.report(err)
+	return err
 }
 
 // Next implements driver.Rows.
 func (r *Rows) Next(dest []driver.Value) error {
 	err := r.Rows.Next(dest)
 	if err != nil {
-		r.leave(err)
+		r.release()
+		r.report(err)
 	}
 	return err
 }
@@ -433,15 +439,24 @@ func (r *Rows) ColumnTypeScanType(index int) reflect.Type {
 	return nil
 }
 
-// leave reports that the rows are over.
+// release gives the count of the gate back.
 //
-// It gives the count of the gate back and it tells the observer of the
-// connection that the query ended. Both happen once.
-func (r *Rows) leave(err error) {
-	r.once.Do(func() {
+// The count goes back before the rows of SQLite are closed, so that a
+// quiesce does not wait for the close.
+func (r *Rows) release() {
+	r.releaseOnce.Do(func() {
 		if r.gate != nil {
 			r.gate.Release()
 		}
+	})
+}
+
+// report tells the observer of the connection that the query ended.
+//
+// It happens once: the end of the rows is the first error of the rows or
+// the close of them.
+func (r *Rows) report(err error) {
+	r.reportOnce.Do(func() {
 		if err != nil && !errors.Is(err, io.EOF) {
 			r.conn.report(r.start, kindQuery, r.query, err)
 			return
