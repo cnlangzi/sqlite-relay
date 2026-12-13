@@ -246,9 +246,13 @@ func TestCaptureContinuesAfterASegmentIsFull(t *testing.T) {
 // TestCaptureStandsStillWhenTheSpoolIsFull checks that the runtime keeps the
 // increments it could not write and that it does not acknowledge the frames
 // of the log.
+//
+// The collection of the segments does not run: the segments of the spool stay
+// on the disk and the spool does not get the room again on its own. A runtime
+// that never had a peer collects the segments and keeps capturing.
 func TestCaptureStandsStillWhenTheSpoolIsFull(t *testing.T) {
 	dir := t.TempDir()
-	cfg := testConfig(t, dir)
+	cfg := chainConfig(t, dir)
 	// The spool holds a few transactions only.
 	cfg.Spool.MaxBytes = 64 << 10
 	d, _ := newTestDriver(t, dir)
