@@ -144,20 +144,55 @@ func TestTheRelayCapturesWithoutABackup(t *testing.T) {
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq >= 10 }) {
 		t.Fatalf("the runtime captured %d transactions, want 10", p.Stats().CapturedSeq)
 	}
-	if st := p.Stats(); st.PeerSeq != 0 {
-		t.Errorf("the peers acknowledged %d transactions, want 0", st.PeerSeq)
-	}
-	if st := p.Stats(); st.LagSeq != st.CapturedSeq {
-		t.Errorf("the source lags %d transactions, want %d", st.LagSeq, st.CapturedSeq)
-	}
-	// The segments that the backup did not acknowledge are kept.
-	if st := p.Stats(); st.Spool.UnackedSegments == 0 {
-		t.Error("the spool collected the segments that the backup did not acknowledge")
+	// No peer holds the chain back: the segments of the spool are
+	// collected and the threshold is the durable sequence number.
+	if !waitFor(t, func() bool {
+		st := p.Stats()
+		return st.Spool.Segments == 0 && st.PeerSeq == st.CapturedSeq && st.LagSeq == 0
+	}) {
+		t.Errorf("the spool holds %d segments, the threshold is %d and the source captured %d transactions",
+			p.Stats().Spool.Segments, p.Stats().PeerSeq, p.Stats().CapturedSeq)
 	}
 	// The driver writes the frames of the log back, the increments are
 	// durable in the spool.
 	if !waitFor(t, func() bool { return p.Stats().Driver.Checkpoint.Checkpointed > 0 }) {
 		t.Errorf("the driver did not write the frames back: %+v", p.Stats().Driver.Checkpoint)
+	}
+}
+
+// TestTheRelayGivesTheBaselineToTheBackupThatComesLate checks that the
+// backup that connects after the collection of the spool gets the state of
+// the primary database.
+//
+// The segments of the spool are gone: the backup has no chain to catch up
+// with. The snapshot of the source is the baseline of the backup.
+func TestTheRelayGivesTheBaselineToTheBackupThatComesLate(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+	insert(t, d, "a")
+
+	src, addr := startPeerAt(t, cfg)
+	// The runtime collects the segments of the spool: no peer ever
+	// connected.
+	if !waitFor(t, func() bool {
+		st := src.Stats()
+		return st.Spool.DurableSeq > 0 && st.Spool.Segments == 0
+	}) {
+		t.Fatalf("the spool holds %d segments after %d durable transactions, want none",
+			src.Stats().Spool.Segments, src.Stats().Spool.DurableSeq)
+	}
+
+	backups := filepath.Join(dir, "backups")
+	bp := startBackup(t, backups, cfg, addr)
+	// The backup has no baseline: the source sends it a snapshot.
+	if !waitFor(t, func() bool { return bp.Stats().Snapshots > 0 }) {
+		t.Fatal("the backup did not take the snapshot of the source")
+	}
+	if rows := query(t, backupPath(backups)); len(rows) != 1 || rows[0] != "a" {
+		t.Fatalf("the backup holds %v, want the rows of the primary database", rows)
 	}
 }
 

@@ -122,6 +122,10 @@ driver, so that the backlog does not grow in the memory of the runtime, and
 it does not hand a capture acknowledgement to the driver, so that the frames
 of the log stay in the log.
 
+A runtime that never had a peer collects the segments of the spool: the space
+is free again and the backlog is written into the spool. The write-ahead log
+of the primary database does not wait for a peer that does not exist.
+
 The capacity and the age of the backlog are reported by the statistics of the
 runtime.
 
@@ -155,6 +159,12 @@ spool holds more bytes than `WarnBytes`, the runtime lets the peer that is the
 most behind go: it does not hold the threshold back any more and the segments
 it did not apply are collected. The peer does not lose anything, it finds the
 gap when it comes back and it takes a new snapshot.
+
+A runtime that never had a peer has no backup to keep: it collects the
+segments of the spool as soon as they are published, without waiting for the
+retention of the spool. The threshold of the collection is the durable
+sequence number then. A peer that connects later has no chain to catch up
+with: it takes a snapshot of the primary database.
 
 ## The restart
 
@@ -318,8 +328,8 @@ losses within one generation of the log.
 | `Driver` | the state of the driver: the generation of the log, the capture cursor, the acknowledged position, the checkpoint and the reclaim |
 | `Spool` | the state of the spool: the segments, the bytes, the durable sequence, the acknowledged sequence, the age of the backlog and the warnings |
 | `CapturedSeq` | the highest sequence number that is durable in the spool |
-| `PeerSeq` | the highest sequence number every peer acknowledged, the threshold of the collection |
-| `LagSeq` | the number of the sequence numbers the peers did not acknowledge yet |
+| `PeerSeq` | the threshold of the collection: the segments up to this sequence number may be collected |
+| `LagSeq` | the number of the sequence numbers above the threshold of the collection |
 | `Lag` | the time since the last acknowledgement of the peer that is the most behind among the peers that hold the threshold back |
 | `LastAck` | the time of the last acknowledgement of the peer that is the most behind among the peers that hold the threshold back |
 | `Peers` | the state of every peer: the sequence number it applied, the time of its last acknowledgement and whether it was released |

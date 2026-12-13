@@ -4,6 +4,8 @@ import (
 	"context"
 	"math"
 	"time"
+
+	"github.com/cnlangzi/sqlite-relay/spool"
 )
 
 // releasedPeer is a peer that does not hold the threshold of the garbage
@@ -40,6 +42,9 @@ func (p *Peer) gcLoop(ctx context.Context) {
 // The acknowledgements are written before the segments are removed: a segment
 // that is removed may not be sent again.
 //
+// A source that never had a peer collects the segments of the spool freely:
+// nothing holds them back.
+//
 // The spool is not allowed to grow for ever: a peer that is the most behind
 // does not hold the threshold back when the spool holds more bytes than it
 // should. The peer finds the gap when it comes back and it takes a new
@@ -49,12 +54,16 @@ func (p *Peer) collect(ctx context.Context) error {
 	if err := p.storeAcks(ctx); err != nil {
 		return err
 	}
+	acks, err := p.sp.PeerAcks()
+	if err != nil {
+		return err
+	}
+	if p.neverHadPeer(acks) {
+		return p.collectFreely(ctx)
+	}
 	p.rejoinCaughtUp()
 	for {
-		threshold, err := p.gcThreshold()
-		if err != nil {
-			return err
-		}
+		threshold := p.gcThreshold(acks)
 		p.mu.Lock()
 		p.threshold = threshold
 		p.mu.Unlock()
@@ -68,6 +77,43 @@ func (p *Peer) collect(ctx context.Context) error {
 			return nil
 		}
 	}
+}
+
+// neverHadPeer reports that no peer ever connected to the source.
+//
+// The peers of the spool are the ones that consumed the chain before the
+// runtime started, the peers of the protocol are the ones that showed up
+// since. A source that never had a peer has no backup to keep: the segments
+// of the spool are of no use to anyone.
+//
+// A peer that is on the line but that did not finish its handshake is not
+// known yet: the collection may take the segments it is about to ask for. It
+// has no baseline then: it takes a snapshot of the primary database.
+func (p *Peer) neverHadPeer(acks []spool.PeerAck) bool {
+	if len(acks) > 0 {
+		return false
+	}
+	return len(p.proto.PeerAcks()) == 0
+}
+
+// collectFreely collects the segments of the spool when no peer ever
+// connected.
+//
+// The retention of the configuration does not hold the segments back: no peer
+// needs them and a peer that comes later takes a snapshot. The durable
+// acknowledgement of the spool is not rolled back: the increments were
+// captured and the driver may write the frames of the log back into the
+// database.
+func (p *Peer) collectFreely(ctx context.Context) error {
+	ack, err := p.sp.Durable()
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	p.threshold = ack.Seq
+	p.mu.Unlock()
+	_, err = p.sp.Collect(ctx)
+	return err
 }
 
 // checkBaseline clears the demand for a new baseline when the peers applied
@@ -129,11 +175,7 @@ func (p *Peer) storeAcks(ctx context.Context) error {
 // The threshold never names a sequence number that no peer acknowledged: the
 // segments at the end of the chain are needed by the peers that are on the
 // line.
-func (p *Peer) gcThreshold() (uint64, error) {
-	acks, err := p.sp.PeerAcks()
-	if err != nil {
-		return 0, err
-	}
+func (p *Peer) gcThreshold(acks []spool.PeerAck) uint64 {
 	epoch := p.sp.Epoch()
 	min := uint64(math.MaxUint64)
 	max := uint64(0)
@@ -152,9 +194,9 @@ func (p *Peer) gcThreshold() (uint64, error) {
 	if min == math.MaxUint64 {
 		// Every peer was released: the threshold is the sequence number the
 		// peers of the chain confirmed last.
-		return max, nil
+		return max
 	}
-	return min, nil
+	return min
 }
 
 // effectiveSeq returns the sequence number a peer acknowledged.

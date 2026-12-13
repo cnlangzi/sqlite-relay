@@ -120,7 +120,7 @@ func TestJudgeChain(t *testing.T) {
 // chain of the segments as complete when it closes.
 func TestTheCloseMarksTheChainAsComplete(t *testing.T) {
 	dir := t.TempDir()
-	cfg := testConfig(t, dir)
+	cfg := chainConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
 	createTable(t, d)
@@ -298,7 +298,7 @@ func TestTheCloseCapturesTheTransactionsThatFollowTheLastRound(t *testing.T) {
 // The chain is the chain the marker describes: the marker stays accurate.
 func TestTheMarkerStaysWhenTheChainDoesNotMove(t *testing.T) {
 	dir := t.TempDir()
-	cfg := testConfig(t, dir)
+	cfg := chainConfig(t, dir)
 	d, path := newTestDriver(t, dir)
 	cfg.Driver = d
 	createTable(t, d)
@@ -343,7 +343,7 @@ func TestTheMarkerStaysWhenTheChainDoesNotMove(t *testing.T) {
 // database nevertheless and the capture continues.
 func TestTheChainContinuesAcrossAGenerationChange(t *testing.T) {
 	dir := t.TempDir()
-	cfg := testConfig(t, dir)
+	cfg := chainConfig(t, dir)
 	d, path := newTestDriver(t, dir)
 	cfg.Driver = d
 	createTable(t, d)
@@ -393,7 +393,7 @@ func TestTheChainContinuesAcrossAGenerationChange(t *testing.T) {
 // The chain may have a hole: the peers need a new baseline.
 func TestTheChainIsRebuiltWhenTheMarkerIsMissing(t *testing.T) {
 	dir := t.TempDir()
-	cfg := testConfig(t, dir)
+	cfg := chainConfig(t, dir)
 	d, path := newTestDriver(t, dir)
 	cfg.Driver = d
 	createTable(t, d)
@@ -454,7 +454,7 @@ func TestTheChainIsRebuiltWhenTheMarkerIsMissing(t *testing.T) {
 // since then.
 func TestTheChainIsRebuiltWhenTheMarkerIsStale(t *testing.T) {
 	dir := t.TempDir()
-	cfg := testConfig(t, dir)
+	cfg := chainConfig(t, dir)
 	d, path := newTestDriver(t, dir)
 	cfg.Driver = d
 	createTable(t, d)

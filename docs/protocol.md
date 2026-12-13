@@ -338,7 +338,8 @@ that is empty allows every peer that knows the token.
 The source collects the segments of its spool when every peer acknowledged
 them. The lowest acknowledgement of the peers is the threshold of the
 collection, so that a segment that one peer did not apply stays on the disk.
-See [docs/spool.md](spool.md).
+A source that never had a peer collects them anyway: there is no backup to
+keep. See [docs/spool.md](spool.md).
 
 ## The state of the connection
 

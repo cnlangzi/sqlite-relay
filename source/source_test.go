@@ -99,7 +99,7 @@ func TestPeerIsTheCaptureOfTheSnapshots(t *testing.T) {
 // writes every committed transaction into the spool.
 func TestCaptureWritesTheTransactionsIntoTheSpool(t *testing.T) {
 	dir := t.TempDir()
-	cfg := testConfig(t, dir)
+	cfg := chainConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
 	createTable(t, d)
@@ -130,7 +130,7 @@ func TestCaptureWritesTheTransactionsIntoTheSpool(t *testing.T) {
 // transactions that the hint did not report.
 func TestCaptureSurvivesLostNotifications(t *testing.T) {
 	dir := t.TempDir()
-	cfg := testConfig(t, dir)
+	cfg := chainConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
 	createTable(t, d)
@@ -218,7 +218,7 @@ func TestCaptureHandsTheDurableAckToTheDriver(t *testing.T) {
 // did not fit into the segment is written into the next one.
 func TestCaptureContinuesAfterASegmentIsFull(t *testing.T) {
 	dir := t.TempDir()
-	cfg := testConfig(t, dir)
+	cfg := chainConfig(t, dir)
 	// A segment holds a single transaction.
 	cfg.Spool.SegmentMaxBytes = 1
 	d, _ := newTestDriver(t, dir)
@@ -246,9 +246,13 @@ func TestCaptureContinuesAfterASegmentIsFull(t *testing.T) {
 // TestCaptureStandsStillWhenTheSpoolIsFull checks that the runtime keeps the
 // increments it could not write and that it does not acknowledge the frames
 // of the log.
+//
+// The collection of the segments does not run: the segments of the spool stay
+// on the disk and the spool does not get the room again on its own. A runtime
+// that never had a peer collects the segments and keeps capturing.
 func TestCaptureStandsStillWhenTheSpoolIsFull(t *testing.T) {
 	dir := t.TempDir()
-	cfg := testConfig(t, dir)
+	cfg := chainConfig(t, dir)
 	// The spool holds a few transactions only.
 	cfg.Spool.MaxBytes = 64 << 10
 	d, _ := newTestDriver(t, dir)
@@ -294,7 +298,7 @@ func TestCaptureStandsStillWhenTheSpoolIsFull(t *testing.T) {
 // transactions that the spool holds already.
 func TestCaptureResumesAfterARestart(t *testing.T) {
 	dir := t.TempDir()
-	cfg := testConfig(t, dir)
+	cfg := chainConfig(t, dir)
 	d, path := newTestDriver(t, dir)
 	cfg.Driver = d
 	createTable(t, d)
@@ -327,14 +331,7 @@ func TestCaptureResumesAfterARestart(t *testing.T) {
 
 	// The runtime and the driver start again on the same database and the
 	// same spool.
-	d2, err := driver.Open(context.Background(),
-		driver.WithDSN(path+"?_journal_mode=WAL"),
-		driver.WithScanInterval(20*time.Millisecond),
-	)
-	if err != nil {
-		t.Fatalf("open the driver again: %v", err)
-	}
-	defer d2.Close()
+	d2 := reopenTestDriver(t, path)
 	cfg.Driver = d2
 
 	p2 := startPeer(t, cfg)
@@ -362,7 +359,7 @@ func TestCaptureResumesAfterARestart(t *testing.T) {
 // without it and the peers diverge from the primary database.
 func TestCaptureKeepsTheTransactionsThatCouldNotBeWritten(t *testing.T) {
 	dir := t.TempDir()
-	cfg := testConfig(t, dir)
+	cfg := chainConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
 	createTable(t, d)
@@ -471,7 +468,7 @@ func TestSuspendCountsItsCallers(t *testing.T) {
 }
 
 // TestStatsReportTheStateOfTheRuntime checks that the runtime reports the
-// distance between the spool and the backup.
+// threshold of the collection and the state of the log.
 func TestStatsReportTheStateOfTheRuntime(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
@@ -485,14 +482,16 @@ func TestStatsReportTheStateOfTheRuntime(t *testing.T) {
 		t.Fatalf("the runtime captured %d transactions, want 2", p.Stats().CapturedSeq)
 	}
 
-	st := p.Stats()
-	if st.PeerSeq != 0 {
-		t.Errorf("the peers acknowledged %d transactions, want 0", st.PeerSeq)
+	// No peer holds the chain back: the threshold of the collection is the
+	// durable sequence number and the runtime lags nothing.
+	if !waitFor(t, func() bool {
+		st := p.Stats()
+		return st.CapturedSeq > 0 && st.PeerSeq == st.CapturedSeq && st.LagSeq == 0
+	}) {
+		t.Errorf("the threshold is %d, the runtime captured %d transactions and lags %d",
+			p.Stats().PeerSeq, p.Stats().CapturedSeq, p.Stats().LagSeq)
 	}
-	if st.LagSeq != st.CapturedSeq {
-		t.Errorf("the runtime lags %d transactions, want %d", st.LagSeq, st.CapturedSeq)
-	}
-	if st.Driver.Generation.Salt1 == 0 {
+	if st := p.Stats(); st.Driver.Generation.Salt1 == 0 {
 		t.Error("the runtime does not report the generation of the log")
 	}
 }

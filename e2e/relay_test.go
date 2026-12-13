@@ -119,11 +119,12 @@ func TestTheRelayKeepsThePrimaryWritableWhileTheBackupIsAway(t *testing.T) {
 
 	// The capture runs after the commits: the statistics are polled until
 	// the runtime caught up.
-	if !waitFor(catchUpTimeout, func() bool { return r.sourceStats().LagSeq > 0 }) {
-		t.Errorf("the source lags %d transactions, want a lag while the backup is away", r.sourceStats().LagSeq)
-	}
-	if !waitFor(catchUpTimeout, func() bool { return r.sourceStats().Spool.UnackedSegments > 0 }) {
-		t.Error("the spool holds no segment the backup did not acknowledge")
+	if !waitFor(catchUpTimeout, func() bool {
+		st := r.sourceStats()
+		return st.CapturedSeq >= 1000 && st.Spool.Segments == 0
+	}) {
+		t.Errorf("the source captured %d transactions and the spool holds %d segments, want the capture of the transactions and no segment",
+			r.sourceStats().CapturedSeq, r.sourceStats().Spool.Segments)
 	}
 	// The increments are durable in the spool: the driver writes the frames
 	// of the log back.
@@ -338,11 +339,14 @@ func TestTheStatusReportsTheStateOfTheRelay(t *testing.T) {
 		r.createSchema()
 		r.insert(100)
 
-		if !waitFor(catchUpTimeout, func() bool { return r.sourceStats().LagSeq > 0 }) {
-			t.Errorf("the source lags %d transactions, want a lag while the backup is away", r.sourceStats().LagSeq)
-		}
-		if !waitFor(catchUpTimeout, func() bool { return r.sourceStats().Spool.UnackedSegments > 0 }) {
-			t.Error("the spool holds no segment the backup did not acknowledge")
+		// The backup never connected: the source collects the segments of
+		// the spool and lags nothing.
+		if !waitFor(catchUpTimeout, func() bool {
+			st := r.sourceStats()
+			return st.CapturedSeq >= 100 && st.Spool.Segments == 0 && st.LagSeq == 0
+		}) {
+			t.Errorf("the source captured %d transactions, the spool holds %d segments and the source lags %d",
+				r.sourceStats().CapturedSeq, r.sourceStats().Spool.Segments, r.sourceStats().LagSeq)
 		}
 
 		r.startBackup()
@@ -364,8 +368,13 @@ func TestTheStatusReportsTheStateOfTheRelay(t *testing.T) {
 
 	t.Run("the spool that is full", func(t *testing.T) {
 		r := newRelay(t)
-		r.writeSettings(settings{SpoolMaxBytes: 1 << 20})
+		// The segments of the chain are kept: the spool fills up with the
+		// increments of the primary.
+		r.writeSettings(settings{SpoolMaxBytes: 1 << 20, Retention: 3600})
 		r.startPrimary()
+		// The backup holds the chain of the segments: the primary collects
+		// the segments of the spool when no peer ever connected.
+		r.startBackup()
 		r.createSchema()
 		r.insert(2000)
 
@@ -390,9 +399,11 @@ func TestTheStatusReportsTheStateOfTheRelay(t *testing.T) {
 		// has to hold a segment that the test can remove.
 		r.writeSettings(settings{Retention: 3600, SegmentMaxBytes: 64 << 10})
 		r.startPrimary()
+		// The backup holds the chain of the segments: the primary collects
+		// the segments of the spool when no peer ever connected.
+		r.startBackup()
 		r.createSchema()
 		r.insert(100)
-		r.startBackup()
 		r.waitCatchUp()
 
 		if err := r.primary.stop(); err != nil {

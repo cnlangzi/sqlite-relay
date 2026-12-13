@@ -894,6 +894,61 @@ func (s *Spool) GC(ctx context.Context, threshold uint64) (GCResult, error) {
 	return res, nil
 }
 
+// Collect removes every published segment.
+//
+// The collection does not look at the threshold and it does not wait for the
+// retention of the configuration: it is the collection of a chain that no peer
+// holds. The temporary files stay: a segment that was not published holds no
+// increment that is durable.
+//
+// The durable capture acknowledgement is not rolled back: the increments it
+// names were captured and the driver may write the frames of the log back
+// into the database. The segments that hold them are gone, so the segments
+// are the truth again after a restart and the acknowledgement starts at zero.
+//
+// The sequence numbers of the segments that are gone may not be used again:
+// the acknowledgements of the peers name them. The state of the stream holds
+// the number of the next transaction, so that the chain continues where it
+// ended after a restart.
+func (s *Spool) Collect(ctx context.Context) (GCResult, error) {
+	if err := ctx.Err(); err != nil {
+		return GCResult{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.broken {
+		return GCResult{}, s.brokenError()
+	}
+	if s.closed {
+		return GCResult{}, errClosed
+	}
+
+	if err := s.writeStreamState(); err != nil {
+		return GCResult{}, err
+	}
+
+	var res GCResult
+	for i, seg := range s.segs {
+		// A segment that is gone is removed: the collection may be
+		// retried after a failure.
+		if err := os.Remove(seg.Path); err != nil && !os.IsNotExist(err) {
+			// The segments that are gone are dropped: they are not on
+			// the disk any more.
+			s.segs = s.segs[i:]
+			return res, fmt.Errorf("spool: remove %s: %w", seg.Path, err)
+		}
+		res.Segments++
+		res.Bytes += seg.Bytes
+	}
+	s.segs = nil
+	if res.Segments > 0 && s.cfg.Mode.syncs() {
+		if err := s.syncDir(s.segDir); err != nil {
+			return res, fmt.Errorf("spool: sync the segments directory: %w", err)
+		}
+	}
+	return res, nil
+}
+
 // Reset empties the spool.
 //
 // The segments and the temporary files are removed, the epoch is raised, the

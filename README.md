@@ -4,7 +4,7 @@ SQLite Relay keeps a second copy of a live SQLite database in sync. The primary 
 
 The two sides share one chain of segments. The chain carries an **epoch** (its generation) and **sequence numbers** (the counter of the transactions of the chain). The driver turns the committed transactions of the log into **increments**, the **spool** stores them in **segments**, and the protocol server of the primary side pushes the segments to the peers.
 
-A **peer** is a remote end that consumes the chain. It may be a cold backup or a read-only replica. The primary side serves every peer that connects, each peer has an acknowledgement of its own and a segment is collected when every peer acknowledged it.
+A **peer** is a remote end that consumes the chain. It may be a cold backup or a read-only replica. The primary side serves every peer that connects, each peer has an acknowledgement of its own and a segment is collected when every peer acknowledged it. A primary side that never had a peer collects the segments as soon as they are published: there is no backup to keep.
 
 ```mermaid
 flowchart LR

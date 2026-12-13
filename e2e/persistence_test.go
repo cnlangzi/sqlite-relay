@@ -23,9 +23,12 @@ func TestTheRelayWorksWithEveryPersistenceMode(t *testing.T) {
 				// survive the restart of the primary.
 				r.writeSettings(settings{SpoolMode: mode, Synchronous: sync, Retention: 3600})
 				r.startPrimary()
+				// The backup holds the chain of the segments: the primary
+				// collects the segments of the spool when no peer ever
+				// connected.
+				r.startBackup()
 				r.createSchema()
 				r.insert(100)
-				r.startBackup()
 				r.waitCatchUp()
 				r.compare()
 
