@@ -493,6 +493,53 @@ func TestTheCollectionRemovesEveryPublishedSegment(t *testing.T) {
 	}
 }
 
+// TestTheCollectionDropsTheSegmentsThatItRemoved checks that the segments
+// that are not on the disk any more are not counted by the spool.
+//
+// The collection stops at the first segment that it cannot remove: the
+// segments before it are gone and their bytes are not in the spool.
+func TestTheCollectionDropsTheSegmentsThatItRemoved(t *testing.T) {
+	s := newTestSpool(t, Config{Mode: ModeFull})
+	for i := range 3 {
+		appendTx(t, s, testTx(uint64(i+1), 1))
+		if err := s.Flush(context.Background()); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+	}
+	segs, err := s.Segments()
+	if err != nil {
+		t.Fatalf("Segments: %v", err)
+	}
+	// The second segment cannot be removed: it is a directory that is not
+	// empty.
+	if err := os.Remove(segs[1].Path); err != nil {
+		t.Fatalf("remove the segment: %v", err)
+	}
+	if err := os.Mkdir(segs[1].Path, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(segs[1].Path, "keep"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	if _, err := s.Collect(context.Background()); err == nil {
+		t.Fatal("the collection removed a segment that cannot be removed")
+	}
+	segs, err = s.Segments()
+	if err != nil {
+		t.Fatalf("Segments: %v", err)
+	}
+	if len(segs) != 2 {
+		t.Fatalf("the spool holds %d segments, want 2", len(segs))
+	}
+	if segs[0].SeqEnd != 2 {
+		t.Errorf("the spool holds the segment that ends at %d first, want 2", segs[0].SeqEnd)
+	}
+	if st := s.Stats(); st.Bytes != segs[0].Bytes+segs[1].Bytes {
+		t.Errorf("the spool holds %d bytes, want %d", st.Bytes, segs[0].Bytes+segs[1].Bytes)
+	}
+}
+
 // TestTheCollectionKeepsTheSequenceNumbers checks that the chain continues
 // where it ended after the collection.
 //

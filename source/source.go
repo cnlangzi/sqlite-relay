@@ -294,8 +294,8 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 	}
 	// The threshold of the garbage collection starts at the sequence number
 	// the peers acknowledged before the runtime started.
-	if threshold, err := p.gcThreshold(); err == nil {
-		p.threshold = threshold
+	if acks, err := p.sp.PeerAcks(); err == nil {
+		p.threshold = p.gcThreshold(acks)
 	}
 
 	p.ctx, p.cancel = context.WithCancel(ctx)

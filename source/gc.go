@@ -4,6 +4,8 @@ import (
 	"context"
 	"math"
 	"time"
+
+	"github.com/cnlangzi/sqlite-relay/spool"
 )
 
 // releasedPeer is a peer that does not hold the threshold of the garbage
@@ -52,19 +54,16 @@ func (p *Peer) collect(ctx context.Context) error {
 	if err := p.storeAcks(ctx); err != nil {
 		return err
 	}
-	free, err := p.neverHadPeer()
+	acks, err := p.sp.PeerAcks()
 	if err != nil {
 		return err
 	}
-	if free {
+	if p.neverHadPeer(acks) {
 		return p.collectFreely(ctx)
 	}
 	p.rejoinCaughtUp()
 	for {
-		threshold, err := p.gcThreshold()
-		if err != nil {
-			return err
-		}
+		threshold := p.gcThreshold(acks)
 		p.mu.Lock()
 		p.threshold = threshold
 		p.mu.Unlock()
@@ -86,15 +85,15 @@ func (p *Peer) collect(ctx context.Context) error {
 // runtime started, the peers of the protocol are the ones that showed up
 // since. A source that never had a peer has no backup to keep: the segments
 // of the spool are of no use to anyone.
-func (p *Peer) neverHadPeer() (bool, error) {
-	acks, err := p.sp.PeerAcks()
-	if err != nil {
-		return false, err
-	}
+//
+// A peer that is on the line but that did not finish its handshake is not
+// known yet: the collection may take the segments it is about to ask for. It
+// has no baseline then: it takes a snapshot of the primary database.
+func (p *Peer) neverHadPeer(acks []spool.PeerAck) bool {
 	if len(acks) > 0 {
-		return false, nil
+		return false
 	}
-	return len(p.proto.PeerAcks()) == 0, nil
+	return len(p.proto.PeerAcks()) == 0
 }
 
 // collectFreely collects the segments of the spool when no peer ever
@@ -102,8 +101,9 @@ func (p *Peer) neverHadPeer() (bool, error) {
 //
 // The retention of the configuration does not hold the segments back: no peer
 // needs them and a peer that comes later takes a snapshot. The durable
-// acknowledgement of the spool stays: the increments are in the spool and the
-// driver may write the frames of the log back into the database.
+// acknowledgement of the spool is not rolled back: the increments were
+// captured and the driver may write the frames of the log back into the
+// database.
 func (p *Peer) collectFreely(ctx context.Context) error {
 	ack, err := p.sp.Durable()
 	if err != nil {
@@ -175,11 +175,7 @@ func (p *Peer) storeAcks(ctx context.Context) error {
 // The threshold never names a sequence number that no peer acknowledged: the
 // segments at the end of the chain are needed by the peers that are on the
 // line.
-func (p *Peer) gcThreshold() (uint64, error) {
-	acks, err := p.sp.PeerAcks()
-	if err != nil {
-		return 0, err
-	}
+func (p *Peer) gcThreshold(acks []spool.PeerAck) uint64 {
 	epoch := p.sp.Epoch()
 	min := uint64(math.MaxUint64)
 	max := uint64(0)
@@ -198,9 +194,9 @@ func (p *Peer) gcThreshold() (uint64, error) {
 	if min == math.MaxUint64 {
 		// Every peer was released: the threshold is the sequence number the
 		// peers of the chain confirmed last.
-		return max, nil
+		return max
 	}
-	return min, nil
+	return min
 }
 
 // effectiveSeq returns the sequence number a peer acknowledged.

@@ -899,9 +899,12 @@ func (s *Spool) GC(ctx context.Context, threshold uint64) (GCResult, error) {
 // The collection does not look at the threshold and it does not wait for the
 // retention of the configuration: it is the collection of a chain that no peer
 // holds. The temporary files stay: a segment that was not published holds no
-// increment that is durable. The durable capture acknowledgement stays: the
-// increments it names are in the spool, even when the segments that hold them
-// are gone.
+// increment that is durable.
+//
+// The durable capture acknowledgement is not rolled back: the increments it
+// names were captured and the driver may write the frames of the log back
+// into the database. The segments that hold them are gone, so the segments
+// are the truth again after a restart and the acknowledgement starts at zero.
 //
 // The sequence numbers of the segments that are gone may not be used again:
 // the acknowledgements of the peers name them. The state of the stream holds
@@ -925,10 +928,13 @@ func (s *Spool) Collect(ctx context.Context) (GCResult, error) {
 	}
 
 	var res GCResult
-	for _, seg := range s.segs {
+	for i, seg := range s.segs {
 		// A segment that is gone is removed: the collection may be
 		// retried after a failure.
 		if err := os.Remove(seg.Path); err != nil && !os.IsNotExist(err) {
+			// The segments that are gone are dropped: they are not on
+			// the disk any more.
+			s.segs = s.segs[i:]
 			return res, fmt.Errorf("spool: remove %s: %w", seg.Path, err)
 		}
 		res.Segments++
