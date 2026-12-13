@@ -22,6 +22,7 @@ import (
 	"io"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cnlangzi/sqlite-relay/batch"
@@ -246,6 +247,28 @@ type Store struct {
 	// off.
 	slow *slowLog
 
+	// openedAt is the time the store was opened.
+	openedAt time.Time
+	// reads is the number of the queries the business ran on the read
+	// pool.
+	reads atomic.Uint64
+
+	// statsMu guards the sampling state below.
+	statsMu sync.Mutex
+	// lastSample is the time of the last sample of the rates.
+	lastSample time.Time
+	// lastWrites is the number of the write transactions of the last
+	// sample.
+	lastWrites uint64
+	// lastReads is the number of the queries of the last sample.
+	lastReads uint64
+	// writeRate is the rate of the write transactions of the window.
+	writeRate float64
+	// readRate is the rate of the queries of the window.
+	readRate float64
+	// interval is the length of the window the rates were measured over.
+	interval time.Duration
+
 	closeOnce sync.Once
 }
 
@@ -303,7 +326,7 @@ func Open(ctx context.Context, opts ...Option) (*Store, error) {
 		return nil, err
 	}
 
-	s := &Store{drv: d, gate: gate, slow: slow}
+	s := &Store{drv: d, gate: gate, slow: slow, openedAt: time.Now()}
 
 	// The write pool. It holds a single connection: the batch writer is
 	// the only writer of the database.
@@ -367,7 +390,11 @@ func (s *Store) Write(ctx context.Context, fn func(*batch.Tx) error) (*batch.Tic
 //
 // The call waits for the gate while the business is quiesced: it follows the
 // context of the caller and fails when the context is done first.
+//
+// The query counts in the statistics of the store, whether it succeeds or
+// it fails.
 func (s *Store) Query(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	s.reads.Add(1)
 	return s.read.QueryContext(ctx, query, args...)
 }
 
@@ -377,7 +404,11 @@ func (s *Store) Query(ctx context.Context, query string, args ...any) (*sql.Rows
 //
 // The call waits for the gate while the business is quiesced: it follows the
 // context of the caller and fails when the context is done first.
+//
+// The query counts in the statistics of the store, whether it succeeds or
+// it fails.
 func (s *Store) QueryRow(ctx context.Context, query string, args ...any) *sql.Row {
+	s.reads.Add(1)
 	return s.read.QueryRowContext(ctx, query, args...)
 }
 

@@ -123,6 +123,40 @@ and the statement itself. The business never waits for the log: the
 statements that the log cannot take are dropped, and the log tells how many
 it dropped. The log is off when the option is not given.
 
+#### The statistics of the store
+
+The store holds the state of the primary database in memory and hands it
+out: `store.Store.Stats()` returns a snapshot of the throughput of the
+business, of the log of the slow statements and of the capture of the
+driver.
+
+| Field | Meaning |
+|---|---|
+| `Uptime` | the time since the store was opened |
+| `Writes` | the write transactions the writer dispatched |
+| `Reads` | the queries the business ran on the read pool |
+| `WriteRate` | the write transactions of the window per second |
+| `ReadRate` | the queries of the window per second |
+| `Interval` | the length of the window the rates were measured over |
+| `Batch` | the state of the batch writer |
+| `Driver` | the state of the driver of the primary database |
+| `Slow` | the state of the log of the slow statements |
+
+`Slow` holds the counters of the log of the slow statements: `Count` is the
+number of the statements that took longer than the threshold, `Dropped` is
+the number of the statements that did not reach the log because the queue of
+the log could not take them, and `Max` is the time the slowest statement
+took. A store without the log holds no slow statement.
+
+The rates are sampled lazily: they are recomputed when the window of a
+second is full, and the window stands until then. The store does no work
+when nobody reads the statistics, and the callers that read them see the
+same rate until the window is over. The first window covers the time the
+store has been open.
+
+The snapshot is read only: the store writes no file of its own and it starts
+no server of its own. The caller decides how to show it.
+
 ### The capture loop
 
 ```go
