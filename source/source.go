@@ -122,7 +122,7 @@ type Stats struct {
 	LastAck time.Time
 	// Peers holds the state of every peer the runtime knows.
 	Peers []PeerStat
-	// Connected reports that a peer is on the line.
+	// Connected reports that at least one peer is on the line.
 	Connected bool
 	// Sessions is the number of the sessions the source accepted since it
 	// started.
@@ -358,7 +358,6 @@ func (p *Peer) Stats() Stats {
 
 	st.Driver = p.drv.Stats()
 	st.Spool = p.sp.Stats()
-	st.Connected = p.proto.Connected()
 	st.Sessions = p.proto.Sessions()
 	st.Resyncs = p.proto.Resyncs()
 	st.CapturedSeq = st.Spool.DurableSeq
@@ -369,6 +368,14 @@ func (p *Peer) Stats() Stats {
 		}
 		if !st.Peers[i].LastAck.IsZero() {
 			st.Peers[i].Lag = time.Since(st.Peers[i].LastAck)
+		}
+	}
+	// The runtime is connected when a peer is on the line: the flag and the
+	// peers come from the same snapshot.
+	for _, peer := range st.Peers {
+		if peer.Connected {
+			st.Connected = true
+			break
 		}
 	}
 	// The peers that were released do not hold the chain back: the lag of
@@ -416,21 +423,22 @@ func (p *Peer) peerStats() []PeerStat {
 		st.AppliedSeq = effectiveSeq(a.Epoch, a.Seq, epoch)
 		st.LastAck = a.UpdatedAt
 	}
-	// A peer that is on the line is in the list even when it did not
-	// acknowledge anything yet.
-	connected := make(map[string]bool)
+	// The handshake of a peer and the acknowledgement of the peer are two
+	// steps: a peer that is on the line is in the list before its
+	// acknowledgement is recorded.
 	for _, id := range p.proto.ConnectedPeers() {
-		connected[id] = true
-		if _, ok := states[id]; !ok {
-			states[id] = &PeerStat{ID: id}
+		st, ok := states[id]
+		if !ok {
+			st = &PeerStat{ID: id}
+			states[id] = st
 		}
+		st.Connected = true
 	}
 	out := make([]PeerStat, 0, len(states))
 	for _, st := range states {
 		if p.isReleased(st.ID) {
 			st.Released = true
 		}
-		st.Connected = connected[st.ID]
 		out = append(out, *st)
 	}
 	slices.SortFunc(out, func(a, b PeerStat) int { return cmp.Compare(a.ID, b.ID) })

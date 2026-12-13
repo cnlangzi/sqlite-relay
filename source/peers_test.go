@@ -311,6 +311,9 @@ func TestTheStatsTellThePeersThatAreOnTheLine(t *testing.T) {
 	}) {
 		t.Fatalf("the statistics do not show the peer on the line: %+v", src.Stats().Peers)
 	}
+	if !src.Stats().Connected {
+		t.Errorf("the runtime is not connected while a peer is on the line: %+v", src.Stats().Peers)
+	}
 	before, _ := peerOf(src.Stats(), "peer-1")
 
 	// The peer goes away: it is not on the line any more and it keeps the
@@ -321,6 +324,9 @@ func TestTheStatsTellThePeersThatAreOnTheLine(t *testing.T) {
 		return ok && !peer.Connected
 	}) {
 		t.Fatalf("the statistics still show the peer on the line: %+v", src.Stats().Peers)
+	}
+	if src.Stats().Connected {
+		t.Errorf("the runtime is connected while no peer is on the line: %+v", src.Stats().Peers)
 	}
 	after, _ := peerOf(src.Stats(), "peer-1")
 	if !after.LastAck.Equal(before.LastAck) {

@@ -333,7 +333,7 @@ losses within one generation of the log.
 | `Lag` | the time since the last acknowledgement of the peer that is the most behind among the peers that hold the threshold back |
 | `LastAck` | the time of the last acknowledgement of the peer that is the most behind among the peers that hold the threshold back |
 | `Peers` | the state of every peer: the sequence number it applied, the time of its last acknowledgement, whether it is on the line and whether it was released |
-| `Connected` | a peer is on the line |
+| `Connected` | at least one peer is on the line |
 | `Sessions` | the number of the sessions the source accepted since it started |
 | `Resyncs` | the number of the resyncs the source asked the peers for since it started |
 | `SpoolFull` | the spool reached its limit and the capture stands still |

@@ -347,7 +347,7 @@ Both sides tell whether the peer is on the line and how often they met.
 
 | Method | Meaning |
 |---|---|
-| `Source.Connected` | a session of a peer runs |
+| `Source.Connected` | a peer is on the line |
 | `Source.ConnectedPeers` | the names of the peers that are on the line |
 | `Source.Sessions` | the number of the sessions the source accepted since it started |
 | `Source.Resyncs` | the number of the resyncs the source asked the peers for since it started |

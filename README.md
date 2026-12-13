@@ -422,7 +422,7 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `source.Peer.Stats()` | `SnapshotRequired` | the chain is broken and the peers need a new baseline |
 | `source.Peer.Stats()` | `SnapshotReason` | why the chain is broken |
 | `source.Peer.Stats()` | `Resyncs` | the resyncs the source asked the peers for |
-| `source.Peer.Stats()` | `Connected` | a peer is on the line |
+| `source.Peer.Stats()` | `Connected` | at least one peer is on the line |
 | `source.Peer.Stats()` | `LastError` | the description of the last failure |
 | `backup.Peer.Stats()` | `Attempts` | the connections opened since the backup started |
 | `backup.Peer.Stats()` | `ApplyErrors` | the transactions that could not be applied |
