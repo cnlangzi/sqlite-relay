@@ -90,6 +90,9 @@ type PeerStat struct {
 	Lag time.Duration
 	// LagSeq is the number of the sequence numbers the peer did not apply.
 	LagSeq uint64
+	// Connected reports that the peer is on the line: it has a session
+	// that ran the handshake.
+	Connected bool
 	// Released reports that the peer does not hold the threshold of the
 	// garbage collection back: the source let it go when the spool grew
 	// too large.
@@ -389,8 +392,9 @@ func (p *Peer) Stats() Stats {
 
 // peerStats returns the state of every peer the runtime knows.
 //
-// The peers of the protocol are the ones that are on the line, the peers of
-// the spool are the ones that consumed the chain before the runtime started.
+// The peers of the protocol are the ones that showed up while the runtime
+// runs, the peers of the spool are the ones that consumed the chain before
+// the runtime started.
 func (p *Peer) peerStats() []PeerStat {
 	epoch := p.sp.Epoch()
 	states := map[string]*PeerStat{}
@@ -412,11 +416,21 @@ func (p *Peer) peerStats() []PeerStat {
 		st.AppliedSeq = effectiveSeq(a.Epoch, a.Seq, epoch)
 		st.LastAck = a.UpdatedAt
 	}
+	// A peer that is on the line is in the list even when it did not
+	// acknowledge anything yet.
+	connected := make(map[string]bool)
+	for _, id := range p.proto.ConnectedPeers() {
+		connected[id] = true
+		if _, ok := states[id]; !ok {
+			states[id] = &PeerStat{ID: id}
+		}
+	}
 	out := make([]PeerStat, 0, len(states))
 	for _, st := range states {
 		if p.isReleased(st.ID) {
 			st.Released = true
 		}
+		st.Connected = connected[st.ID]
 		out = append(out, *st)
 	}
 	slices.SortFunc(out, func(a, b PeerStat) int { return cmp.Compare(a.ID, b.ID) })

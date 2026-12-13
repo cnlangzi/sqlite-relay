@@ -332,7 +332,7 @@ losses within one generation of the log.
 | `LagSeq` | the number of the sequence numbers above the threshold of the collection |
 | `Lag` | the time since the last acknowledgement of the peer that is the most behind among the peers that hold the threshold back |
 | `LastAck` | the time of the last acknowledgement of the peer that is the most behind among the peers that hold the threshold back |
-| `Peers` | the state of every peer: the sequence number it applied, the time of its last acknowledgement and whether it was released |
+| `Peers` | the state of every peer: the sequence number it applied, the time of its last acknowledgement, whether it is on the line and whether it was released |
 | `Connected` | a peer is on the line |
 | `Sessions` | the number of the sessions the source accepted since it started |
 | `Resyncs` | the number of the resyncs the source asked the peers for since it started |
@@ -340,6 +340,11 @@ losses within one generation of the log.
 | `SnapshotRequired` | the chain is broken and the peers need a new baseline |
 | `SnapshotReason` | why the chain is broken |
 | `LastError` | the description of the last failure |
+
+Every entry of `Peers` is a `PeerStat`. `PeerStat.Connected` tells that the
+peer is on the line: it has a session that ran the handshake. A peer that
+went away keeps its entry and the acknowledgement it sent last, and the lag
+of the peer keeps growing while it is gone.
 
 ## Benchmarks
 

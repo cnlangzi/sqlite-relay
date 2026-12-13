@@ -417,7 +417,7 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `source.Peer.Stats()` | `PeerSeq` | the highest sequence number every peer acknowledged |
 | `source.Peer.Stats()` | `LagSeq` | the sequence numbers the peers did not acknowledge yet |
 | `source.Peer.Stats()` | `Lag` | the time since the last acknowledgement of the slowest peer that holds the threshold back |
-| `source.Peer.Stats()` | `Peers` | the state of every peer: the sequence number it applied, the time of its last acknowledgement and whether it was released |
+| `source.Peer.Stats()` | `Peers` | the state of every peer: the sequence number it applied, the time of its last acknowledgement, whether it is on the line and whether it was released |
 | `source.Peer.Stats()` | `SpoolFull` | the spool reached its limit and the capture stands still |
 | `source.Peer.Stats()` | `SnapshotRequired` | the chain is broken and the peers need a new baseline |
 | `source.Peer.Stats()` | `SnapshotReason` | why the chain is broken |
@@ -456,6 +456,11 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `store.Store.Stats().Slow` (`store.SlowStats`) | `Count` | the statements that took longer than the threshold |
 | `store.Store.Stats().Slow` (`store.SlowStats`) | `Dropped` | the slow statements the queue of the log could not take |
 | `store.Store.Stats().Slow` (`store.SlowStats`) | `Max` | the time the slowest statement took |
+
+The state of the program comes from two places. `store.Store.Stats()` reports
+the primary database: the throughput of the business, the slow statements and
+the state of the capture. `source.Peer.Stats()` reports the relay: the chain,
+the spool and the state of every peer.
 
 The spool of the primary side grows while a peer is offline: the source
 keeps the segments that peer did not acknowledge. `spool.Config.MaxBytes` is

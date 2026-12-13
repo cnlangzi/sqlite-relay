@@ -178,6 +178,22 @@ func (s *Source) Connected() bool {
 	return len(s.active) > 0
 }
 
+// ConnectedPeers returns the names of the peers that are on the line.
+//
+// The names are sorted and every name is in the list once: a peer that comes
+// back takes the place of the session it had. The list is empty when no peer
+// is on the line.
+func (s *Source) ConnectedPeers() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, 0, len(s.byPeer))
+	for id := range s.byPeer {
+		out = append(out, id)
+	}
+	slices.Sort(out)
+	return out
+}
+
 // Sessions returns the number of the sessions the source accepted.
 //
 // A session that failed the handshake is a session as well: the peer was

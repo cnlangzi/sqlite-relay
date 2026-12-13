@@ -289,6 +289,74 @@ func TestTheRuntimeKeepsTheAcknowledgementsOfThePeersAfterARestart(t *testing.T)
 	}
 }
 
+// TestTheStatsTellThePeersThatAreOnTheLine checks that the statistics of the
+// runtime tell which peers are on the line and that a peer that goes away
+// keeps the acknowledgement it sent last.
+func TestTheStatsTellThePeersThatAreOnTheLine(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+	insert(t, d, "a")
+
+	src, addr := startPeerAt(t, cfg)
+	stop, _ := startTestPeer(t, cfg, "peer-1", &peerSink{limit: math.MaxUint64}, addr)
+
+	// The peer applied the chain and it is on the line.
+	if !waitFor(t, func() bool {
+		st := src.Stats()
+		peer, ok := peerOf(st, "peer-1")
+		return ok && peer.Connected && st.CapturedSeq > 0 && peer.AppliedSeq == st.CapturedSeq
+	}) {
+		t.Fatalf("the statistics do not show the peer on the line: %+v", src.Stats().Peers)
+	}
+	before, _ := peerOf(src.Stats(), "peer-1")
+
+	// The peer goes away: it is not on the line any more and it keeps the
+	// acknowledgement it sent last.
+	stop()
+	if !waitFor(t, func() bool {
+		peer, ok := peerOf(src.Stats(), "peer-1")
+		return ok && !peer.Connected
+	}) {
+		t.Fatalf("the statistics still show the peer on the line: %+v", src.Stats().Peers)
+	}
+	after, _ := peerOf(src.Stats(), "peer-1")
+	if !after.LastAck.Equal(before.LastAck) {
+		t.Errorf("the last acknowledgement of the peer is %v, want %v", after.LastAck, before.LastAck)
+	}
+	if after.Lag <= before.Lag {
+		t.Errorf("the lag of the peer is %v, want more than %v", after.Lag, before.Lag)
+	}
+}
+
+// TestTheStatsShowThePeerThatDidNotAcknowledgeYet checks that a peer that
+// connected shows up in the statistics as soon as its handshake is over, even
+// when it did not acknowledge anything yet.
+func TestTheStatsShowThePeerThatDidNotAcknowledgeYet(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+
+	src, addr := startPeerAt(t, cfg)
+	// The peer tells the source that it applied the first transactions of
+	// the chain. It has none to apply: it does not acknowledge anything.
+	startTestPeer(t, cfg, "peer-1", &peerSink{applied: 7, limit: math.MaxUint64}, addr)
+
+	if !waitFor(t, func() bool {
+		peer, ok := peerOf(src.Stats(), "peer-1")
+		return ok && peer.Connected
+	}) {
+		t.Fatalf("the statistics do not show the peer on the line: %+v", src.Stats().Peers)
+	}
+	peer, _ := peerOf(src.Stats(), "peer-1")
+	if peer.AppliedSeq != 7 {
+		t.Errorf("the peer applied %d transactions, want the 7 of its hello", peer.AppliedSeq)
+	}
+}
+
 // TestTheRuntimeDoesNotCollectTheChainOfTheOldAcknowledgements checks that
 // the acknowledgements of the peers of a chain that was reset say nothing
 // about the segments of the new chain.
