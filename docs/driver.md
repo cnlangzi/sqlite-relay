@@ -104,6 +104,25 @@ rows as soon as it has them.
 The store opens the driver and hands it out: `st.Driver()` is the driver of
 the primary database, the consumer of the relay takes it.
 
+The store logs the statements of the business that are slow when
+`store.WithSlowLog` is set. The threshold is the time a statement has to
+take, and the lines go into the writer the caller gives. A writer that is
+nil writes to the standard error, and a threshold that is not greater than
+zero is a hundred milliseconds.
+
+```go
+st, err := store.Open(ctx,
+    store.WithDSN("file:/var/lib/app/app.db?_journal_mode=WAL"),
+    store.WithReadDSN("file:/var/lib/app/app.db"),
+    store.WithSlowLog(100*time.Millisecond, os.Stderr),
+)
+```
+
+A line holds the pool the statement ran on, what it did, the time it took
+and the statement itself. The business never waits for the log: the
+statements that the log cannot take are dropped, and the log tells how many
+it dropped. The log is off when the option is not given.
+
 ### The capture loop
 
 ```go
