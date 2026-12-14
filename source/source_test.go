@@ -655,7 +655,7 @@ func TestTheStatsReportTheConnectionOfThePeer(t *testing.T) {
 	t.Cleanup(cancel)
 	pcfg := cfg.Protocol
 	pcfg.PeerID = "peer-1"
-	b, err := protocol.NewPeer(pcfg, &testSink{epoch: p.Stats().Spool.Epoch})
+	b, err := protocol.NewPeer(pcfg, &testSink{epoch: chainEpoch(p)})
 	if err != nil {
 		t.Fatalf("NewPeer: %v", err)
 	}
@@ -692,7 +692,7 @@ func TestTheStatsCountTheResyncsOfTheRuntime(t *testing.T) {
 	t.Cleanup(cancel)
 	pcfg := cfg.Protocol
 	pcfg.PeerID = "peer-1"
-	b, err := protocol.NewPeer(pcfg, &testSink{epoch: p.Stats().Spool.Epoch + 1})
+	b, err := protocol.NewPeer(pcfg, &testSink{epoch: chainEpoch(p) + 1})
 	if err != nil {
 		t.Fatalf("NewPeer: %v", err)
 	}

@@ -91,6 +91,12 @@ type Config struct {
 	BackoffMin time.Duration
 	// BackoffMax is the longest delay between two connection attempts.
 	BackoffMax time.Duration
+	// OnPeerConnected is called when a peer proved itself and the source
+	// starts to serve it. The callback runs in the handshake, before the
+	// answer of the handshake is written: the epoch of the answer is the
+	// epoch the callback left behind. The callback returns an error to end
+	// the handshake.
+	OnPeerConnected func(ctx context.Context, peerID string) error
 }
 
 // withDefaults returns the configuration with the defaults filled in.

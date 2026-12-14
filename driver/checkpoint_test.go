@@ -473,7 +473,7 @@ func TestTheReclaimStopsTheReads(t *testing.T) {
 	insert(t, db, "a")
 	ackAll(t, d)
 
-	res, err := d.reclaim(context.Background())
+	res, err := d.reclaim(context.Background(), false)
 	if err != nil {
 		t.Fatalf("reclaim: %v", err)
 	}
@@ -512,7 +512,7 @@ func TestTheReclaimKeepsTheGateOfTheCallerClosed(t *testing.T) {
 	}
 	defer gate.Resume()
 
-	res, err := d.reclaim(context.Background())
+	res, err := d.reclaim(context.Background(), false)
 	if err != nil {
 		t.Fatalf("reclaim: %v", err)
 	}
@@ -581,7 +581,7 @@ func TestTheReclaimGivesTheHoldBackWhenItGivesUp(t *testing.T) {
 	}
 	defer rows.Close()
 
-	res, err := d.reclaim(context.Background())
+	res, err := d.reclaim(context.Background(), false)
 	if err != nil {
 		t.Fatalf("reclaim: %v", err)
 	}

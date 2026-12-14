@@ -50,6 +50,11 @@ func (p *Peer) gcLoop(ctx context.Context) {
 // should. The peer finds the gap when it comes back and it takes a new
 // snapshot.
 func (p *Peer) collect(ctx context.Context) error {
+	// The activation of the capture holds the lock: the collection may not
+	// take the chain of the segments away while the runtime starts it.
+	p.activateMu.Lock()
+	defer p.activateMu.Unlock()
+
 	p.checkBaseline()
 	if err := p.storeAcks(ctx); err != nil {
 		return err
@@ -73,10 +78,43 @@ func (p *Peer) collect(ctx context.Context) error {
 		if !p.sp.Stats().Warn {
 			return nil
 		}
-		if !p.releaseLaggard() {
-			return nil
+		if p.releaseLaggard() {
+			continue
+		}
+		// The spool is too large and no peer is behind another one. The
+		// peers that acknowledged nothing for a while are gone or stuck:
+		// the chain is of no use to them and the space is free again. The
+		// peers find the gap when they come back and they take a new
+		// baseline.
+		if p.peersStuck() {
+			if _, err := p.sp.GC(ctx, p.durableSeq()); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
+// stuckThreshold is the time the peers may not acknowledge anything before
+// the chain is of no use to them.
+//
+// The peers of a runtime that is busy catch up within a round or two. A peer
+// that acknowledges nothing for a while is gone or stuck.
+const stuckThreshold = time.Second
+
+// peersStuck reports that no peer acknowledged anything for a while.
+func (p *Peer) peersStuck() bool {
+	acks := p.proto.PeerAcks()
+	if len(acks) == 0 {
+		return false
+	}
+	oldest := time.Now()
+	for _, a := range acks {
+		if a.UpdatedAt.Before(oldest) {
+			oldest = a.UpdatedAt
 		}
 	}
+	return time.Since(oldest) > stuckThreshold
 }
 
 // neverHadPeer reports that no peer ever connected to the source.
@@ -91,6 +129,10 @@ func (p *Peer) collect(ctx context.Context) error {
 // has no baseline then: it takes a snapshot of the primary database.
 func (p *Peer) neverHadPeer(acks []spool.PeerAck) bool {
 	if len(acks) > 0 {
+		return false
+	}
+	if !p.isIdle() {
+		// The runtime had a peer: the chain of the segments belongs to it.
 		return false
 	}
 	return len(p.proto.PeerAcks()) == 0
@@ -174,29 +216,41 @@ func (p *Peer) storeAcks(ctx context.Context) error {
 //
 // The threshold never names a sequence number that no peer acknowledged: the
 // segments at the end of the chain are needed by the peers that are on the
-// line.
+// line. Every peer that is released is an exception: the chain belongs to
+// nobody then and the end of the chain may be collected.
 func (p *Peer) gcThreshold(acks []spool.PeerAck) uint64 {
 	epoch := p.sp.Epoch()
 	min := uint64(math.MaxUint64)
-	max := uint64(0)
 	for _, a := range acks {
-		seq := effectiveSeq(a.Epoch, a.Seq, epoch)
-		if seq > max {
-			max = seq
-		}
 		if p.isReleased(a.ID) {
 			continue
 		}
-		if seq < min {
+		if seq := effectiveSeq(a.Epoch, a.Seq, epoch); seq < min {
 			min = seq
 		}
 	}
 	if min == math.MaxUint64 {
-		// Every peer was released: the threshold is the sequence number the
-		// peers of the chain confirmed last.
-		return max
+		if len(acks) == 0 {
+			// No peer acknowledged anything yet: the segments of the chain
+			// are the data the peers that connect need.
+			return 0
+		}
+		// Every peer was released: the threshold is the end of the chain.
+		// The segments of the chain are of no use to the peers any more,
+		// a peer that comes back finds the gap and takes a new baseline.
+		return p.durableSeq()
 	}
 	return min
+}
+
+// durableSeq returns the sequence number of the last transaction that is
+// durable in the spool.
+func (p *Peer) durableSeq() uint64 {
+	ack, err := p.sp.Durable()
+	if err != nil {
+		return 0
+	}
+	return ack.Seq
 }
 
 // effectiveSeq returns the sequence number a peer acknowledged.
@@ -214,18 +268,18 @@ func effectiveSeq(ackEpoch, ackSeq, epoch uint64) uint64 {
 //
 // The peer does not hold the threshold back any more: the segments it did
 // not apply may be collected. The report tells whether a peer was released.
+//
+// A peer that is not behind any other peer does not hold the threshold back:
+// it is not released.
 func (p *Peer) releaseLaggard() bool {
-	acks, err := p.sp.PeerAcks()
-	if err != nil {
-		return false
-	}
+	acks := p.proto.PeerAcks()
 	epoch := p.sp.Epoch()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	max := uint64(0)
+	ref := uint64(0)
 	for _, a := range acks {
-		if seq := effectiveSeq(a.Epoch, a.Seq, epoch); seq > max {
-			max = seq
+		if seq := effectiveSeq(a.Epoch, a.Seq, epoch); seq > ref {
+			ref = seq
 		}
 	}
 	var laggard string
@@ -235,9 +289,7 @@ func (p *Peer) releaseLaggard() bool {
 			continue
 		}
 		seq := effectiveSeq(a.Epoch, a.Seq, epoch)
-		// A peer that is not behind any other peer does not hold the
-		// threshold back: it is not released.
-		if seq >= max {
+		if seq >= ref {
 			continue
 		}
 		if seq < lag {

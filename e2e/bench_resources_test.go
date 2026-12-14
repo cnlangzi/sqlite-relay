@@ -106,5 +106,5 @@ func usageDelta(before, after syscall.Rusage) usage {
 
 // timevalNanos returns the time a timeval holds in nanoseconds.
 func timevalNanos(t syscall.Timeval) int64 {
-	return t.Sec*1e9 + t.Usec*1000
+	return t.Sec*1e9 + int64(t.Usec)*1000
 }

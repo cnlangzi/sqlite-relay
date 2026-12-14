@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -94,11 +95,43 @@ func chainConfig(t *testing.T, dir string) Config {
 	return cfg
 }
 
-// startPeer opens the runtime and lets it serve the listener.
+// startPeer opens the runtime, lets it serve the listener and connects a peer
+// that follows the chain.
+//
+// A runtime that never had a peer captures nothing: the peer starts the
+// capture. The activation of the capture raises the epoch of the chain, so
+// the peer belongs to the generation that follows it.
 func startPeer(t *testing.T, cfg Config) *Peer {
+	t.Helper()
+	p, addr := startPeerAt(t, cfg)
+	startTestPeer(t, cfg, "peer-1", &peerSink{limit: math.MaxUint64, epoch: chainEpoch(p)}, addr)
+	// The peer starts the capture: the writes that follow are captured.
+	if !waitFor(t, func() bool { return !p.Stats().Idle }) {
+		t.Fatal("the peer did not start the capture")
+	}
+	return p
+}
+
+// startRuntime opens the runtime and lets it serve the listener.
+//
+// The runtime stays idle: no peer connects and the runtime captures nothing.
+func startRuntime(t *testing.T, cfg Config) *Peer {
 	t.Helper()
 	p, _ := startPeerAt(t, cfg)
 	return p
+}
+
+// chainEpoch returns the epoch of the chain a peer of the runtime belongs to.
+//
+// A runtime that never had a peer raises the epoch of the chain when the
+// first peer connects: the peer belongs to the generation that follows the
+// activation.
+func chainEpoch(p *Peer) uint64 {
+	st := p.Stats()
+	if st.Idle {
+		return st.Spool.Epoch + 1
+	}
+	return st.Spool.Epoch
 }
 
 // startPeerAt opens the runtime, lets it serve the listener and returns the

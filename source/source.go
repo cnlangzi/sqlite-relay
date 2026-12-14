@@ -147,6 +147,10 @@ type Stats struct {
 	// SpoolFull reports that the spool reached its limit and that the
 	// capture stands still.
 	SpoolFull bool
+	// Idle reports that the runtime never had a peer and that it captures
+	// nothing. The primary database is on its own: the runtime waits for a
+	// peer instead of holding the write-ahead log of the primary database.
+	Idle bool
 	// SnapshotRequired reports that the chain is broken and that the peers
 	// need a new baseline.
 	SnapshotRequired bool
@@ -178,6 +182,10 @@ type Peer struct {
 	// roundEnd is closed when the capture round that is running ends. It is
 	// nil while no round is running.
 	roundEnd chan struct{}
+
+	// activateMu serializes the activation of the capture. Two peers may
+	// connect at the same time: only the first one activates the runtime.
+	activateMu sync.Mutex
 
 	// mu guards the state below.
 	mu sync.Mutex
@@ -212,6 +220,9 @@ type Peer struct {
 	// continuityChecked reports that the continuity of the chain was
 	// decided.
 	continuityChecked bool
+	// idle reports that the runtime never had a peer and that it captures
+	// nothing.
+	idle bool
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -286,6 +297,9 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 	}
 	p.prod = prod
 
+	// The runtime tells the protocol when a peer connects: the capture
+	// starts when the first peer asks for a baseline.
+	cfg.Protocol.OnPeerConnected = p.onPeerConnected
 	src, err := protocol.NewSourceWithSnapshot(cfg.Protocol, protocol.NewSpoolSource(sp), prod)
 	if err != nil {
 		_ = sp.Close()
@@ -311,8 +325,22 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 	}
 	// The threshold of the garbage collection starts at the sequence number
 	// the peers acknowledged before the runtime started.
-	if acks, err := p.sp.PeerAcks(); err == nil {
-		p.threshold = p.gcThreshold(acks)
+	acks, err := p.sp.PeerAcks()
+	if err != nil {
+		_ = sp.Close()
+		return nil, err
+	}
+	p.threshold = p.gcThreshold(acks)
+
+	// The runtime is idle when no peer ever connected and when nothing was
+	// captured yet. The acknowledgements of the peers and the durable
+	// acknowledgement of the spool are on the disk: a restart does not
+	// forget that the runtime had a peer.
+	p.idle = len(acks) == 0 && ack.Seq == 0
+	if p.idle {
+		// The driver gives the space of the write-ahead log back on its
+		// own: nobody acknowledges the capture while the runtime is idle.
+		p.drv.SetIdle(true)
 	}
 
 	p.ctx, p.cancel = context.WithCancel(ctx)
@@ -364,6 +392,7 @@ func (p *Peer) Stats() Stats {
 		SpoolFull:        p.spoolFull,
 		SnapshotRequired: p.snapshotRequired,
 		SnapshotReason:   p.snapshotReason,
+		Idle:             p.idle,
 	}
 	if p.lastErr != nil {
 		st.LastError = p.lastErr.Error()
@@ -537,9 +566,12 @@ func (p *Peer) finishChain(ctx context.Context) error {
 		return err
 	}
 	// The capture stands still: the transactions that were committed after
-	// the last round are not in the chain yet.
-	if err := p.captureTheRest(ctx); err != nil {
-		return err
+	// the last round are not in the chain yet. A runtime that is idle
+	// captured nothing: there is nothing to capture.
+	if !p.isIdle() {
+		if err := p.captureTheRest(ctx); err != nil {
+			return err
+		}
 	}
 	if err := p.sp.Flush(ctx); err != nil {
 		return err
@@ -649,6 +681,79 @@ func (p *Peer) resumeCapture(ch chan struct{}) {
 	}
 	close(ch)
 	p.resumed = nil
+}
+
+// onPeerConnected starts the capture when the first peer connects.
+//
+// The runtime is idle until a peer proves itself. The peer asks for a
+// baseline right away, so the capture has to run before the snapshot is
+// taken: the chain of the segments starts at the baseline of the peer.
+//
+// The order is fixed:
+//
+//  1. The capture is suspended and the round that is running ends. A round
+//     that is half way through the switch may not write into the spool.
+//  2. The driver is told that the consumer acknowledges the capture again.
+//  3. The chain of the segments starts over: the epoch is raised and the
+//     segments of the old chain are gone.
+//  4. The chain starts with the transactions that the log holds now.
+//  5. The capture continues.
+//
+// The epoch is raised before the handshake is answered, so that the peer
+// that connects gets the epoch of the new chain and does not need a resync
+// of its own.
+func (p *Peer) onPeerConnected(ctx context.Context, peerID string) error {
+	p.activateMu.Lock()
+	defer p.activateMu.Unlock()
+
+	if !p.isIdle() {
+		// The capture runs already: the peer joins the chain that is there.
+		return nil
+	}
+
+	// The capture stands still: a round that is running may not be half
+	// way through the switch.
+	resume, err := p.Suspend(ctx)
+	if err != nil {
+		return err
+	}
+	defer resume()
+
+	p.drv.SetIdle(false)
+	if err := p.sp.Reset(ctx); err != nil {
+		return err
+	}
+	// The marker describes a chain that is gone.
+	if err := removeMarker(p.markerPath()); err != nil {
+		return err
+	}
+
+	p.mu.Lock()
+	p.idle = false
+	p.threshold = 0
+	p.ackSeq = map[string]uint64{}
+	p.released = map[string]releasedPeer{}
+	// The position the runtime continued from belongs to the chain that is
+	// gone.
+	p.resumeSet = false
+	p.continuityChecked = false
+	p.mu.Unlock()
+
+	// The chain starts with the transactions that the log holds now. The
+	// capture of the round below is not left to the loop: the log of the
+	// driver does not write the frames back any more, so the generation of
+	// the log stays the one the chain starts in.
+	if err := p.round(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+// isIdle reports whether the runtime captures nothing.
+func (p *Peer) isIdle() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.idle
 }
 
 // setError remembers the error of the last failure.

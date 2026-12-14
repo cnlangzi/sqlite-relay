@@ -184,8 +184,8 @@ There are two acknowledgements:
 
 A peer acknowledgement that goes back costs a repeated transmission and
 nothing else. The source side does not remove a segment that no peer
-acknowledged, unless no peer ever connected: a chain that no peer holds is
-of no use to anyone.
+acknowledged: a chain that no peer holds is of no use to anyone, but the
+peers that come back need it to catch up with.
 
 ## The recovery
 
@@ -255,6 +255,9 @@ and the durable capture acknowledgement stay: a segment that was not
 published holds no increment that is durable, and the acknowledgement says
 that the increments are in the spool.
 
+A source that never had a peer does not capture at all: the chain of the
+segments stays empty and the collection has nothing to remove.
+
 A peer that is paused or that lost the network stops its acknowledgement. The
 segments that are not acknowledged stay on the disk and the spool runs into
 its limit. That is the price of not losing an increment. When the spool holds
@@ -280,15 +283,17 @@ them and the primary database holds the ones that no peer applied.
 
 ## The capacity and the monitoring
 
-`MaxBytes` is the limit of the spool. An append that would push the spool
-past the limit fails with `ErrSpoolFull` and the transaction is not written.
-The durable capture acknowledgement does not move, so the write-ahead log of
-the primary keeps the increments and the driver holds it back. A spool
-without a limit does not stop the primary on its own: a hidden limit would
-stop the write-ahead log of the primary without anybody noticing.
+`MaxBytes` is the limit of the spool, one gigabyte by default. An append
+that would push the spool past the limit fails with `ErrSpoolFull` and the
+transaction is not written. The durable capture acknowledgement does not move,
+so the write-ahead log of the primary keeps the increments and the driver
+holds it back. A value that is not greater than zero is the default: the
+spool always has a limit, a hidden limit would stop the write-ahead log of
+the primary without anybody noticing.
 
-`WarnBytes` is the size the spool warns about. The warning is a bit in
-`Stats`, the writes go on.
+`WarnBytes` is the size the spool warns about, 512 megabytes by default. The
+warning is a bit in `Stats`, the writes go on. A value that is not greater
+than zero is the default.
 
 `SegmentMaxBytes` is the size of a segment. An append that does not fit into
 the segment that is open fails with `ErrSegmentFull` and the transaction is
@@ -300,8 +305,8 @@ queue.
 `Stats` reports the mode, the epoch, the number of the published segments,
 the number of bytes on the disk, the durable sequence number, the peer
 acknowledgement, the number and the size of the segments that no peer
-acknowledged, the age of the oldest of them, the warning, the bytes that are
-left on the file system and whether the chain is broken.
+acknowledged, the age of the oldest of them, the warning, the two thresholds,
+the bytes that are left on the file system and whether the chain is broken.
 
 `Pending` reports the segments that wait for the barrier, their size, the
 size of the segment that is open and the age of the oldest one. It also

@@ -46,6 +46,10 @@ type config struct {
 	// ReclaimBytes is the size of the WAL above which the driver tries to
 	// give the WAL space back to SQLite.
 	ReclaimBytes int64
+	// WALLimitBytes is the size of the WAL above which the driver gives
+	// the WAL space back to SQLite without waiting for the capture
+	// position to be acknowledged.
+	WALLimitBytes int64
 	// ReclaimInterval is the shortest interval between two reclaim attempts.
 	ReclaimInterval time.Duration
 	// ReclaimTimeout bounds how long a reclaim waits for the capture
@@ -72,6 +76,7 @@ const (
 	defaultBusyTimeout     = 5 * time.Second
 	defaultScanInterval    = time.Second
 	defaultReclaimBytes    = 64 << 20
+	defaultWALLimitBytes   = 1 << 30
 	defaultReclaimInterval = 5 * time.Minute
 	defaultReclaimTimeout  = 5 * time.Second
 	defaultSnapshotRetries = 3
@@ -87,6 +92,9 @@ func (c config) withDefaults() config {
 	}
 	if c.ReclaimBytes <= 0 {
 		c.ReclaimBytes = defaultReclaimBytes
+	}
+	if c.WALLimitBytes <= 0 {
+		c.WALLimitBytes = defaultWALLimitBytes
 	}
 	if c.ReclaimInterval <= 0 {
 		c.ReclaimInterval = defaultReclaimInterval
@@ -136,6 +144,19 @@ func WithScanInterval(d time.Duration) Option {
 func WithReclaimBytes(n int64) Option {
 	return func(c *config) {
 		c.ReclaimBytes = n
+	}
+}
+
+// WithWALLimitBytes sets the size of the write-ahead log above which the
+// driver gives the WAL space back to SQLite without waiting for the capture
+// position to be acknowledged.
+//
+// The limit counts the frames of the log that are not in the database file
+// yet. A value that is not greater than zero is the default of the driver:
+// one gigabyte.
+func WithWALLimitBytes(n int64) Option {
+	return func(c *config) {
+		c.WALLimitBytes = n
 	}
 }
 
@@ -257,6 +278,11 @@ type Driver struct {
 	walHighWater  int64
 	lastReclaim   time.Time
 	commitFrames  uint64
+	// idle reports that no consumer acknowledges the capture.
+	idle bool
+	// nextForce is the time the next forced reclaim may run. It is set
+	// when a forced reclaim did not bring the log below its limit.
+	nextForce time.Time
 	// changeCounter is the change counter of the primary database.
 	changeCounter uint32
 	// changeCounterSet reports that the change counter is known.
@@ -401,9 +427,15 @@ func (d *Driver) Events() <-chan Notification {
 //
 // The scan advances the capture cursor of the driver. Every change of the
 // batch is a whole transaction.
+//
+// A driver that is idle captures nothing: the frames of the log are of no use
+// to anybody until a consumer acknowledges the capture.
 func (d *Driver) Scan(ctx context.Context) (Batch, error) {
 	if err := d.fatal(); err != nil {
 		return Batch{}, err
+	}
+	if d.idleMode() {
+		return Batch{}, nil
 	}
 	return d.capture(ctx)
 }
@@ -465,6 +497,54 @@ func (d *Driver) CaptureAck(_ context.Context, pos Position) error {
 	d.ack = pos
 	d.ackSet = true
 	return nil
+}
+
+// SetIdle tells the driver that no consumer acknowledges the capture.
+//
+// While the driver is idle it reclaims the write-ahead log on its own: the
+// checkpoints do not wait for the acknowledgement, the reclaim does not wait
+// for it and the capture cursor is not armed. SetIdle(false) puts the
+// acknowledgement back in front of the checkpoints and arms the cursor: the
+// next scan starts at the beginning of the current generation of the log.
+//
+// The frames that the log holds while the driver is idle are not captured.
+// A peer that asks for a baseline gets a snapshot of the database, the chain
+// starts over at that baseline.
+func (d *Driver) SetIdle(idle bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.idle == idle {
+		return
+	}
+	d.idle = idle
+	// The cursor of the capture does not exist while the driver is idle:
+	// the frames of the log are not captured and a reset of the log is
+	// absorbed silently.
+	d.cursor = Position{}
+	d.cursorSet = false
+	d.walBoundary = 0
+	d.startFrames = 0
+	d.commitFrames = 0
+	d.clearAck()
+	if idle {
+		return
+	}
+	// The capture starts at the beginning of the current generation of the
+	// log. A log that does not exist yet has no generation: the cursor
+	// stays unset and the first scan takes the generation it sees.
+	hdr, err := wal.ReadHeader(d.walPath)
+	if err != nil {
+		return
+	}
+	d.cursor = Position{Salt1: hdr.Salt1, Salt2: hdr.Salt2, WALOffset: walOffset(0, d.pageSize)}
+	d.cursorSet = true
+}
+
+// idleMode reports whether the driver is idle.
+func (d *Driver) idleMode() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.idle
 }
 
 // Checkpoint runs a passive checkpoint of the primary database.
@@ -1045,6 +1125,11 @@ func (d *Driver) loop() {
 // reclaim gives the WAL space back to SQLite.
 func (d *Driver) tick() {
 	ctx := d.ctx
+	// The log is bounded even when the driver is fatal: the frames of the
+	// log are written back into the database file and the database has to
+	// stay writable. A fatal driver does not trust the increments it
+	// captured, it does not stop the database from taking the space back.
+	d.maybeForceReclaim(ctx)
 	if err := d.fatal(); err != nil {
 		return
 	}
@@ -1056,7 +1141,7 @@ func (d *Driver) tick() {
 	}
 	if log, _, err := d.walFrames(ctx); err == nil && log >= 0 {
 		d.noteBoundary(log)
-		if uint64(log) > d.cursorPosition().Frame {
+		if !d.idleMode() && uint64(log) > d.cursorPosition().Frame {
 			d.notify(Notification{DBName: "main", Frames: log})
 		}
 	}
@@ -1067,7 +1152,14 @@ func (d *Driver) tick() {
 }
 
 // maybeReclaim gives the WAL space back when it grew too much.
+//
+// The reclaim waits for the capture position to be acknowledged. A driver
+// that is idle does not reclaim: nobody acknowledges the capture and the
+// checkpoint of the idle mode writes the frames back on its own.
 func (d *Driver) maybeReclaim(ctx context.Context) {
+	if d.idleMode() {
+		return
+	}
 	info, err := os.Stat(d.walPath)
 	if err != nil {
 		return
@@ -1078,7 +1170,59 @@ func (d *Driver) maybeReclaim(ctx context.Context) {
 	if info.Size() < d.cfg.ReclaimBytes && time.Since(last) < d.cfg.ReclaimInterval {
 		return
 	}
-	res, err := d.reclaim(ctx)
+	res, err := d.reclaim(ctx, false)
+	d.noteReclaim(res, err)
+}
+
+// maybeForceReclaim gives the WAL space back when it grew over its limit.
+//
+// The reclaim does not wait for the capture position to be acknowledged: the
+// frames that the consumer did not acknowledge are lost and the peers need a
+// new baseline. The primary database comes first.
+//
+// A reclaim that did not bring the log below its limit is not repeated
+// before the reclaim interval has passed: the business writers are not
+// blocked over and over again.
+func (d *Driver) maybeForceReclaim(ctx context.Context) {
+	size, err := d.walBytes(ctx)
+	if err != nil {
+		return
+	}
+	if size <= d.cfg.WALLimitBytes {
+		d.mu.Lock()
+		d.nextForce = time.Time{}
+		d.mu.Unlock()
+		return
+	}
+	d.mu.Lock()
+	next := d.nextForce
+	d.mu.Unlock()
+	if !next.IsZero() && time.Now().Before(next) {
+		return
+	}
+	res, err := d.reclaim(ctx, true)
+	d.noteReclaim(res, err)
+
+	after, aerr := d.walBytes(ctx)
+	if aerr != nil {
+		return
+	}
+	if after <= d.cfg.WALLimitBytes {
+		d.mu.Lock()
+		d.nextForce = time.Time{}
+		d.mu.Unlock()
+		return
+	}
+	// The log did not come back below its limit: a reader holds it. The
+	// next attempt waits for the reclaim interval.
+	d.mu.Lock()
+	d.nextForce = time.Now().Add(d.cfg.ReclaimInterval)
+	d.mu.Unlock()
+	d.recordError(fmt.Errorf("driver: the write-ahead log holds %d bytes, the limit is %d bytes and the reclaim did not free the space", after, d.cfg.WALLimitBytes))
+}
+
+// noteReclaim remembers the outcome of a reclaim.
+func (d *Driver) noteReclaim(res reclaimResult, err error) {
 	d.mu.Lock()
 	d.lastReclaim = time.Now()
 	d.reclaimStats = ReclaimStats{

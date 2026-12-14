@@ -167,6 +167,15 @@ func WithReclaimBytes(n int64) Option {
 	}
 }
 
+// WithWALLimitBytes sets the size of the write-ahead log above which the
+// driver gives the WAL space back to SQLite without waiting for the capture
+// position to be acknowledged.
+func WithWALLimitBytes(n int64) Option {
+	return func(c *config) {
+		c.driver = append(c.driver, driver.WithWALLimitBytes(n))
+	}
+}
+
 // WithReclaimInterval sets the shortest interval between two reclaim
 // attempts.
 func WithReclaimInterval(d time.Duration) Option {
