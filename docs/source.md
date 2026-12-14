@@ -70,6 +70,7 @@ p, err := source.Open(ctx, cfg)
 | `SnapshotDir` | the directory the snapshots are written into |
 | `ScanInterval` | the interval of the periodic scan, one second by default |
 | `GCInterval` | the interval of the poll of the acknowledgements of the peers, five seconds by default |
+| `WALMaxBytes` | the size the write-ahead log may grow to before the runtime gives the chain of the segments up, no limit by default |
 
 The application opens the driver and it closes it. The runtime opens the
 spool and it closes the spool: the name of the database of the spool is taken
@@ -125,6 +126,10 @@ of the log stay in the log.
 A runtime that never had a peer collects the segments of the spool: the space
 is free again and the backlog is written into the spool. The write-ahead log
 of the primary database does not wait for a peer that does not exist.
+
+The frames of the log stay in the log while the spool is full and the log
+grows. The runtime gives the chain of the segments up when the log grows past
+`WALMaxBytes`, see [the chain that is given up](#the-chain-that-is-given-up).
 
 The capacity and the age of the backlog are reported by the statistics of the
 runtime.
@@ -267,6 +272,40 @@ A log that was reset while the runtime was down breaks the chain as well: the
 runtime judges the chain when it starts, see
 [the restart and the continuity](#the-restart-and-the-continuity).
 
+### The chain that is given up
+
+The runtime gives the chain of the segments up when the write-ahead log of the
+primary database grows past `WALMaxBytes` while the capture stands still.
+
+The capture stands still when the spool is full: the runtime does not hand a
+capture acknowledgement to the driver and the frames of the log stay in the
+log. A peer that went away holds the segments of the spool back and the log
+of the primary database grows without bound. The runtime writes the log back
+into the primary database and starts a new chain:
+
+1. The spool is reset. The segments are gone, the epoch is raised and the
+   sequence numbers start over.
+2. The driver writes the whole log back into the database file and shrinks
+   the log. The driver forgets the acknowledged position, the capture
+   continues in the new generation of the log.
+3. The runtime reports that the peers need a new baseline.
+
+Both conditions are needed: the capture has to stand still and the log has to
+be bigger than the limit. A capture that moves gives the space of the log back
+by itself: a big transaction or a bulk import does not break the chain. A log
+that is big while the capture stands still does: the runtime does not wait for
+a peer that is gone.
+
+The peers need a new baseline when the chain is given up. The chain is shared
+by all of them and the epoch is raised, so every peer takes a snapshot of the
+primary database again. A peer that is on the line when the chain is given up
+sees its session end and connects again.
+
+The two limits bound the volume the disk may hold: the limit of the spool
+holds the increments the peers did not acknowledge and the limit of the log
+holds the frames the capture did not acknowledge. The looser the limits, the
+rarer the chain is given up and the longer the peers wait for their baseline.
+
 ## Persistence and the fault models
 
 The chain of the segments lives in the spool. The segments are the truth of
@@ -340,6 +379,7 @@ losses within one generation of the log.
 | `SpoolFull` | the spool reached its limit and the capture stands still |
 | `SnapshotRequired` | the chain is broken and the peers need a new baseline |
 | `SnapshotReason` | why the chain is broken |
+| `Abandons` | the number of the chains the runtime gave up |
 | `LastError` | the description of the last failure |
 
 Every entry of `Peers` is a `PeerStat`. `PeerStat.Connected` tells that the

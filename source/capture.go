@@ -374,11 +374,7 @@ func (p *Peer) setPending(txs []spool.Tx, full bool) {
 // it. Taking the snapshot moves the capture cursor of the driver to the
 // boundary of the snapshot, the capture continues after it.
 func (p *Peer) recoverChain(ctx context.Context, cause error) error {
-	if err := p.sp.Reset(ctx); err != nil {
-		return err
-	}
-	// The marker describes a chain that is gone.
-	if err := removeMarker(p.markerPath()); err != nil {
+	if err := p.resetChain(ctx); err != nil {
 		return err
 	}
 	_, r, err := p.prod.Snapshot(ctx)
@@ -395,8 +391,27 @@ func (p *Peer) recoverChain(ctx context.Context, cause error) error {
 	}
 
 	p.mu.Lock()
-	p.snapshotRequired = true
 	p.snapshotReason = cause.Error()
+	p.mu.Unlock()
+	return nil
+}
+
+// resetChain empties the chain of the segments.
+//
+// The segments are gone, the epoch is raised and the sequence numbers start
+// over. The acknowledgements of the peers belong to the chain that is gone
+// and the state of the runtime that belongs to it is cleared.
+func (p *Peer) resetChain(ctx context.Context) error {
+	if err := p.sp.Reset(ctx); err != nil {
+		return err
+	}
+	// The marker describes a chain that is gone.
+	if err := removeMarker(p.markerPath()); err != nil {
+		return err
+	}
+
+	p.mu.Lock()
+	p.snapshotRequired = true
 	// The acknowledgements of the peers belong to the chain that is gone.
 	p.threshold = 0
 	p.ackSeq = map[string]uint64{}
@@ -407,4 +422,63 @@ func (p *Peer) recoverChain(ctx context.Context, cause error) error {
 	p.continuityChecked = false
 	p.mu.Unlock()
 	return nil
+}
+
+// abandonChain gives up the chain of the segments.
+//
+// The chain is gone: the spool is reset, the epoch is raised and the sequence
+// numbers start over. The write-ahead log is written back into the primary
+// database, so that the log does not grow without bound. The peers need a new
+// baseline: they find the gap when they come back and they take a snapshot of
+// the primary database.
+func (p *Peer) abandonChain(ctx context.Context, reason string) error {
+	// The capture stands still: no increment enters the spool while the
+	// chain is reset and the log is written back.
+	resume, err := p.Suspend(ctx)
+	if err != nil {
+		return err
+	}
+	defer resume()
+
+	if err := p.resetChain(ctx); err != nil {
+		return err
+	}
+	// The log is written back into the primary database. The failure is not
+	// fatal: the chain is gone and the collection tries again later.
+	abandonErr := p.drv.Abandon(ctx)
+
+	// The transactions that did not fit into the spool belong to the chain
+	// that is gone.
+	p.setPending(nil, false)
+
+	p.mu.Lock()
+	p.abandons++
+	p.snapshotRequired = true
+	p.snapshotReason = reason
+	p.mu.Unlock()
+	return abandonErr
+}
+
+// abandonIfTooLarge gives the chain of the segments up when the write-ahead
+// log grew past its limit while the capture stood still.
+//
+// The capture stands still when the spool is full: the frames of the log stay
+// in the log and the log grows without bound. A capture that moves gives the
+// space of the log back by itself, a big transaction does not break the chain.
+func (p *Peer) abandonIfTooLarge(ctx context.Context) error {
+	if p.cfg.WALMaxBytes <= 0 {
+		return nil
+	}
+	p.mu.Lock()
+	full := p.spoolFull
+	p.mu.Unlock()
+	if !full {
+		return nil
+	}
+	walBytes := p.drv.Stats().WALBytes
+	if walBytes <= p.cfg.WALMaxBytes {
+		return nil
+	}
+	reason := fmt.Sprintf("the write-ahead log holds %d bytes, the limit is %d bytes", walBytes, p.cfg.WALMaxBytes)
+	return p.abandonChain(ctx, reason)
 }

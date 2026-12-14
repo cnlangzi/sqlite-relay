@@ -32,6 +32,15 @@ func (p *Peer) gcLoop(ctx context.Context) {
 				return
 			}
 			p.setError(err)
+			continue
+		}
+		// The chain of the segments is given up when the log of the primary
+		// database grew past its limit and the capture stands still.
+		if err := p.abandonIfTooLarge(ctx); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			p.setError(err)
 		}
 	}
 }

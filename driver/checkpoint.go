@@ -344,6 +344,97 @@ func (d *Driver) reclaim(ctx context.Context) (reclaimResult, error) {
 	return res, nil
 }
 
+// Abandon writes the whole write-ahead log back into the database file and
+// starts a new generation of the log.
+//
+// The consumer gave up on the increments of the log: they are in the database
+// file now and the chain of the segments starts over. The driver forgets the
+// acknowledged position: the capture continues in the new generation of the
+// log.
+//
+// The frames of the log are written back without an acknowledgement: the
+// consumer is the one that gives them up. The driver does not report them as
+// lost, the consumer knows that the chain of the segments is gone.
+//
+// The reclaim waits for the consumer to acknowledge the frames of the log
+// before it holds the business. The abandon does not wait: the consumer is
+// the one that gives the frames up.
+func (d *Driver) Abandon(ctx context.Context) error {
+	if err := d.fatal(); err != nil {
+		return err
+	}
+
+	d.ckptMu.Lock()
+	defer d.ckptMu.Unlock()
+	if d.ckptPaused {
+		return errors.New("driver: the checkpoint manager is paused")
+	}
+
+	start := time.Now()
+
+	// The business is held and the write lock is taken: the frame count of
+	// the log is frozen while the log is written back.
+	release, err := d.holdBusiness(ctx)
+	if err != nil {
+		return fmt.Errorf("driver: hold the business: %w", err)
+	}
+	defer release()
+
+	if _, err := d.sealConn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return fmt.Errorf("driver: seal: %w", err)
+	}
+	sealed := true
+	defer func() {
+		if sealed {
+			_, _ = d.sealConn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+		}
+	}()
+
+	// The pin holds the checkpoint back.
+	d.releasePin()
+
+	st, err := d.checkpoint(ctx, "PASSIVE")
+	if err != nil {
+		return err
+	}
+
+	// The write lock is given back: SQLite does not let a truncate run while
+	// it is held.
+	if _, err := d.sealConn.ExecContext(ctx, "ROLLBACK"); err != nil {
+		return fmt.Errorf("driver: unseal: %w", err)
+	}
+	sealed = false
+
+	res := reclaimResult{Done: !st.Busy, Stall: time.Since(start), Frames: st.Checkpointed}
+	if st.Busy {
+		res.Reason = "the checkpoint could not write the whole WAL back"
+	}
+
+	// The log is shrunk. A reader that holds the log keeps the file: the
+	// frames are in the database file and the space of the log is reused.
+	truncated, err := d.shrink(ctx)
+	res.Truncated = truncated
+	if err != nil && res.Done {
+		res.Reason = err.Error()
+	}
+	d.setReclaimStats(res)
+
+	// The consumer gave the frames of the log up: the capture continues in
+	// the new generation of the log and the acknowledged position is
+	// forgotten.
+	d.mu.Lock()
+	d.clearAck()
+	d.walBoundary = 0
+	d.commitFrames = 0
+	d.startFrames = 0
+	d.mu.Unlock()
+
+	if !res.Done {
+		return fmt.Errorf("driver: the WAL was not written back: %s", res.Reason)
+	}
+	return nil
+}
+
 // stallBudget is the time the business writers may be held back by a
 // reclaim.
 //
@@ -428,6 +519,14 @@ func (d *Driver) truncate(ctx context.Context, acknowledged uint64) (bool, error
 	if uint64(log) > acknowledged {
 		return false, fmt.Errorf("driver: the WAL holds %d frames but only %d are acknowledged", log, acknowledged)
 	}
+	return d.shrink(ctx)
+}
+
+// shrink shrinks the WAL file.
+//
+// The read pin has to be released before, because truncating waits for the
+// readers of the WAL.
+func (d *Driver) shrink(ctx context.Context) (bool, error) {
 	d.releasePin()
 
 	st, err := d.checkpoint(ctx, "TRUNCATE")

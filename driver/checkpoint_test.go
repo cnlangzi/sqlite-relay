@@ -279,6 +279,60 @@ func TestTruncateStartsANewGeneration(t *testing.T) {
 	}
 }
 
+// TestAbandonWritesTheLogBackIntoTheDatabaseFile checks that the abandon
+// writes the whole log back into the database file, that the log holds no
+// frame afterwards and that the capture continues in the new generation of
+// the log.
+func TestAbandonWritesTheLogBackIntoTheDatabaseFile(t *testing.T) {
+	d, db, path := newTestDriver(t,
+		WithScanInterval(10*time.Millisecond),
+		// The reclaim must not interfere with the measurement.
+		WithReclaimBytes(1<<30),
+		WithReclaimInterval(time.Hour),
+	)
+	createTable(t, db)
+	insert(t, db, "a")
+	insert(t, db, "b")
+	// The transactions are captured but not acknowledged: the abandon gives
+	// them up.
+	scanAll(t, d)
+	before := d.cursorPosition()
+
+	if err := d.Abandon(context.Background()); err != nil {
+		t.Fatalf("Abandon: %v", err)
+	}
+
+	// The rows are in the database file: a copy of the file holds them.
+	copied := filepath.Join(t.TempDir(), "copy.db")
+	if err := copyFile(path, copied); err != nil {
+		t.Fatalf("copy the database: %v", err)
+	}
+	if rows := readRows(t, copied); len(rows) != 2 {
+		t.Fatalf("the copy of the database holds %d rows, want 2", len(rows))
+	}
+
+	// The log holds no frame.
+	info, err := os.Stat(path + "-wal")
+	if err != nil {
+		t.Fatalf("stat the log: %v", err)
+	}
+	if info.Size() != 0 {
+		t.Errorf("the log holds %d bytes after the abandon, want none", info.Size())
+	}
+
+	// The capture continues in the new generation of the log. The scan fails
+	// when the driver reports that a new snapshot is required.
+	insert(t, db, "c")
+	changes := scanAll(t, d)
+	if len(changes) == 0 {
+		t.Fatal("the increment after the abandon was lost")
+	}
+	last := changes[len(changes)-1].Pos
+	if last.Salt1 == before.Salt1 && last.Salt2 == before.Salt2 {
+		t.Error("the increment after the abandon was not reported in the new generation")
+	}
+}
+
 // TestSnapshotIsValidAndComplete checks that a snapshot is a valid database
 // and that the increments after it bring the database up to date.
 func TestSnapshotIsValidAndComplete(t *testing.T) {

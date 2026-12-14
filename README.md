@@ -425,6 +425,7 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `source.Peer.Stats()` | `SpoolFull` | the spool reached its limit and the capture stands still |
 | `source.Peer.Stats()` | `SnapshotRequired` | the chain is broken and the peers need a new baseline |
 | `source.Peer.Stats()` | `SnapshotReason` | why the chain is broken |
+| `source.Peer.Stats()` | `Abandons` | the chains the runtime gave up |
 | `source.Peer.Stats()` | `Resyncs` | the resyncs the source asked the peers for |
 | `source.Peer.Stats()` | `Connected` | at least one peer is on the line |
 | `source.Peer.Stats()` | `LastError` | the description of the last failure |
@@ -481,6 +482,13 @@ A full spool stops the capture without stopping the business. The runtime
 keeps the transactions that do not fit into the spool and writes them as soon
 as the spool has room again. It hands no capture acknowledgement to the
 driver in the meantime, so the frames of the write-ahead log stay in the log.
+
+The log of the primary database does not wait for a peer that is gone.
+`source.Config.WALMaxBytes` is the limit of that log: when it grows past the
+limit while the capture stands still, the runtime writes the log back into the
+primary database and gives the chain of the segments up. The peers need a new
+baseline then, they take a snapshot of the primary database when they come
+back. `source.Peer.Stats().Abandons` counts the chains that were given up.
 
 SQLite has no slow query log. The store writes one when
 `store.WithSlowLog` is set: the threshold is the time a statement has to
