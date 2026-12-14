@@ -344,21 +344,28 @@ func (d *Driver) reclaim(ctx context.Context) (reclaimResult, error) {
 	return res, nil
 }
 
-// Abandon writes the whole write-ahead log back into the database file and
-// starts a new generation of the log.
+// Abandon writes the whole write-ahead log back into the database file.
 //
 // The consumer gave up on the increments of the log: they are in the database
 // file now and the chain of the segments starts over. The driver forgets the
-// acknowledged position: the capture continues in the new generation of the
-// log.
+// acknowledged position.
 //
 // The frames of the log are written back without an acknowledgement: the
 // consumer is the one that gives them up. The driver does not report them as
 // lost, the consumer knows that the chain of the segments is gone.
 //
+// The log is shrunk as well. A reader that holds the log keeps the file: the
+// frames are in the database file and the space of the log is reused. The
+// capture continues in the new generation of the log when the log was
+// shrunk, and in the generation the log is in when it was not.
+//
 // The reclaim waits for the consumer to acknowledge the frames of the log
 // before it holds the business. The abandon does not wait: the consumer is
 // the one that gives the frames up.
+//
+// The business is held for the whole backfill of the log. The stall is
+// proportional to the size of the log: a log that grew past a limit is a
+// big log and the business waits while it is written back.
 func (d *Driver) Abandon(ctx context.Context) error {
 	if err := d.fatal(); err != nil {
 		return err
@@ -406,32 +413,39 @@ func (d *Driver) Abandon(ctx context.Context) error {
 	sealed = false
 
 	res := reclaimResult{Done: !st.Busy, Stall: time.Since(start), Frames: st.Checkpointed}
-	if st.Busy {
-		res.Reason = "the checkpoint could not write the whole WAL back"
-	}
 
-	// The log is shrunk. A reader that holds the log keeps the file: the
-	// frames are in the database file and the space of the log is reused.
+	// The log is shrunk. The truncate writes back the frames that the
+	// passive checkpoint did not write back.
 	truncated, err := d.shrink(ctx)
 	res.Truncated = truncated
-	if err != nil && res.Done {
+	switch {
+	case err == nil:
+		// The whole log was written back and the file was shrunk.
+		res.Done = true
+		res.Reason = ""
+	case st.Busy:
+		// The frames are not all in the database file.
+		res.Reason = fmt.Sprintf("the checkpoint could not write the whole WAL back: %s", err)
+	default:
+		// The frames are in the database file and the space of the log is
+		// reused: the file was not shrunk.
 		res.Reason = err.Error()
 	}
 	d.setReclaimStats(res)
 
-	// The consumer gave the frames of the log up: the capture continues in
-	// the new generation of the log and the acknowledged position is
-	// forgotten.
+	if !res.Done {
+		return fmt.Errorf("driver: the WAL was not written back: %s", res.Reason)
+	}
+
+	// The consumer gave the frames of the log up: the acknowledged position
+	// is forgotten and the capture continues in the generation the log is
+	// in.
 	d.mu.Lock()
 	d.clearAck()
 	d.walBoundary = 0
 	d.commitFrames = 0
 	d.startFrames = 0
 	d.mu.Unlock()
-
-	if !res.Done {
-		return fmt.Errorf("driver: the WAL was not written back: %s", res.Reason)
-	}
 	return nil
 }
 
