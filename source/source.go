@@ -68,6 +68,9 @@ type Config struct {
 	// runtime gives up the chain of the segments. The runtime writes the log
 	// back into the primary database and starts a new chain when the capture
 	// stands still and the log is bigger than this. Zero means no limit.
+	//
+	// The business waits while the log is written back: the stall is
+	// proportional to the size of the log.
 	WALMaxBytes int64
 }
 

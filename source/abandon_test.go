@@ -60,15 +60,24 @@ func TestTheRuntimeGivesTheChainUpWhenTheLogGrowsPastItsLimit(t *testing.T) {
 	cfg := abandonConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
 
 	src, addr := startPeerAt(t, cfg)
-	// The peer applies the chain of the segments and goes away. Its
-	// acknowledgement holds the segments of the spool back.
+	// The peer connects and the runtime knows it: the segments of the chain
+	// are kept.
 	stop, _ := startTestPeer(t, cfg, "peer-1", &peerSink{limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool {
+		acks, err := src.sp.PeerAcks()
+		return err == nil && len(acks) > 0
+	}) {
+		t.Fatal("the runtime did not know the peer")
+	}
+	createTable(t, d)
+	insert(t, d, "a")
 	if !waitFor(t, func() bool { return src.Stats().PeerSeq > 0 }) {
 		t.Fatalf("the peer did not acknowledge the chain: %+v", src.Stats().Peers)
 	}
+	// The peer goes away: its acknowledgement holds the segments of the
+	// spool back.
 	stop()
 
 	if got := src.Stats().Abandons; got != 0 {
@@ -158,13 +167,24 @@ func TestThePeerThatComesBackAfterTheRotationNeedsANewBaseline(t *testing.T) {
 	cfg := abandonConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
 
 	src, addr := startPeerAt(t, cfg)
+	// The peer connects and the runtime knows it: the segments of the chain
+	// are kept.
 	stop, _ := startTestPeer(t, cfg, "peer-1", &peerSink{limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool {
+		acks, err := src.sp.PeerAcks()
+		return err == nil && len(acks) > 0
+	}) {
+		t.Fatal("the runtime did not know the peer")
+	}
+	createTable(t, d)
+	insert(t, d, "a")
 	if !waitFor(t, func() bool { return src.Stats().PeerSeq > 0 }) {
 		t.Fatalf("the peer did not acknowledge the chain: %+v", src.Stats().Peers)
 	}
+	// The peer goes away: its acknowledgement holds the segments of the
+	// spool back.
 	stop()
 
 	abandon(t, src, d)

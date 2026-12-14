@@ -440,6 +440,16 @@ func (p *Peer) abandonChain(ctx context.Context, reason string) error {
 	}
 	defer resume()
 
+	// The collection of the round before may have freed the space the
+	// transactions that did not fit into the spool need. The capture moves
+	// then and the log gives the space back by itself.
+	if err := p.writePending(ctx); err != nil {
+		return err
+	}
+	if !p.hasPending() {
+		return nil
+	}
+
 	if err := p.resetChain(ctx); err != nil {
 		return err
 	}
@@ -453,7 +463,6 @@ func (p *Peer) abandonChain(ctx context.Context, reason string) error {
 
 	p.mu.Lock()
 	p.abandons++
-	p.snapshotRequired = true
 	p.snapshotReason = reason
 	p.mu.Unlock()
 	return abandonErr
