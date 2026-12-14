@@ -402,6 +402,87 @@ func TestSnapshotDrainsTheTransactionsOfTheBoundary(t *testing.T) {
 	}
 }
 
+// TestTheSnapshotIsTakenAgainWhenTheChainIsReset checks that the producer
+// does not hand out a snapshot that belongs to a chain that is gone.
+//
+// The chain of the segments is reset while the snapshot is taken: the
+// snapshot belongs to the chain that was reset and the producer takes it
+// again.
+func TestTheSnapshotIsTakenAgainWhenTheChainIsReset(t *testing.T) {
+	d, _ := newTestDriver(t)
+	sp := newTestSpool(t, t.TempDir())
+	cap := newCapture(t, d, sp)
+	createTable(t, d)
+	insert(t, d, "first")
+
+	reset := &resetCapture{Capture: cap, sp: sp}
+	p, err := New(Config{Dir: t.TempDir(), DatabaseID: "app.db", StreamID: 1}, d, sp, reset)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	// The chain holds the transaction of the insert.
+	if !waitFor(t, func() bool {
+		ack, err := sp.Durable()
+		return err == nil && ack.Seq >= 2
+	}) {
+		ack, _ := sp.Durable()
+		t.Fatalf("the chain holds the sequence number %d, want at least 2", ack.Seq)
+	}
+
+	meta, r, err := p.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	defer r.Close()
+	// The snapshot was taken again: the chain was reset while the first
+	// attempt was taken.
+	if got := reset.count(); got < 2 {
+		t.Errorf("the capture was suspended %d times, want the snapshot to be taken again", got)
+	}
+	// The snapshot belongs to the chain that is there now.
+	if meta.Epoch != sp.Epoch() {
+		t.Errorf("the snapshot names the epoch %d, want the epoch %d of the chain", meta.Epoch, sp.Epoch())
+	}
+}
+
+// resetCapture resets the chain of the segments the first time the capture
+// is suspended.
+type resetCapture struct {
+	Capture
+	sp *spool.Spool
+
+	mu       sync.Mutex
+	suspends int
+	reset    bool
+}
+
+// Suspend stops the capture and resets the chain the first time.
+func (c *resetCapture) Suspend(ctx context.Context) (func(), error) {
+	c.mu.Lock()
+	c.suspends++
+	reset := !c.reset
+	c.reset = true
+	c.mu.Unlock()
+
+	resume, err := c.Capture.Suspend(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if reset {
+		if err := c.sp.Reset(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return resume, nil
+}
+
+// count returns the number of the times the capture was suspended.
+func (c *resetCapture) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.suspends
+}
+
 func TestSnapshotOfADatabaseWithoutAChain(t *testing.T) {
 	d, _ := newTestDriver(t)
 	sp := newTestSpool(t, t.TempDir())

@@ -287,6 +287,12 @@ the primary keeps the increments and the driver holds it back. A spool
 without a limit does not stop the primary on its own: a hidden limit would
 stop the write-ahead log of the primary without anybody noticing.
 
+The spool does not give the chain of the segments up by itself. The source
+does: `source.Config.WALMaxBytes` is the limit of the write-ahead log of the
+primary database and the source gives the chain up when the log grows past it
+while the spool is full, see
+[docs/source.md](source.md#the-chain-that-is-given-up).
+
 `WarnBytes` is the size the spool warns about. The warning is a bit in
 `Stats`, the writes go on.
 

@@ -280,6 +280,31 @@ written back without being acknowledged. The driver reads the frame count of
 the WAL right before the truncate and gives up when the WAL holds more than
 the acknowledged frames. The feature is off by default.
 
+The consumer may also give the log up itself:
+
+```go
+if err := d.Abandon(ctx); err != nil {
+    return err
+}
+```
+
+`Abandon` writes the whole log back into the database file and shrinks the
+log. The frames of the log are written back without an acknowledgement: the
+consumer is the one that gives them up. The driver forgets the acknowledged
+position.
+
+A reader that holds the log keeps the file: the frames are in the database
+file and the space of the log is reused. The capture continues in the new
+generation of the log when the log was shrunk, and in the generation the log
+is in when it was not.
+
+The business is held for the time of the checkpoint, the same way the reclaim
+holds it, and the wait for the readers that are in flight is bounded by the
+same stall budget. The stall of the backfill is proportional to the size of
+the log: a log that grew past a limit is a big log and the business waits
+while it is written back. The result of the attempt is reported in
+`Stats.Reclaim`.
+
 ### Snapshots
 
 ```go

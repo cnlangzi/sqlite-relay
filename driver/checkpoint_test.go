@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -276,6 +277,108 @@ func TestTruncateStartsANewGeneration(t *testing.T) {
 	}
 	if changes[len(changes)-1].Pos.Salt1 == before.Salt1 && changes[len(changes)-1].Pos.Salt2 == before.Salt2 {
 		t.Error("the increment was not reported in the new generation")
+	}
+}
+
+// TestAbandonWritesTheLogBackIntoTheDatabaseFile checks that the abandon
+// writes the whole log back into the database file, that the log holds no
+// frame afterwards and that the capture continues in the new generation of
+// the log.
+func TestAbandonWritesTheLogBackIntoTheDatabaseFile(t *testing.T) {
+	d, db, path := newTestDriver(t,
+		WithScanInterval(10*time.Millisecond),
+		// The reclaim must not interfere with the measurement.
+		WithReclaimBytes(1<<30),
+		WithReclaimInterval(time.Hour),
+	)
+	createTable(t, db)
+	insert(t, db, "a")
+	insert(t, db, "b")
+	// The transactions are captured but not acknowledged: the abandon gives
+	// them up.
+	scanAll(t, d)
+	before := d.cursorPosition()
+
+	if err := d.Abandon(context.Background()); err != nil {
+		t.Fatalf("Abandon: %v", err)
+	}
+
+	// The rows are in the database file: a copy of the file holds them.
+	copied := filepath.Join(t.TempDir(), "copy.db")
+	if err := copyFile(path, copied); err != nil {
+		t.Fatalf("copy the database: %v", err)
+	}
+	if rows := readRows(t, copied); len(rows) != 2 {
+		t.Fatalf("the copy of the database holds %d rows, want 2", len(rows))
+	}
+
+	// The log holds no frame.
+	info, err := os.Stat(path + "-wal")
+	if err != nil {
+		t.Fatalf("stat the log: %v", err)
+	}
+	if info.Size() != 0 {
+		t.Errorf("the log holds %d bytes after the abandon, want none", info.Size())
+	}
+
+	// The capture continues in the new generation of the log. The scan fails
+	// when the driver reports that a new snapshot is required.
+	insert(t, db, "c")
+	changes := scanAll(t, d)
+	if len(changes) == 0 {
+		t.Fatal("the increment after the abandon was lost")
+	}
+	last := changes[len(changes)-1].Pos
+	if last.Salt1 == before.Salt1 && last.Salt2 == before.Salt2 {
+		t.Error("the increment after the abandon was not reported in the new generation")
+	}
+}
+
+// TestAbandonReportsTheLogThatAReaderHolds checks that the abandon reports a
+// log that a reader holds.
+//
+// A reader holds the log: the frames are written back into the database file
+// but the file cannot be shrunk.
+func TestAbandonReportsTheLogThatAReaderHolds(t *testing.T) {
+	d, db, _ := newTestDriver(t,
+		WithScanInterval(10*time.Millisecond),
+		// The reclaim must not interfere with the measurement.
+		WithReclaimBytes(1<<30),
+		WithReclaimInterval(time.Hour),
+		WithBusyTimeout(200*time.Millisecond),
+	)
+	createTable(t, db)
+	// The reader holds the log. The read mark is taken when the first row
+	// is fetched.
+	rows, err := db.Query("SELECT count(*) FROM t")
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		t.Fatal("the query returned no row")
+	}
+	insert(t, db, "a")
+	scanAll(t, d)
+	before := d.cursorPosition()
+
+	if err := d.Abandon(context.Background()); err != nil {
+		t.Fatalf("Abandon: %v", err)
+	}
+	st := d.Stats()
+	if !st.Reclaim.Done {
+		t.Errorf("the reclaim reports that the log was not written back: %+v", st.Reclaim)
+	}
+	if st.Reclaim.Truncated {
+		t.Errorf("the reclaim reports that the log was shrunk: %+v", st.Reclaim)
+	}
+	if !strings.Contains(st.Reclaim.Reason, "reader") {
+		t.Errorf("the reclaim does not explain that a reader holds the log: %+v", st.Reclaim)
+	}
+	// The log was not shrunk: the capture continues in the generation the
+	// log is in.
+	if got := d.cursorPosition(); got != before {
+		t.Errorf("the capture cursor is %v, want %v", got, before)
 	}
 }
 
