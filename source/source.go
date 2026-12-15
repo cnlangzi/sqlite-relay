@@ -310,7 +310,7 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 	} else {
 		cfg.Protocol.OnPeerConnected = p.onPeerConnected
 	}
-	src, err := protocol.NewSourceWithSnapshot(cfg.Protocol, protocol.NewSpoolSource(sp), prod)
+	src, err := protocol.NewSourceWithSnapshot(cfg.Protocol, protocol.NewSpoolSource(sp), &snapshotProvider{inner: prod, p: p})
 	if err != nil {
 		_ = sp.Close()
 		return nil, err

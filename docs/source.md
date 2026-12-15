@@ -295,6 +295,12 @@ connects again, the source tells it that a new baseline is needed and the
 peer asks for a snapshot in the hello of its next connection. The source
 produces one and the peer installs it over the old database.
 
+The log may also be reset while the driver captured all of its frames: the
+chain survives the reset and ends in the generation that is gone. The
+transactions of the new generation are appended to the chain when a peer asks
+for a baseline: the chain covers the database again and the baseline of the
+snapshot is the end of the chain.
+
 The acknowledgement of a peer belongs to the chain it was given in. The
 source does not report the sequence number of a chain that was reset: it
 would collect the segments of the new chain before the peers applied them.

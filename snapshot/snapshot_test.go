@@ -402,6 +402,78 @@ func TestSnapshotDrainsTheTransactionsOfTheBoundary(t *testing.T) {
 	}
 }
 
+// TestTheSnapshotOfADatabaseWhoseLogWasReset checks that the producer takes a
+// snapshot when the write-ahead log of the primary database was reset after
+// the chain ended.
+//
+// The chain of the spool ends in the generation of the log that is gone. The
+// snapshot reads the transactions of the new generation and the chain covers
+// the database again.
+func TestTheSnapshotOfADatabaseWhoseLogWasReset(t *testing.T) {
+	d, path := newTestDriver(t)
+	sp := newTestSpool(t, t.TempDir())
+	cap := newCapture(t, d, sp)
+	createTable(t, d)
+	insert(t, d, "first")
+
+	// The chain holds the transaction of the insert.
+	if !waitFor(t, func() bool {
+		ack, err := sp.Durable()
+		return err == nil && ack.Seq >= 2
+	}) {
+		ack, _ := sp.Durable()
+		t.Fatalf("the chain holds the sequence number %d, want at least 2", ack.Seq)
+	}
+
+	// The capture ends before the driver closes: a scan that runs while the
+	// driver closes its connections is a race.
+	cap.stop()
+
+	// The primary database closes: SQLite deletes the log. The database is
+	// opened again: the log of the new generation holds another transaction.
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	d2, err := driver.Open(context.Background(),
+		driver.WithDSN(path+"?_journal_mode=WAL"),
+		driver.WithScanInterval(20*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer d2.Close()
+	insert(t, d2, "second")
+
+	dir := t.TempDir()
+	p, err := New(Config{Dir: dir, DatabaseID: "app.db", StreamID: 1}, d2, sp, cap)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	meta, r, err := p.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	defer r.Close()
+
+	// The chain covers the database again: it ends at the baseline of the
+	// snapshot.
+	refs, err := sp.Segments()
+	if err != nil {
+		t.Fatalf("Segments: %v", err)
+	}
+	var last uint64
+	for _, ref := range refs {
+		last = ref.SeqEnd
+	}
+	if last != meta.BaselineSeq {
+		t.Errorf("the chain ends at the sequence number %d, want the baseline %d", last, meta.BaselineSeq)
+	}
+	// The snapshot holds the state of the primary database.
+	if got := rows(t, theSnapshotFile(t, dir)); len(got) != 2 || got[1] != "second" {
+		t.Errorf("the snapshot holds %v, want the rows of the primary", got)
+	}
+}
+
 func TestSnapshotOfADatabaseWithoutAChain(t *testing.T) {
 	d, _ := newTestDriver(t)
 	sp := newTestSpool(t, t.TempDir())
