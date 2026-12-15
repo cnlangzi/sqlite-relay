@@ -30,7 +30,7 @@ func BenchmarkAppend(b *testing.B) {
 
 	ctx := context.Background()
 	tx := testTx(1, 4)
-	b.SetBytes(txSize(tx))
+	b.SetBytes(TxSize(tx))
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		if err := s.Append(ctx, tx); err != nil {
@@ -140,7 +140,7 @@ func BenchmarkTheSpoolSyncs(b *testing.B) {
 
 			ctx := context.Background()
 			tx := testTx(1, spoolSyncPages)
-			size := txSize(tx)
+			size := TxSize(tx)
 			b.SetBytes(size)
 			b.ResetTimer()
 			for i := range b.N {

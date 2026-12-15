@@ -271,6 +271,11 @@ func TestCaptureStandsStillWhenTheSpoolIsFull(t *testing.T) {
 	if st.LastError == "" {
 		t.Error("the runtime did not report the failure of the last round")
 	}
+	// The spool is full: the transaction waits for the room to come back.
+	// The chain is not given up.
+	if st.Abandons != 0 {
+		t.Errorf("the runtime gave %d chains up, want none", st.Abandons)
+	}
 	// The acknowledgement of the driver does not move while the spool is
 	// full: the increments that did not fit are not durable.
 	ack := st.Driver.AckPosition

@@ -492,8 +492,8 @@ func TestTheRuntimeDoesNotCollectTheChainOfTheOldAcknowledgements(t *testing.T) 
 	time.Sleep(100 * time.Millisecond)
 
 	// The chain of the spool is reset.
-	if err := src.recoverChain(context.Background(), driver.ErrSnapshotRequired); err != nil {
-		t.Fatalf("recoverChain: %v", err)
+	if err := src.breakChain(context.Background(), driver.ErrSnapshotRequired); err != nil {
+		t.Fatalf("breakChain: %v", err)
 	}
 	if !waitFor(t, func() bool {
 		acks, err := src.sp.PeerAcks()

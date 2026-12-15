@@ -11,12 +11,6 @@ import (
 	"github.com/cnlangzi/sqlite-relay/spool"
 )
 
-// errSpoolFull reports that the spool reached its limit.
-//
-// The capture stands still until the spool has room again. The business
-// keeps writing, the increments are not lost.
-var errSpoolFull = errors.New("source: the spool is full, the capture stands still")
-
 // captureLoop captures the increments of the primary database.
 //
 // The loop is woken by the notifications of the driver and by the periodic
@@ -54,15 +48,24 @@ func (p *Peer) captureLoop(ctx context.Context) {
 // handleRoundError reacts to the error of a capture round.
 //
 // A chain that the driver could not capture is repaired: the spool starts a
-// new chain and the peers get a new baseline.
+// new chain and the peers get a new baseline. A transaction that does not fit
+// into the spool gives the chain up: the log is written back into the
+// primary database and the peers get a new baseline.
 func (p *Peer) handleRoundError(ctx context.Context, err error) {
-	if errors.Is(err, driver.ErrSnapshotRequired) || errors.Is(err, errChainBroken) {
-		if rerr := p.recoverChain(ctx, err); rerr != nil {
+	switch {
+	case errors.Is(err, spool.ErrTxTooLarge):
+		// The transaction does not fit into the spool and it never will: the
+		// chain is given up.
+		if rerr := p.abandonChain(ctx, err); rerr != nil {
 			p.setError(rerr)
 		}
-		return
+	case errors.Is(err, driver.ErrSnapshotRequired), errors.Is(err, errChainBroken):
+		if rerr := p.breakChain(ctx, err); rerr != nil {
+			p.setError(rerr)
+		}
+	default:
+		p.setError(err)
 	}
-	p.setError(err)
 }
 
 // captureRound runs one capture round.
@@ -131,7 +134,7 @@ func (p *Peer) round(ctx context.Context) error {
 			return err
 		}
 		rest, err := p.appendTo(ctx, p.transactionsOf(batch.Changes))
-		p.setPending(rest, errors.Is(err, spool.ErrSpoolFull))
+		p.setPending(rest, err)
 		if err != nil && !errors.Is(err, spool.ErrSpoolFull) {
 			return err
 		}
@@ -218,7 +221,7 @@ func (p *Peer) captureTheRest(ctx context.Context) error {
 			return nil
 		}
 		rest, err := p.appendTo(ctx, p.transactionsOf(batch.Changes))
-		p.setPending(rest, errors.Is(err, spool.ErrSpoolFull))
+		p.setPending(rest, err)
 		if err != nil && !errors.Is(err, spool.ErrSpoolFull) {
 			return err
 		}
@@ -316,6 +319,9 @@ func (p *Peer) setContinuityChecked() {
 // when the spool has room again, or when the failure that stopped the write
 // is gone. The driver does not hand them out a second time, they would be
 // lost.
+//
+// A transaction that does not fit into the spool is given up with the chain
+// it belongs to: the transactions that follow it are not written either.
 func (p *Peer) appendTo(ctx context.Context, txs []spool.Tx) ([]spool.Tx, error) {
 	for i, tx := range txs {
 		err := p.sp.Append(ctx, tx)
@@ -328,6 +334,10 @@ func (p *Peer) appendTo(ctx context.Context, txs []spool.Tx) ([]spool.Tx, error)
 			err = p.sp.Append(ctx, tx)
 		}
 		if err != nil {
+			if errors.Is(err, spool.ErrTxTooLarge) {
+				p.setTxTooLarge(spool.TxSize(tx))
+				return nil, err
+			}
 			return txs[i:], err
 		}
 	}
@@ -343,7 +353,7 @@ func (p *Peer) writePending(ctx context.Context) error {
 		return nil
 	}
 	rest, err := p.appendTo(ctx, pending)
-	p.setPending(rest, errors.Is(err, spool.ErrSpoolFull))
+	p.setPending(rest, err)
 	if err != nil && !errors.Is(err, spool.ErrSpoolFull) {
 		return err
 	}
@@ -358,31 +368,57 @@ func (p *Peer) hasPending() bool {
 }
 
 // setPending remembers the transactions that wait for the spool.
-func (p *Peer) setPending(txs []spool.Tx, full bool) {
+//
+// The failure of the last write is remembered with its numbers: the operator
+// sees how much the spool holds and how much it may hold.
+func (p *Peer) setPending(txs []spool.Tx, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.pending = txs
-	p.spoolFull = full
-	if full {
-		p.lastErr = errSpoolFull
+	p.spoolFull = errors.Is(err, spool.ErrSpoolFull)
+	if err != nil {
+		p.lastErr = err
 		return
 	}
-	if errors.Is(p.lastErr, errSpoolFull) {
+	if errors.Is(p.lastErr, spool.ErrSpoolFull) {
 		p.lastErr = nil
 	}
 }
 
-// recoverChain brings the chain back after it was broken.
+// setTxTooLarge remembers the size of the transaction that did not fit into
+// the spool.
+func (p *Peer) setTxTooLarge(size int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.txTooLargeBytes = size
+}
+
+// breakChain ends the chain of the segments.
 //
 // The chain of the segments is gone: the spool is reset, the epoch is raised
 // and the sequence numbers start over. The peers need a new baseline, the
 // snapshot of the primary database is the baseline of the chain that follows
 // it. Taking the snapshot moves the capture cursor of the driver to the
 // boundary of the snapshot, the capture continues after it.
-func (p *Peer) recoverChain(ctx context.Context, cause error) error {
+func (p *Peer) breakChain(ctx context.Context, cause error) error {
 	if err := p.resetChain(ctx); err != nil {
 		return err
 	}
+	if err := p.baseline(ctx); err != nil {
+		return err
+	}
+
+	p.mu.Lock()
+	p.snapshotReason = cause.Error()
+	p.mu.Unlock()
+	return nil
+}
+
+// baseline produces the baseline of the chain that follows.
+//
+// The bytes of the baseline are not kept: the peers take the baseline when
+// they ask for it.
+func (p *Peer) baseline(ctx context.Context) error {
 	_, r, err := p.prod.Snapshot(ctx)
 	if err != nil {
 		return err
@@ -392,14 +428,7 @@ func (p *Peer) recoverChain(ctx context.Context, cause error) error {
 		_ = r.Close()
 		return err
 	}
-	if err := r.Close(); err != nil {
-		return err
-	}
-
-	p.mu.Lock()
-	p.snapshotReason = cause.Error()
-	p.mu.Unlock()
-	return nil
+	return r.Close()
 }
 
 // resetChain empties the chain of the segments.
@@ -432,12 +461,26 @@ func (p *Peer) resetChain(ctx context.Context) error {
 
 // abandonChain gives up the chain of the segments.
 //
-// The chain is gone: the spool is reset, the epoch is raised and the sequence
-// numbers start over. The write-ahead log is written back into the primary
-// database, so that the log does not grow without bound. The peers need a new
-// baseline: they find the gap when they come back and they take a snapshot of
-// the primary database.
-func (p *Peer) abandonChain(ctx context.Context, reason string) error {
+// The capture stands still while the chain is given up: no increment enters
+// the spool while the log is written back and the chain is reset.
+//
+// The write-ahead log is written back into the primary database before the
+// chain is broken: the baseline of the new chain holds the frames that were
+// in the log. The peers need a new baseline: they find the gap when they come
+// back and they take a snapshot of the primary database.
+//
+// The chain of the segments is not broken when the log could not be written
+// back: the frames that are in the log are not in the database file and the
+// peers would get a baseline that does not hold them. The collection tries
+// again later.
+//
+// The chain of a transaction that did not fit into the spool has a hole: it
+// is broken in any case, or the peers would never get the frames of the
+// transaction.
+//
+// The transactions that did not fit into the spool belong to the chain that
+// is gone: they are given up with it.
+func (p *Peer) abandonChain(ctx context.Context, cause error) error {
 	// The capture stands still: no increment enters the spool while the
 	// chain is reset and the log is written back.
 	resume, err := p.Suspend(ctx)
@@ -446,44 +489,58 @@ func (p *Peer) abandonChain(ctx context.Context, reason string) error {
 	}
 	defer resume()
 
-	// The collection of the round before may have freed the space the
-	// transactions that did not fit into the spool need. The capture moves
-	// then and the log gives the space back by itself.
-	if err := p.writePending(ctx); err != nil {
-		return err
-	}
-	if !p.hasPending() {
-		return nil
+	// The log is written back into the primary database.
+	abandonErr := p.drv.Abandon(ctx)
+	if abandonErr != nil && !errors.Is(cause, spool.ErrTxTooLarge) {
+		// The frames that are in the log are not in the database file: the
+		// chain is not broken and the collection tries again later.
+		return abandonErr
 	}
 
-	if err := p.resetChain(ctx); err != nil {
+	// The chain of the segments is gone: the spool is reset, the epoch is
+	// raised and the peers get a new baseline.
+	if err := p.breakChain(ctx, cause); err != nil {
 		return err
 	}
-	// The log is written back into the primary database. The failure is not
-	// fatal: the chain is gone and the collection tries again later.
-	abandonErr := p.drv.Abandon(ctx)
 
 	// The transactions that did not fit into the spool belong to the chain
 	// that is gone.
-	p.setPending(nil, false)
+	p.setPending(nil, nil)
 
 	p.mu.Lock()
 	p.abandons++
-	p.snapshotReason = reason
 	p.mu.Unlock()
 	return abandonErr
+}
+
+// moveCapture writes the transactions that did not fit into the spool.
+//
+// It reports whether the capture moves: the transactions fit into the spool
+// now and the space of the log is given back by itself. The capture stands
+// still while the decision is made.
+func (p *Peer) moveCapture(ctx context.Context) (bool, error) {
+	resume, err := p.Suspend(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer resume()
+
+	if err := p.writePending(ctx); err != nil {
+		return false, err
+	}
+	return !p.hasPending(), nil
 }
 
 // abandonIfTooLarge gives the chain of the segments up when the write-ahead
 // log grew past its limit while the capture stood still.
 //
 // The capture stands still when the spool is full: the frames of the log stay
-// in the log and the log grows without bound. A capture that moves gives the
-// space of the log back by itself, a big transaction does not break the chain.
+// in the log and the log grows without bound.
+//
+// The limit of the log is the limit of the spool: the log and the spool hold
+// the same increments, one budget in two places.
 func (p *Peer) abandonIfTooLarge(ctx context.Context) error {
-	if p.cfg.WALMaxBytes <= 0 {
-		return nil
-	}
+	limit := p.sp.Stats().MaxBytes
 	p.mu.Lock()
 	full := p.spoolFull
 	p.mu.Unlock()
@@ -491,9 +548,19 @@ func (p *Peer) abandonIfTooLarge(ctx context.Context) error {
 		return nil
 	}
 	walBytes := p.drv.Stats().WALBytes
-	if walBytes <= p.cfg.WALMaxBytes {
+	if walBytes <= limit {
 		return nil
 	}
-	reason := fmt.Sprintf("the write-ahead log holds %d bytes, the limit is %d bytes", walBytes, p.cfg.WALMaxBytes)
-	return p.abandonChain(ctx, reason)
+	// The collection of the round before may have freed the space the
+	// transactions that did not fit into the spool need. The capture moves
+	// then and the log gives the space back by itself.
+	moved, err := p.moveCapture(ctx)
+	if err != nil {
+		return err
+	}
+	if moved {
+		return nil
+	}
+	cause := fmt.Errorf("the write-ahead log holds %d bytes, the limit is %d bytes", walBytes, limit)
+	return p.abandonChain(ctx, cause)
 }

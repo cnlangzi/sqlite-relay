@@ -70,7 +70,6 @@ p, err := source.Open(ctx, cfg)
 | `SnapshotDir` | the directory the snapshots are written into |
 | `ScanInterval` | the interval of the periodic scan, one second by default |
 | `GCInterval` | the interval of the poll of the acknowledgements of the peers, five seconds by default |
-| `WALMaxBytes` | the size the write-ahead log may grow to before the runtime gives the chain of the segments up, no limit by default |
 
 The application opens the driver and it closes it. The runtime opens the
 spool and it closes the spool: the name of the database of the spool is taken
@@ -157,6 +156,12 @@ driver, so that the backlog does not grow in the memory of the runtime, and
 it does not hand a capture acknowledgement to the driver, so that the frames
 of the log stay in the log.
 
+A transaction that is bigger than the whole spool is refused in another way:
+it does not fit into the spool, not even when the spool is empty, so the
+room the peers give back does not help. The runtime gives the chain of the
+segments up when the spool refuses a transaction this way, see
+[the chain that is given up](#the-chain-that-is-given-up).
+
 The write-ahead log of the primary database has a limit of its own: the
 driver reclaims the log without waiting for the acknowledgement of the
 capture when it grows over it. The frames that were not captured are lost and
@@ -164,7 +169,8 @@ the chain breaks: the peers take a new baseline.
 
 The frames of the log stay in the log while the spool is full and the log
 grows. The runtime gives the chain of the segments up when the log grows past
-`WALMaxBytes`, see [the chain that is given up](#the-chain-that-is-given-up).
+the limit of the spool, see
+[the chain that is given up](#the-chain-that-is-given-up).
 
 The capacity and the age of the backlog are reported by the statistics of the
 runtime.
@@ -317,7 +323,9 @@ runtime judges the chain when it starts, see
 ### The chain that is given up
 
 The runtime gives the chain of the segments up when the write-ahead log of the
-primary database grows past `WALMaxBytes` while the capture stands still.
+primary database grows past the limit of the spool while the capture stands
+still. The limit of the log is the limit of the spool: the log and the spool
+hold the same increments, one budget in two places.
 
 The capture stands still when the spool is full: the runtime does not hand a
 capture acknowledgement to the driver and the frames of the log stay in the
@@ -325,18 +333,26 @@ log. A peer that went away holds the segments of the spool back and the log
 of the primary database grows without bound. The runtime writes the log back
 into the primary database and starts a new chain:
 
-1. The spool is reset. The segments are gone, the epoch is raised and the
-   sequence numbers start over.
-2. The driver writes the whole log back into the database file and shrinks
+1. The driver writes the whole log back into the database file and shrinks
    the log. The driver forgets the acknowledged position, the capture
    continues in the new generation of the log.
-3. The runtime reports that the peers need a new baseline.
+2. The spool is reset. The segments are gone, the epoch is raised and the
+   sequence numbers start over.
+3. The runtime takes a snapshot of the primary database. It is the baseline
+   of the chain that follows it.
+4. The runtime reports that the peers need a new baseline.
+
+The log is written back before the epoch is raised: the frames that were in
+the log are in the database file and in the baseline of the new chain.
 
 Both conditions are needed: the capture has to stand still and the log has to
 be bigger than the limit. A capture that moves gives the space of the log back
-by itself: a big transaction or a bulk import does not break the chain. A log
-that is big while the capture stands still does: the runtime does not wait for
-a peer that is gone.
+by itself. A log that is big while the capture stands still does not: the
+runtime does not wait for a peer that is gone.
+
+The runtime gives the chain up as well when a transaction does not fit into
+the spool. The transaction is dropped with the chain: it never fits into the
+spool, so the runtime does not try it again.
 
 The peers need a new baseline when the chain is given up. The chain is shared
 by all of them and the epoch is raised, so every peer takes a snapshot of the
@@ -345,7 +361,7 @@ sees its session end and connects again.
 
 The two limits bound the volume the disk may hold: the limit of the spool
 holds the increments the peers did not acknowledge and the limit of the log
-holds the frames the capture did not acknowledge. The looser the limits, the
+holds the frames the capture did not acknowledge. The looser the limit, the
 rarer the chain is given up and the longer the peers wait for their baseline.
 
 ## Persistence and the fault models
@@ -419,6 +435,7 @@ losses within one generation of the log.
 | `Sessions` | the number of the sessions the source accepted since it started |
 | `Resyncs` | the number of the resyncs the source asked the peers for since it started |
 | `SpoolFull` | the spool reached its limit and the capture stands still |
+| `TxTooLargeBytes` | the size of the transaction that did not fit into the spool, the chain was given up because of it |
 | `Idle` | the runtime never had a peer and it captures nothing |
 | `SnapshotRequired` | the chain is broken and the peers need a new baseline |
 | `SnapshotReason` | why the chain is broken |

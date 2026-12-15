@@ -495,12 +495,14 @@ acknowledgement of the consumer when it grows over the limit: the frames that
 were not captured are lost and the peers take a new baseline. The primary
 database comes first.
 
-The log of the primary database does not wait for a peer that is gone.
-`source.Config.WALMaxBytes` is the limit of that log: when it grows past the
-limit while the capture stands still, the runtime writes the log back into the
-primary database and gives the chain of the segments up. The peers need a new
-baseline then, they take a snapshot of the primary database when they come
-back. `source.Peer.Stats().Abandons` counts the chains that were given up.
+The log of the primary database does not wait for a peer that is gone. The
+limit of the spool is the limit of that log: when the log grows past it while
+the capture stands still, the runtime writes the log back into the primary
+database and gives the chain of the segments up. A transaction that is bigger
+than the whole spool gives the chain up as well: it never fits into the spool.
+The peers need a new baseline then, they take a snapshot of the primary
+database when they come back. `source.Peer.Stats().Abandons` counts the chains
+that were given up.
 
 SQLite has no slow query log. The store writes one when
 `store.WithSlowLog` is set: the threshold is the time a statement has to

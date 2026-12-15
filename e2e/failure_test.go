@@ -299,7 +299,7 @@ func TestTheSourceStandsStillWhenTheSpoolIsFull(t *testing.T) {
 	if err := r.backup.crash(); err == nil {
 		t.Fatal("the backup was killed, want the error of the wait")
 	}
-	r.insert(2000)
+	r.fillTheSpool()
 
 	if !waitFor(catchUpTimeout, func() bool { return r.sourceStats().SpoolFull }) {
 		t.Fatalf("the spool is not full: %+v", r.sourceStats().Spool)

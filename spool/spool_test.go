@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -393,6 +394,36 @@ func TestSpoolFullRejectsTheWrite(t *testing.T) {
 	}
 	if after.Seq != ack.Seq {
 		t.Errorf("the durable sequence number moved to %d, want %d", after.Seq, ack.Seq)
+	}
+}
+
+// TestATransactionThatIsBiggerThanTheSpoolIsRejected checks that the spool
+// refuses a transaction that is bigger than the whole spool.
+//
+// The transaction does not fit into the spool, not even when the spool is
+// empty: the room the peers give back does not help. The refusal has its own
+// error: the spool is not full, the transaction is too big.
+func TestATransactionThatIsBiggerThanTheSpoolIsRejected(t *testing.T) {
+	s := newTestSpool(t, Config{Mode: ModeFull, MaxBytes: 1000})
+	before := s.Stats().Bytes
+
+	tx := testTx(1, 4)
+	err := s.Append(context.Background(), tx)
+	if !errors.Is(err, ErrTxTooLarge) {
+		t.Fatalf("the append returned %v, want ErrTxTooLarge", err)
+	}
+	if errors.Is(err, ErrSpoolFull) {
+		t.Error("the append reported the spool as full")
+	}
+	size := TxSize(tx)
+	if !strings.Contains(err.Error(), strconv.FormatInt(size, 10)) {
+		t.Errorf("the error does not name the size of the transaction: %v", err)
+	}
+	if !strings.Contains(err.Error(), "1000") {
+		t.Errorf("the error does not name the limit of the spool: %v", err)
+	}
+	if got := s.Stats().Bytes; got != before {
+		t.Errorf("the spool holds %d bytes, want %d", got, before)
 	}
 }
 

@@ -597,6 +597,7 @@ func (d *Driver) Stats() Stats {
 		BackfillFrames:       ckpt,
 		WALFrames:            log,
 		CommitFrames:         d.commitFrames,
+		WALLimitBytes:        d.cfg.WALLimitBytes,
 		WALHighWater:         d.walHighWater,
 		Notifications:        d.notifications.Load(),
 		DroppedNotifications: d.droppedNotifications.Load(),

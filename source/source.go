@@ -15,6 +15,11 @@
 // wait for the network, for the capture acknowledgement or for the peer
 // acknowledgement. When the spool is full the capture stands still and the
 // increments are captured again as soon as the spool has room again.
+//
+// A transaction that is bigger than the whole spool is the exception: it
+// never fits into the spool. The source gives the chain of the segments up,
+// the log is written back into the primary database and the peers get a new
+// baseline.
 package source
 
 import (
@@ -64,14 +69,6 @@ type Config struct {
 	// GCInterval is the interval of the poll of the acknowledgements of the
 	// peers. The default is five seconds.
 	GCInterval time.Duration
-	// WALMaxBytes is the size the write-ahead log may grow to before the
-	// runtime gives up the chain of the segments. The runtime writes the log
-	// back into the primary database and starts a new chain when the capture
-	// stands still and the log is bigger than this. Zero means no limit.
-	//
-	// The business waits while the log is written back: the stall is
-	// proportional to the size of the log.
-	WALMaxBytes int64
 }
 
 // withDefaults returns the configuration with the defaults filled in.
@@ -155,6 +152,12 @@ type Stats struct {
 	// SpoolFull reports that the spool reached its limit and that the
 	// capture stands still.
 	SpoolFull bool
+	// TxTooLargeBytes is the size of the transaction that did not fit into
+	// the spool. The chain of the segments was given up because of it.
+	//
+	// The limit of the spool is in Spool.MaxBytes: the transaction is
+	// bigger than the spool itself.
+	TxTooLargeBytes int64
 	// Idle reports that the runtime never had a peer and that it captures
 	// nothing. The primary database is on its own: the runtime waits for a
 	// peer instead of holding the write-ahead log of the primary database.
@@ -203,6 +206,9 @@ type Peer struct {
 	pending []spool.Tx
 	// spoolFull reports that the spool reached its limit.
 	spoolFull bool
+	// txTooLargeBytes is the size of the transaction that did not fit into
+	// the spool.
+	txTooLargeBytes int64
 	// snapshotRequired reports that the chain is broken.
 	snapshotRequired bool
 	// snapshotReason explains why the chain is broken.
@@ -412,6 +418,7 @@ func (p *Peer) Stats() Stats {
 	st := Stats{
 		PeerSeq:          p.threshold,
 		SpoolFull:        p.spoolFull,
+		TxTooLargeBytes:  p.txTooLargeBytes,
 		SnapshotRequired: p.snapshotRequired,
 		SnapshotReason:   p.snapshotReason,
 		Idle:             p.idle,

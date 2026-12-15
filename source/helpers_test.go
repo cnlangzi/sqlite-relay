@@ -29,11 +29,18 @@ const testDatabaseID = "primary.db"
 // newTestDriver opens a driver on a fresh database.
 func newTestDriver(t *testing.T, dir string) (*driver.Driver, string) {
 	t.Helper()
+	return newTestDriverWith(t, dir)
+}
+
+// newTestDriverWith opens a driver on a fresh database with the given
+// options.
+func newTestDriverWith(t *testing.T, dir string, opts ...driver.Option) (*driver.Driver, string) {
+	t.Helper()
 	path := filepath.Join(dir, testDatabaseID)
-	d, err := driver.Open(context.Background(),
-		driver.WithDSN(path+"?_journal_mode=WAL"),
-		driver.WithScanInterval(20*time.Millisecond),
-	)
+	d, err := driver.Open(context.Background(), append([]driver.Option{
+		driver.WithDSN(path + "?_journal_mode=WAL"),
+		driver.WithScanInterval(20 * time.Millisecond),
+	}, opts...)...)
 	if err != nil {
 		t.Fatalf("open the driver: %v", err)
 	}
@@ -175,6 +182,34 @@ func createTable(t *testing.T, d *driver.Driver) {
 	if _, err := db.Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
 		t.Fatalf("create the table: %v", err)
 	}
+}
+
+// insertBlob commits a transaction that holds a blob of the given size.
+//
+// The transaction writes more pages than the spool of the tests may hold: it
+// does not fit into the spool.
+func insertBlob(t *testing.T, d *driver.Driver, size int) {
+	t.Helper()
+	db := sql.OpenDB(d.Connector())
+	defer db.Close()
+	if _, err := db.Exec("INSERT INTO t(v) VALUES(zeroblob(?))", size); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+}
+
+// rowCount returns the number of rows of the table of the tests.
+func rowCount(t *testing.T, path string) int {
+	t.Helper()
+	db, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatalf("open %s: %v", path, err)
+	}
+	defer db.Close()
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil {
+		t.Fatalf("count the rows of %s: %v", path, err)
+	}
+	return n
 }
 
 // segmentTxs returns the transactions of the published segments of the spool.

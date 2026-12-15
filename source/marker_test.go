@@ -535,8 +535,8 @@ func TestTheRuntimeRemovesTheMarkerOfAResetChain(t *testing.T) {
 
 	// The chain of the segments is broken: the driver reports that a new
 	// snapshot is needed.
-	if err := p2.recoverChain(context.Background(), driver.ErrSnapshotRequired); err != nil {
-		t.Fatalf("recoverChain: %v", err)
+	if err := p2.breakChain(context.Background(), driver.ErrSnapshotRequired); err != nil {
+		t.Fatalf("breakChain: %v", err)
 	}
 	if m := readMarker(p2.markerPath()); m != nil {
 		t.Errorf("the marker of the chain that is gone is still on the disk: %+v", m)
