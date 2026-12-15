@@ -1255,9 +1255,7 @@ func (d *Driver) noteReclaim(res reclaimResult, err error) {
 	d.lastReclaim = time.Now()
 	d.mu.Unlock()
 	d.setReclaimStats(res)
-	if err != nil {
-		d.recordError(err)
-	}
+	d.recordError(err)
 }
 
 // setReclaimStats remembers the result of the last attempt to give the WAL
