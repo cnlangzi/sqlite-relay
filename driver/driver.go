@@ -283,6 +283,10 @@ type Driver struct {
 	// nextForce is the time the next forced reclaim may run. It is set
 	// when a forced reclaim did not bring the log below its limit.
 	nextForce time.Time
+	// forcedBytes is the size the log held when the last forced reclaim
+	// wrote its frames back. The log keeps them until the next write
+	// starts a new generation of it.
+	forcedBytes int64
 	// changeCounter is the change counter of the primary database.
 	changeCounter uint32
 	// changeCounterSet reports that the change counter is known.
@@ -511,6 +515,19 @@ func (d *Driver) CaptureAck(_ context.Context, pos Position) error {
 // A peer that asks for a baseline gets a snapshot of the database, the chain
 // starts over at that baseline.
 func (d *Driver) SetIdle(idle bool) {
+	// The header of the log is read before the lock: the lock is taken by
+	// every tick and by every scan.
+	var hdr wal.Header
+	var err error
+	if !idle {
+		hdr, err = wal.ReadHeader(d.walPath)
+		if err != nil {
+			// The log does not exist yet: the cursor stays unset and the
+			// first scan takes the generation it sees.
+			hdr = wal.Header{}
+		}
+	}
+
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.idle == idle {
@@ -532,8 +549,7 @@ func (d *Driver) SetIdle(idle bool) {
 	// The capture starts at the beginning of the current generation of the
 	// log. A log that does not exist yet has no generation: the cursor
 	// stays unset and the first scan takes the generation it sees.
-	hdr, err := wal.ReadHeader(d.walPath)
-	if err != nil {
+	if hdr.Salt1 == 0 && hdr.Salt2 == 0 {
 		return
 	}
 	d.cursor = Position{Salt1: hdr.Salt1, Salt2: hdr.Salt2, WALOffset: walOffset(0, d.pageSize)}
@@ -1188,37 +1204,45 @@ func (d *Driver) maybeForceReclaim(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	d.mu.Lock()
+	forced := d.forcedBytes
+	next := d.nextForce
+	d.mu.Unlock()
+	if forced > 0 && size <= forced {
+		// The last forced reclaim wrote the frames back. The log does not
+		// grow until the next write starts a new generation of it.
+		return
+	}
 	if size <= d.cfg.WALLimitBytes {
 		d.mu.Lock()
 		d.nextForce = time.Time{}
+		d.forcedBytes = 0
 		d.mu.Unlock()
 		return
 	}
-	d.mu.Lock()
-	next := d.nextForce
-	d.mu.Unlock()
 	if !next.IsZero() && time.Now().Before(next) {
 		return
 	}
 	res, err := d.reclaim(ctx, true)
 	d.noteReclaim(res, err)
-
-	after, aerr := d.walBytes(ctx)
-	if aerr != nil {
+	if err != nil {
 		return
 	}
-	if after <= d.cfg.WALLimitBytes {
+	if res.Done {
+		// The frames are written back. The log keeps them until the next
+		// write starts a new generation of it.
 		d.mu.Lock()
 		d.nextForce = time.Time{}
+		d.forcedBytes = size
 		d.mu.Unlock()
 		return
 	}
-	// The log did not come back below its limit: a reader holds it. The
-	// next attempt waits for the reclaim interval.
+	// The frames were not written back: a reader holds the log. The next
+	// attempt waits for the reclaim interval.
 	d.mu.Lock()
 	d.nextForce = time.Now().Add(d.cfg.ReclaimInterval)
 	d.mu.Unlock()
-	d.recordError(fmt.Errorf("driver: the write-ahead log holds %d bytes, the limit is %d bytes and the reclaim did not free the space", after, d.cfg.WALLimitBytes))
+	d.recordError(fmt.Errorf("driver: the write-ahead log holds %d bytes, the limit is %d bytes and the reclaim did not free the space", size, d.cfg.WALLimitBytes))
 }
 
 // noteReclaim remembers the outcome of a reclaim.

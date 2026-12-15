@@ -298,8 +298,18 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 	p.prod = prod
 
 	// The runtime tells the protocol when a peer connects: the capture
-	// starts when the first peer asks for a baseline.
-	cfg.Protocol.OnPeerConnected = p.onPeerConnected
+	// starts when the first peer asks for a baseline. The callback of the
+	// caller runs first.
+	if outer := cfg.Protocol.OnPeerConnected; outer != nil {
+		cfg.Protocol.OnPeerConnected = func(ctx context.Context, peerID string) error {
+			if err := outer(ctx, peerID); err != nil {
+				return err
+			}
+			return p.onPeerConnected(ctx, peerID)
+		}
+	} else {
+		cfg.Protocol.OnPeerConnected = p.onPeerConnected
+	}
 	src, err := protocol.NewSourceWithSnapshot(cfg.Protocol, protocol.NewSpoolSource(sp), prod)
 	if err != nil {
 		_ = sp.Close()
@@ -744,6 +754,11 @@ func (p *Peer) onPeerConnected(ctx context.Context, peerID string) error {
 	// driver does not write the frames back any more, so the generation of
 	// the log stays the one the chain starts in.
 	if err := p.round(ctx); err != nil {
+		// The activation failed: the runtime waits for a peer again.
+		p.drv.SetIdle(true)
+		p.mu.Lock()
+		p.idle = true
+		p.mu.Unlock()
 		return err
 	}
 	return nil

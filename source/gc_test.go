@@ -105,6 +105,55 @@ func TestTheRuntimeFreesTheSpoolWhenTheOnlyPeerIsStuck(t *testing.T) {
 
 	// The segments of the spool are collected: the space is free again.
 	if !waitFor(t, func() bool { return src.Stats().Spool.Segments == 0 }) {
-		t.Fatalf("the spool holds %d segments, want none", src.Stats().Spool.Segments)
+		t.Fatalf("the spool holds %d segments, want none: %+v", src.Stats().Spool.Segments, src.Stats())
+	}
+}
+
+// TestTheRuntimeKeepsTheChainOfThePeersThatCatchUp checks that the runtime
+// does not take the chain of the segments away from a peer that is on its
+// way through it.
+//
+// The peer that is gone does not hold the chain back: it is released and the
+// space is free again. The peer that is still working on the chain keeps it.
+func TestTheRuntimeKeepsTheChainOfThePeersThatCatchUp(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	// The spool warns about every byte it holds.
+	cfg.Spool.WarnBytes = 1
+	// Every transaction is a segment of its own.
+	cfg.Spool.SegmentMaxBytes = 1
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+
+	src, addr := startPeerAt(t, cfg)
+	epoch := chainEpoch(src)
+	// The first peer applies the first transaction only, the second one
+	// applies nothing.
+	startTestPeer(t, cfg, "peer-1", &peerSink{epoch: epoch, limit: 1}, addr)
+	startTestPeer(t, cfg, "peer-2", &peerSink{epoch: epoch}, addr)
+	if !waitFor(t, func() bool { return len(src.Stats().Peers) == 2 }) {
+		t.Fatalf("the peers did not connect: %+v", src.Stats().Peers)
+	}
+
+	for i := range 10 {
+		insert(t, d, fmt.Sprintf("row-%d", i))
+	}
+
+	// The peer that is behind is released.
+	if !waitFor(t, func() bool {
+		peer, ok := peerOf(src.Stats(), "peer-2")
+		return ok && peer.Released
+	}) {
+		t.Fatalf("the runtime did not release the peer that is behind: %+v", src.Stats().Peers)
+	}
+	// The peer that is on its way through the chain keeps the segments it
+	// did not apply yet.
+	peer, ok := peerOf(src.Stats(), "peer-1")
+	if !ok {
+		t.Fatalf("the runtime does not know the peer: %+v", src.Stats().Peers)
+	}
+	if peer.UnackedSegments == 0 {
+		t.Errorf("the runtime took the chain of the segments away from the peer that is catching up")
 	}
 }

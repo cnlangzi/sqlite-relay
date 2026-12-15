@@ -78,43 +78,27 @@ func (p *Peer) collect(ctx context.Context) error {
 		if !p.sp.Stats().Warn {
 			return nil
 		}
-		if p.releaseLaggard() {
-			continue
-		}
-		// The spool is too large and no peer is behind another one. The
-		// peers that acknowledged nothing for a while are gone or stuck:
-		// the chain is of no use to them and the space is free again. The
-		// peers find the gap when they come back and they take a new
-		// baseline.
-		if p.peersStuck() {
-			if _, err := p.sp.GC(ctx, p.durableSeq()); err != nil {
-				return err
+		if !p.releaseLaggard() {
+			// The spool is too large and no peer is behind another one. A
+			// runtime with a single peer that does not apply the chain holds
+			// the chain back: the chain is of no use to it and the space is
+			// free again. The peer finds the gap when it comes back and it
+			// takes a new baseline.
+			if p.singlePeerStuck() {
+				end, err := p.durableSeq()
+				if err != nil {
+					return err
+				}
+				p.mu.Lock()
+				p.threshold = end
+				p.mu.Unlock()
+				if _, err := p.sp.GC(ctx, end); err != nil {
+					return err
+				}
 			}
-		}
-		return nil
-	}
-}
-
-// stuckThreshold is the time the peers may not acknowledge anything before
-// the chain is of no use to them.
-//
-// The peers of a runtime that is busy catch up within a round or two. A peer
-// that acknowledges nothing for a while is gone or stuck.
-const stuckThreshold = time.Second
-
-// peersStuck reports that no peer acknowledged anything for a while.
-func (p *Peer) peersStuck() bool {
-	acks := p.proto.PeerAcks()
-	if len(acks) == 0 {
-		return false
-	}
-	oldest := time.Now()
-	for _, a := range acks {
-		if a.UpdatedAt.Before(oldest) {
-			oldest = a.UpdatedAt
+			return nil
 		}
 	}
-	return time.Since(oldest) > stuckThreshold
 }
 
 // neverHadPeer reports that no peer ever connected to the source.
@@ -238,19 +222,23 @@ func (p *Peer) gcThreshold(acks []spool.PeerAck) uint64 {
 		// Every peer was released: the threshold is the end of the chain.
 		// The segments of the chain are of no use to the peers any more,
 		// a peer that comes back finds the gap and takes a new baseline.
-		return p.durableSeq()
+		end, err := p.durableSeq()
+		if err != nil {
+			return 0
+		}
+		return end
 	}
 	return min
 }
 
 // durableSeq returns the sequence number of the last transaction that is
 // durable in the spool.
-func (p *Peer) durableSeq() uint64 {
+func (p *Peer) durableSeq() (uint64, error) {
 	ack, err := p.sp.Durable()
 	if err != nil {
-		return 0
+		return 0, err
 	}
-	return ack.Seq
+	return ack.Seq, nil
 }
 
 // effectiveSeq returns the sequence number a peer acknowledged.
@@ -272,7 +260,10 @@ func effectiveSeq(ackEpoch, ackSeq, epoch uint64) uint64 {
 // A peer that is not behind any other peer does not hold the threshold back:
 // it is not released.
 func (p *Peer) releaseLaggard() bool {
-	acks := p.proto.PeerAcks()
+	acks, err := p.sp.PeerAcks()
+	if err != nil {
+		return false
+	}
 	epoch := p.sp.Epoch()
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -290,6 +281,8 @@ func (p *Peer) releaseLaggard() bool {
 		}
 		seq := effectiveSeq(a.Epoch, a.Seq, epoch)
 		if seq >= ref {
+			// A peer that is not behind any other peer does not hold the
+			// threshold back: it is not released.
 			continue
 		}
 		if seq < lag {
@@ -302,6 +295,29 @@ func (p *Peer) releaseLaggard() bool {
 	}
 	p.released[laggard] = releasedPeer{seq: lag}
 	return true
+}
+
+// stuckThreshold is the time the single peer of a runtime may not apply the
+// chain before the chain is of no use to it.
+const stuckThreshold = 5 * time.Second
+
+// singlePeerStuck reports that the runtime has a single peer that does not
+// apply the chain.
+//
+// The peer has been on the line for a while and it did not acknowledge
+// anything: it is gone or it is stuck. The chain of the segments is of no use
+// to it and the space of the spool is free again.
+func (p *Peer) singlePeerStuck() bool {
+	acks, err := p.sp.PeerAcks()
+	if err != nil || len(acks) != 1 {
+		return false
+	}
+	a := acks[0]
+	if a.Seq != 0 {
+		// The peer applies the chain.
+		return false
+	}
+	return time.Since(a.UpdatedAt) > stuckThreshold
 }
 
 // rejoinCaughtUp releases the hold of the peers that caught up.

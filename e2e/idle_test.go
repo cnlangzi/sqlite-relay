@@ -3,7 +3,6 @@
 package e2e
 
 import (
-	"strings"
 	"testing"
 )
 
@@ -40,14 +39,13 @@ func TestThePrimaryWaitsForTheBackup(t *testing.T) {
 	r.compare()
 }
 
-// TestTheDriverReportsTheLogThatItCannotReclaim checks that the primary
-// side reports a write-ahead log that it cannot take back.
+// TestTheDriverReclaimsTheLogWithoutTheBackup checks that the primary side
+// gives the space of the write-ahead log back without waiting for the backup.
 //
 // The backup is away and the spool is full: the capture stands still and the
-// frames of the log pile up. The driver reclaims the log without waiting for
-// the acknowledgement of the backup and it reports the log it cannot take
-// back.
-func TestTheDriverReportsTheLogThatItCannotReclaim(t *testing.T) {
+// frames of the log pile up. The driver reclaims the log all the same: the
+// primary database comes first.
+func TestTheDriverReclaimsTheLogWithoutTheBackup(t *testing.T) {
 	r := newRelay(t)
 	r.writeSettings(settings{SpoolMaxBytes: 1 << 20, WALLimitBytes: 256 << 10})
 	r.startPrimary()
@@ -62,10 +60,12 @@ func TestTheDriverReportsTheLogThatItCannotReclaim(t *testing.T) {
 	}
 	r.insert(2000)
 
-	// The log of the primary grew over its limit: the driver reports it.
+	// The driver gave the space of the log back without waiting for the
+	// acknowledgement of the backup.
 	if !waitFor(catchUpTimeout, func() bool {
-		return strings.Contains(r.sourceStats().Driver.LastError, "the write-ahead log holds")
+		reclaim := r.sourceStats().Driver.Reclaim
+		return reclaim.Done && reclaim.Frames > 0
 	}) {
-		t.Errorf("the driver did not report the log: %+v", r.sourceStats().Driver)
+		t.Errorf("the driver did not reclaim the log: %+v", r.sourceStats().Driver.Reclaim)
 	}
 }

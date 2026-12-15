@@ -1361,8 +1361,8 @@ func (r *relay) waitCatchUp() {
 	}) {
 		src := r.sourceStats()
 		bck := r.backupStats()
-		r.t.Fatalf("the backup did not catch up: the source captured %d, the backup applied %d, the source holds the acknowledgement %d, the spool is full: %t",
-			src.CapturedSeq, bck.AppliedSeq, src.PeerSeq, src.SpoolFull)
+		r.t.Fatalf("the backup did not catch up: the source captured %d, the backup applied %d, the source holds the acknowledgement %d, the spool is full: %t, source error: %q, backup error: %q, backup state: %q",
+			src.CapturedSeq, bck.AppliedSeq, src.PeerSeq, src.SpoolFull, src.LastError, bck.LastError, bck.State)
 	}
 }
 

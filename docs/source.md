@@ -193,10 +193,10 @@ threshold back and the segments it did not apply stay on the disk. When the
 spool holds more bytes than `WarnBytes`, the runtime lets the peer that is the
 most behind go: it does not hold the threshold back any more and the segments
 it did not apply are collected. The peer does not lose anything, it finds the
-gap when it comes back and it takes a new snapshot. When the spool is still too
-large, no peer is behind another one and no peer acknowledged anything for a
-while, the end of the chain is the threshold: the chain is of no use to the
-peers and the space is free again.
+gap when it comes back and it takes a new snapshot. When every peer is gone,
+the end of the chain is the threshold: the chain is of no use to the peers and
+the space is free again. The same holds for a runtime with a single peer that
+does not apply the chain: the chain is of no use to it.
 
 A runtime that never had a peer waits for a peer: it captures nothing and
 the segments of the spool stay empty. A peer that connects later has no
