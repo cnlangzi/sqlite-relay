@@ -271,7 +271,10 @@ log back. The write lock stops the business writers for the time the
 checkpoint takes. The stall stays below the busy timeout of the connections,
 so a business write waits instead of failing.
 
-`Stats` reports the stall and the outcome of the last reclaim.
+`Stats` reports the stall and the outcome of the last reclaim. A reclaim that
+gave up is not a failure of the driver: the business was busy, the log is
+given back on the next round and the reason of the attempt is reported in
+`Stats.Reclaim`.
 
 `TruncateOnReclaim` lets the reclaim shrink the WAL file. SQLite does not
 let a truncate run while the write lock is held, so a transaction that is
@@ -410,7 +413,7 @@ The snapshot path does not need the quiesce.
 
 `Stats` reports the state of the driver: the generation of the log, the
 capture cursor, the acknowledged position, the frames of the log, the
-checkpoint, the reclaim and the last error.
+checkpoint, the reclaim and the failure of the driver.
 
 | Field | Meaning |
 |---|---|
@@ -431,6 +434,17 @@ while it captured, `WALFrames` is the number of frames SQLite reports for
 the log at the moment the statistics are taken. The two agree unless the log
 moved between the two reads. The frames of a transaction that did not commit
 are in neither of them.
+
+`LastError` holds the failure of the driver itself: a broken invariant of a
+managed connection, a checkpoint that failed, a panic in the WAL hook, a
+snapshot that did not come out, a log that grew over its limit. It is the
+state of the driver and not the history of every failure it ran into: a
+failure of the business that is over does not go there.
+
+A reclaim that gave up is a failure of the business that is over. The driver
+tried to hold the business and could not do it in time, the log is given back
+on the next round and the outcome of the attempt is reported in
+`Stats.Reclaim` with `Done`, `Reason` and `Stall`.
 
 ## Not supported
 

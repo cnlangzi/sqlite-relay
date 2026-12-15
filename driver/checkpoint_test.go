@@ -695,3 +695,54 @@ func TestTheReclaimGivesTheHoldBackWhenItGivesUp(t *testing.T) {
 		t.Error("the reclaim left the gate closed")
 	}
 }
+
+// TestTheReclaimThatGaveUpIsNotTheErrorOfTheDriver checks that a reclaim that
+// gave up does not stay in the error of the driver.
+//
+// The business was busy: the reclaim gave up and the log is given back on the
+// next round. The driver is not in trouble, the outcome of the attempt is
+// reported in the statistics of the reclaim.
+func TestTheReclaimThatGaveUpIsNotTheErrorOfTheDriver(t *testing.T) {
+	d, db, _ := newTestDriver(t,
+		WithQuiescer(conn.NewGate()),
+		WithScanInterval(time.Hour),
+		// The reclaim runs on every round: the test drives it.
+		WithReclaimBytes(1),
+		// The stall budget is half of the busy timeout.
+		WithBusyTimeout(200*time.Millisecond),
+	)
+	createTable(t, db)
+	insert(t, db, "a")
+	ackAll(t, d)
+
+	// A reader that holds its rows open: the hold cannot drain.
+	rows, err := db.Query("SELECT count(*) FROM t")
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	defer rows.Close()
+
+	d.maybeReclaim(context.Background())
+	st := d.Stats()
+	if st.Reclaim.Done {
+		t.Errorf("the reclaim wrote the log back while a reader held it: %+v", st.Reclaim)
+	}
+	if !strings.Contains(st.Reclaim.Reason, "the business could not be held in time") {
+		t.Errorf("the reclaim does not explain that the business was busy: %+v", st.Reclaim)
+	}
+	if st.LastError != "" {
+		t.Errorf("the driver holds the error %q of a reclaim that gave up", st.LastError)
+	}
+
+	// The reader is gone: the reclaim writes the log back and the driver is
+	// still not in trouble.
+	rows.Close()
+	d.maybeReclaim(context.Background())
+	st = d.Stats()
+	if !st.Reclaim.Done {
+		t.Errorf("the reclaim did not write the log back: %+v", st.Reclaim)
+	}
+	if st.LastError != "" {
+		t.Errorf("the driver holds the error %q after a reclaim that worked", st.LastError)
+	}
+}

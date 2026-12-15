@@ -1246,6 +1246,10 @@ func (d *Driver) maybeForceReclaim(ctx context.Context) {
 }
 
 // noteReclaim remembers the outcome of a reclaim.
+//
+// A reclaim that gave up is not a failure of the driver: the business was
+// busy and the log is given back on the next round. The outcome of the
+// attempt is reported in the statistics of the reclaim.
 func (d *Driver) noteReclaim(res reclaimResult, err error) {
 	d.mu.Lock()
 	d.lastReclaim = time.Now()
@@ -1253,10 +1257,6 @@ func (d *Driver) noteReclaim(res reclaimResult, err error) {
 	d.setReclaimStats(res)
 	if err != nil {
 		d.recordError(err)
-		return
-	}
-	if !res.Done {
-		d.recordError(fmt.Errorf("driver: the WAL was not reclaimed: %s", res.Reason))
 	}
 }
 
