@@ -200,6 +200,11 @@ type Peer struct {
 	// connect at the same time: only the first one activates the runtime.
 	activateMu sync.Mutex
 
+	// abandonMu serializes the abandon of the chain. The capture and the
+	// collection may give the chain up at the same time: the chain is given
+	// up once.
+	abandonMu sync.Mutex
+
 	// mu guards the state below.
 	mu sync.Mutex
 	// pending holds the transactions that did not fit into the spool.

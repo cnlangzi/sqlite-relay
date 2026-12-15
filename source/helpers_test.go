@@ -197,6 +197,20 @@ func insertBlob(t *testing.T, d *driver.Driver, size int) {
 	}
 }
 
+// testTx returns a transaction with the given sequence number and pages.
+//
+// The pages are the size of the pages of the primary database of the tests.
+func testTx(seq uint64, pages int) spool.Tx {
+	tx := spool.Tx{
+		Pos:         spool.Pos{Salt1: 7, Salt2: 9, Frame: seq, WALOffset: int64(seq) * 4096},
+		CommitPages: 4,
+	}
+	for i := range pages {
+		tx.Pages = append(tx.Pages, spool.Page{Pgno: uint32(i + 1), Data: make([]byte, 4096)})
+	}
+	return tx
+}
+
 // rowCount returns the number of rows of the table of the tests.
 func rowCount(t *testing.T, path string) int {
 	t.Helper()

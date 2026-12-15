@@ -170,7 +170,10 @@ the chain breaks: the peers take a new baseline.
 The frames of the log stay in the log while the spool is full and the log
 grows. The runtime gives the chain of the segments up when the log grows past
 the limit of the spool, see
-[the chain that is given up](#the-chain-that-is-given-up).
+[the chain that is given up](#the-chain-that-is-given-up). The limit of the
+driver counts the frames that are not in the database file yet and the limit
+of the runtime counts the size of the log: the driver reaches its limit
+first.
 
 The capacity and the age of the backlog are reported by the statistics of the
 runtime.

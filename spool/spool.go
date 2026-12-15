@@ -462,7 +462,7 @@ func (s *Spool) DatabaseID() string {
 // numbers survive a restart and they do not belong to the driver.
 //
 // The transaction is not written when the segment is full (ErrSegmentFull),
-// when the spool reached its size limit (ErrSpoolFull) and when the
+// when the spool reached its size limit (ErrSpoolFull) or when the
 // transaction is bigger than the whole spool (ErrTxTooLarge). The caller
 // closes the segment and retries the transaction in the first case.
 func (s *Spool) Append(ctx context.Context, tx Tx) error {

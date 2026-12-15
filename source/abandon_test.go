@@ -18,6 +18,7 @@ import (
 
 	"github.com/cnlangzi/sqlite-relay/driver"
 	"github.com/cnlangzi/sqlite-relay/protocol"
+	"github.com/cnlangzi/sqlite-relay/spool"
 )
 
 // abandonConfig returns the configuration of a runtime that gives its chain
@@ -229,6 +230,67 @@ func TestTheRuntimeKeepsTheChainWhenTheLogCannotBeWrittenBack(t *testing.T) {
 	}
 	if st.Abandons != 0 {
 		t.Errorf("the runtime gave %d chains up, want none", st.Abandons)
+	}
+}
+
+// TestTheCollectionGivesTheChainUpWhenATransactionDoesNotFit checks that the
+// collection gives the chain up when it finds a transaction that does not fit
+// into the spool.
+//
+// The capture round and the collection write the transactions that did not fit
+// into the spool: the chain is given up in both cases. A transaction that does
+// not fit into the spool is never written into it: the chain would have a
+// hole and the peers would never get the frames of the transaction.
+func TestTheCollectionGivesTheChainUpWhenATransactionDoesNotFit(t *testing.T) {
+	dir := t.TempDir()
+	cfg := abandonConfig(t, dir)
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+
+	src, addr := startPeerAt(t, cfg)
+	startTestPeer(t, cfg, "peer-1", &peerSink{epoch: chainEpoch(src), limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool { return !src.Stats().Idle }) {
+		t.Fatal("the peer did not start the capture")
+	}
+
+	// The capture stands still: the round does not write the transactions
+	// that wait for the spool.
+	ctx := context.Background()
+	resume, err := src.Suspend(ctx)
+	if err != nil {
+		t.Fatalf("suspend the capture: %v", err)
+	}
+	defer resume()
+
+	// The business writes into the log: it grows past the limit of the spool.
+	db := sql.OpenDB(d.Connector())
+	defer db.Close()
+	for range 50 {
+		if _, err := db.Exec("INSERT INTO t(v) VALUES('row')"); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+	if got := src.Stats().Driver.WALBytes; got <= cfg.Spool.MaxBytes {
+		t.Fatalf("the log holds %d bytes, want more than the %d bytes of the spool", got, cfg.Spool.MaxBytes)
+	}
+
+	// The transactions that did not fit into the spool: the small one fits
+	// into it now and the big one does not fit into it at all.
+	src.setPending([]spool.Tx{testTx(1, 1), testTx(2, 32)}, spool.ErrSpoolFull)
+
+	if err := src.abandonIfTooLarge(ctx); err != nil {
+		t.Fatalf("abandonIfTooLarge: %v", err)
+	}
+	st := src.Stats()
+	if st.Abandons != 1 {
+		t.Errorf("the runtime gave %d chains up, want 1", st.Abandons)
+	}
+	if !st.SnapshotRequired {
+		t.Error("the runtime does not report that the peers need a new baseline")
+	}
+	if !strings.Contains(st.SnapshotReason, "does not fit into the spool") {
+		t.Errorf("the reason does not name the transaction that did not fit: %q", st.SnapshotReason)
 	}
 }
 
