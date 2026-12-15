@@ -381,10 +381,17 @@ func TestTheStatusReportsTheStateOfTheRelay(t *testing.T) {
 			t.Error("the source does not report the failure of the capture")
 		}
 		// The frames of the log that the spool does not hold stay in the
-		// log.
-		if st.Driver.Checkpoint.Checkpointed > int(st.Driver.AckPosition.Frame) {
+		// log. The frames of a generation of the log start over: the
+		// comparison only holds when the acknowledgement and the backfill
+		// belong to the same generation. The runtime writes the log back
+		// when it gives the chain up: the frames are in the database file
+		// then.
+		ack := st.Driver.AckPosition
+		gen := st.Driver.Generation
+		if st.Abandons == 0 && ack.Salt1 == gen.Salt1 && ack.Salt2 == gen.Salt2 &&
+			st.Driver.Checkpoint.Checkpointed > int(ack.Frame) {
 			t.Errorf("the driver wrote %d frames back, the spool holds %d of them",
-				st.Driver.Checkpoint.Checkpointed, st.Driver.AckPosition.Frame)
+				st.Driver.Checkpoint.Checkpointed, ack.Frame)
 		}
 	})
 
