@@ -379,6 +379,13 @@ func (d *Driver) reclaim(ctx context.Context, force bool) (reclaimResult, error)
 	if err != nil {
 		return reclaimResult{Reason: "the frame count could not be read", Stall: time.Since(start)}, err
 	}
+	// A forced reclaim writes the frames back that the consumer did not
+	// acknowledge: they are lost. The driver counts them while the write
+	// lock holds the generation in place, before the reclaim writes them
+	// back, so that it can report the ones it did not capture.
+	if force {
+		d.noteWALBoundary(log)
+	}
 	if !force {
 		if err := d.waitForAck(ctx, uint64(log), time.Now().Add(d.stallBudget()), time.Millisecond); err != nil {
 			res := reclaimResult{
