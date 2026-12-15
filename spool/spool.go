@@ -89,6 +89,8 @@ const (
 	defaultSyncInterval    = time.Second
 	defaultSyncBytes       = 4 << 20
 	defaultSegmentMaxBytes = 8 << 20
+	defaultWarnBytes       = 512 << 20
+	defaultMaxBytes        = 1 << 30
 )
 
 // Config configures a Spool.
@@ -109,10 +111,11 @@ type Config struct {
 	SyncBytes int64
 	// SegmentMaxBytes is the size a segment may not grow beyond.
 	SegmentMaxBytes int64
-	// MaxBytes is the size the spool may not grow beyond. Zero means no
-	// limit.
+	// MaxBytes is the size the spool may not grow beyond. A value that is
+	// not greater than zero is the default: one gigabyte.
 	MaxBytes int64
-	// WarnBytes is the size the spool warns about. Zero means no warning.
+	// WarnBytes is the size the spool warns about. A value that is not
+	// greater than zero is the default: 512 megabytes.
 	WarnBytes int64
 	// Retention is the time a segment is kept after every peer
 	// acknowledged it.
@@ -129,6 +132,12 @@ func (c Config) withDefaults() Config {
 	}
 	if c.SegmentMaxBytes <= 0 {
 		c.SegmentMaxBytes = defaultSegmentMaxBytes
+	}
+	if c.WarnBytes <= 0 {
+		c.WarnBytes = defaultWarnBytes
+	}
+	if c.MaxBytes <= 0 {
+		c.MaxBytes = defaultMaxBytes
 	}
 	return c
 }
@@ -235,6 +244,10 @@ type Stats struct {
 	UnackedAge time.Duration
 	// Warn reports that the spool holds more bytes than it should.
 	Warn bool
+	// WarnBytes is the size the spool warns about.
+	WarnBytes int64
+	// MaxBytes is the size the spool may not grow beyond.
+	MaxBytes int64
 	// DiskFreeBytes is the number of bytes that are left on the file
 	// system of the spool.
 	DiskFreeBytes int64
@@ -1032,6 +1045,8 @@ func (s *Spool) Stats() Stats {
 		DiskFreeBytes: diskFree(s.dir),
 		Broken:        s.broken,
 		BrokenReason:  s.reason,
+		WarnBytes:     s.cfg.WarnBytes,
+		MaxBytes:      s.cfg.MaxBytes,
 	}
 	if ack, err := s.peerAckSeqAllLocked(); err == nil {
 		st.PeerAckSeq = ack

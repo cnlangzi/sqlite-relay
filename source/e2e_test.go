@@ -123,38 +123,33 @@ func TestTheRelayMovesTheIncrementsToTheBackup(t *testing.T) {
 	}
 }
 
-// TestTheRelayCapturesWithoutABackup checks that the primary side captures
-// the increments when the backup is not connected.
+// TestTheRelayCapturesNothingWithoutABackup checks that the primary side
+// captures nothing when no backup ever connected.
 //
-// The capture acknowledgement does not wait for the backup: the primary
-// database keeps the frames of the log only as long as the increments are
-// not in the local spool.
-func TestTheRelayCapturesWithoutABackup(t *testing.T) {
+// The primary database is on its own: the relay does not read the log and it
+// does not write the segments of the spool.
+func TestTheRelayCapturesNothingWithoutABackup(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
 	createTable(t, d)
 
-	p := startPeer(t, cfg)
+	p := startRuntime(t, cfg)
 	for i := range 10 {
 		insert(t, d, string(rune('a'+i)))
 	}
 
-	if !waitFor(t, func() bool { return p.Stats().CapturedSeq >= 10 }) {
-		t.Fatalf("the runtime captured %d transactions, want 10", p.Stats().CapturedSeq)
+	time.Sleep(200 * time.Millisecond)
+	st := p.Stats()
+	if st.CapturedSeq != 0 {
+		t.Errorf("the runtime captured %d transactions, want none", st.CapturedSeq)
 	}
-	// No peer holds the chain back: the segments of the spool are
-	// collected and the threshold is the durable sequence number.
-	if !waitFor(t, func() bool {
-		st := p.Stats()
-		return st.Spool.Segments == 0 && st.PeerSeq == st.CapturedSeq && st.LagSeq == 0
-	}) {
-		t.Errorf("the spool holds %d segments, the threshold is %d and the source captured %d transactions",
-			p.Stats().Spool.Segments, p.Stats().PeerSeq, p.Stats().CapturedSeq)
+	if st.Spool.Segments != 0 {
+		t.Errorf("the spool holds %d segments, want none", st.Spool.Segments)
 	}
-	// The driver writes the frames of the log back, the increments are
-	// durable in the spool.
+	// The driver writes the frames of the log back: the log of the primary
+	// database does not grow.
 	if !waitFor(t, func() bool { return p.Stats().Driver.Checkpoint.Checkpointed > 0 }) {
 		t.Errorf("the driver did not write the frames back: %+v", p.Stats().Driver.Checkpoint)
 	}
@@ -175,14 +170,9 @@ func TestTheRelayGivesTheBaselineToTheBackupThatComesLate(t *testing.T) {
 	insert(t, d, "a")
 
 	src, addr := startPeerAt(t, cfg)
-	// The runtime collects the segments of the spool: no peer ever
-	// connected.
-	if !waitFor(t, func() bool {
-		st := src.Stats()
-		return st.Spool.DurableSeq > 0 && st.Spool.Segments == 0
-	}) {
-		t.Fatalf("the spool holds %d segments after %d durable transactions, want none",
-			src.Stats().Spool.Segments, src.Stats().Spool.DurableSeq)
+	// The runtime waits for a peer: the chain of the segments is empty.
+	if !waitFor(t, func() bool { return src.Stats().Idle }) {
+		t.Fatal("the runtime does not wait for a peer")
 	}
 
 	backups := filepath.Join(dir, "backups")

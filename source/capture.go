@@ -105,7 +105,13 @@ func (p *Peer) captureRound(ctx context.Context) error {
 // due and the durable acknowledgement of the spool is handed to the driver.
 // The acknowledgement is only handed over when the increments crossed the
 // persistence barrier of the spool: it does not wait for the peers.
+//
+// A runtime that is idle captures nothing: the driver is not scanned, the
+// spool stays empty and the driver keeps the frames of the log on its own.
 func (p *Peer) round(ctx context.Context) error {
+	if p.isIdle() {
+		return nil
+	}
 	// The transactions that did not fit into the spool are written first:
 	// they are older than the ones a new scan brings.
 	if err := p.writePending(ctx); err != nil {

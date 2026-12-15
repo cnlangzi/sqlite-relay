@@ -1,42 +1,45 @@
 package source
 
 import (
-	"context"
-	"path/filepath"
+	"fmt"
 	"testing"
 	"time"
-
-	"github.com/cnlangzi/sqlite-relay/driver"
 )
 
-// TestTheRuntimeCollectsTheSpoolWhenNoPeerConnected checks that the runtime
-// collects the segments of the spool when no peer ever connected.
+// TestTheRuntimeCapturesNothingWhenNoPeerConnected checks that the runtime
+// captures nothing while no peer ever connected.
 //
-// There is no backup to keep: the segments are of no use to anyone and the
-// retention of the configuration does not hold them back.
-func TestTheRuntimeCollectsTheSpoolWhenNoPeerConnected(t *testing.T) {
+// The primary database is on its own: the runtime does not read the log, it
+// does not write the segments of the spool and it does not acknowledge the
+// capture.
+func TestTheRuntimeCapturesNothingWhenNoPeerConnected(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
-	// The segments are kept for a long time: the runtime collects them
-	// anyway.
-	cfg.Spool.Retention = time.Hour
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
 	createTable(t, d)
-	insert(t, d, "a")
 
-	p := startPeer(t, cfg)
-	// The increments are durable and the segments that hold them are gone.
-	if !waitFor(t, func() bool {
-		st := p.Stats()
-		return st.Spool.DurableSeq > 0 && st.Spool.Segments == 0 && st.PeerSeq == st.CapturedSeq
-	}) {
-		t.Fatalf("the spool holds %d segments after %d durable transactions, want none",
-			p.Stats().Spool.Segments, p.Stats().Spool.DurableSeq)
+	p := startRuntime(t, cfg)
+	for i := range 10 {
+		insert(t, d, fmt.Sprintf("row-%d", i))
 	}
-	// The segments are gone from the disk.
+
+	// The runtime waits for a peer: it captures nothing.
+	time.Sleep(200 * time.Millisecond)
+	st := p.Stats()
+	if !st.Idle {
+		t.Error("the runtime does not report that it is idle")
+	}
+	if st.CapturedSeq != 0 {
+		t.Errorf("the runtime captured %d transactions, want none", st.CapturedSeq)
+	}
 	if txs := segmentTxs(t, cfg.Spool.Root); len(txs) != 0 {
-		t.Errorf("the segments directory holds %d transactions, want none", len(txs))
+		t.Errorf("the spool holds %d transactions, want none", len(txs))
+	}
+	// The driver gives the space of the log back: the log of the primary
+	// database does not grow.
+	if !waitFor(t, func() bool { return p.Stats().Driver.Checkpoint.Checkpointed > 0 }) {
+		t.Errorf("the driver did not write the frames of the log back: %+v", p.Stats().Driver.Checkpoint)
 	}
 }
 
@@ -54,8 +57,9 @@ func TestTheRuntimeKeepsTheSegmentsWhenAPeerConnected(t *testing.T) {
 	insert(t, d, "a")
 
 	src, addr := startPeerAt(t, cfg)
+	epoch := chainEpoch(src)
 	// The peer applies nothing: it holds the segments of the spool.
-	startTestPeer(t, cfg, "peer-1", &peerSink{}, addr)
+	startTestPeer(t, cfg, "peer-1", &peerSink{epoch: epoch}, addr)
 	if !waitFor(t, func() bool { return len(src.Stats().Peers) == 1 }) {
 		t.Fatalf("the peer did not connect: %+v", src.Stats().Peers)
 	}
@@ -70,51 +74,86 @@ func TestTheRuntimeKeepsTheSegmentsWhenAPeerConnected(t *testing.T) {
 	}
 }
 
-// TestTheRuntimeDoesNotStandStillWhenNoPeerConnected checks that the runtime
-// keeps capturing when the spool is full and no peer ever connected.
+// TestTheRuntimeFreesTheSpoolWhenTheOnlyPeerIsStuck checks that the runtime
+// frees the space of the spool when the only peer of the runtime is stuck.
 //
-// The segments of the spool are collected: the capture has room again, the
-// acknowledgement of the capture reaches the driver and the driver gives the
-// space of the log back.
-func TestTheRuntimeDoesNotStandStillWhenNoPeerConnected(t *testing.T) {
+// The peer does not acknowledge the chain: it holds the segments of the spool
+// back. The runtime lets it go when the spool grows over its limit and the
+// segments are collected.
+func TestTheRuntimeFreesTheSpoolWhenTheOnlyPeerIsStuck(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
-	// The spool holds a few transactions only.
-	cfg.Spool.MaxBytes = 64 << 10
-	// The driver tries to give the space of the log back often.
-	d, err := driver.Open(context.Background(),
-		driver.WithDSN(filepath.Join(dir, testDatabaseID)+"?_journal_mode=WAL"),
-		driver.WithScanInterval(20*time.Millisecond),
-		driver.WithReclaimBytes(1),
-		driver.WithReclaimInterval(50*time.Millisecond),
-		driver.WithReclaimTimeout(500*time.Millisecond),
-	)
-	if err != nil {
-		t.Fatalf("open the driver: %v", err)
-	}
-	t.Cleanup(func() { d.Close() })
+	// The spool warns about every byte it holds.
+	cfg.Spool.WarnBytes = 1
+	// Every transaction is a segment of its own.
+	cfg.Spool.SegmentMaxBytes = 1
+	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
 	createTable(t, d)
 
-	p := startPeer(t, cfg)
-	for i := range 50 {
-		insert(t, d, string(rune('a'+i)))
+	src, addr := startPeerAt(t, cfg)
+	epoch := chainEpoch(src)
+	// The peer applies nothing: it holds the segments of the spool.
+	startTestPeer(t, cfg, "peer-1", &peerSink{epoch: epoch}, addr)
+	if !waitFor(t, func() bool { return len(src.Stats().Peers) == 1 }) {
+		t.Fatalf("the peer did not connect: %+v", src.Stats().Peers)
 	}
 
-	// The increments do not fit into the spool: the capture stands still
-	// until the collection frees the space.
-	if !waitFor(t, func() bool { return p.Stats().CapturedSeq >= 51 }) {
-		t.Errorf("the runtime captured %d transactions, want 51", p.Stats().CapturedSeq)
+	for i := range 10 {
+		insert(t, d, fmt.Sprintf("row-%d", i))
 	}
-	if p.Stats().SpoolFull {
-		t.Error("the runtime stands still: the spool is full")
+
+	// The segments of the spool are collected: the space is free again.
+	if !waitFor(t, func() bool { return src.Stats().Spool.Segments == 0 }) {
+		t.Fatalf("the spool holds %d segments, want none: %+v", src.Stats().Spool.Segments, src.Stats())
 	}
-	// The acknowledgement of the capture reaches the driver.
-	if !waitFor(t, func() bool { return p.Stats().Driver.AckPosition.Frame > 0 }) {
-		t.Errorf("the driver holds no acknowledged position: %+v", p.Stats().Driver)
+}
+
+// TestTheRuntimeKeepsTheChainOfThePeersThatCatchUp checks that the runtime
+// does not take the chain of the segments away from a peer that is on its
+// way through it.
+//
+// The peer that is gone does not hold the chain back: it is released and the
+// space is free again. The peer that is still working on the chain keeps it.
+func TestTheRuntimeKeepsTheChainOfThePeersThatCatchUp(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	// The spool warns about every byte it holds.
+	cfg.Spool.WarnBytes = 1
+	// Every transaction is a segment of its own.
+	cfg.Spool.SegmentMaxBytes = 1
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+
+	src, addr := startPeerAt(t, cfg)
+	epoch := chainEpoch(src)
+	// The first peer applies the first transaction only, the second one
+	// applies nothing.
+	startTestPeer(t, cfg, "peer-1", &peerSink{epoch: epoch, limit: 1}, addr)
+	startTestPeer(t, cfg, "peer-2", &peerSink{epoch: epoch}, addr)
+	if !waitFor(t, func() bool { return len(src.Stats().Peers) == 2 }) {
+		t.Fatalf("the peers did not connect: %+v", src.Stats().Peers)
 	}
-	// The driver gives the space of the log back.
-	if !waitFor(t, func() bool { return p.Stats().Driver.Reclaim.Done }) {
-		t.Errorf("the driver did not give the space of the log back: %+v", p.Stats().Driver.Reclaim)
+
+	for i := range 10 {
+		insert(t, d, fmt.Sprintf("row-%d", i))
+	}
+
+	// The peer that is behind is released.
+	if !waitFor(t, func() bool {
+		peer, ok := peerOf(src.Stats(), "peer-2")
+		return ok && peer.Released
+	}) {
+		t.Fatalf("the runtime did not release the peer that is behind: %+v", src.Stats().Peers)
+	}
+	// The peer that is on its way through the chain keeps the segments it
+	// did not apply yet.
+	peer, ok := peerOf(src.Stats(), "peer-1")
+	if !ok {
+		t.Fatalf("the runtime does not know the peer: %+v", src.Stats().Peers)
+	}
+	if peer.UnackedSegments == 0 {
+		t.Errorf("the runtime took the chain of the segments away from the peer that is catching up")
 	}
 }

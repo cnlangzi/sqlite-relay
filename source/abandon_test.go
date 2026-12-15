@@ -63,8 +63,9 @@ func TestTheRuntimeGivesTheChainUpWhenTheLogGrowsPastItsLimit(t *testing.T) {
 
 	src, addr := startPeerAt(t, cfg)
 	// The peer connects and the runtime knows it: the segments of the chain
-	// are kept.
-	stop, _ := startTestPeer(t, cfg, "peer-1", &peerSink{limit: math.MaxUint64}, addr)
+	// are kept. The chain of a runtime that never had a peer starts over when
+	// the first peer connects: the peer joins the chain that is new.
+	stop, _ := startTestPeer(t, cfg, "peer-1", &peerSink{epoch: chainEpoch(src), limit: math.MaxUint64}, addr)
 	if !waitFor(t, func() bool {
 		acks, err := src.sp.PeerAcks()
 		return err == nil && len(acks) > 0
@@ -143,7 +144,9 @@ func TestTheRuntimeKeepsTheChainWhenTheLogGrowsAndTheCaptureMoves(t *testing.T) 
 	cfg.Driver = d
 	createTable(t, d)
 
-	src, _ := startPeerAt(t, cfg)
+	src, addr := startPeerAt(t, cfg)
+	// The peer connects: the runtime captures and the capture moves.
+	startTestPeer(t, cfg, "peer-1", &peerSink{epoch: chainEpoch(src), limit: math.MaxUint64}, addr)
 	for i := range 20 {
 		insert(t, d, fmt.Sprintf("row-%d", i))
 	}
@@ -170,8 +173,9 @@ func TestThePeerThatComesBackAfterTheRotationNeedsANewBaseline(t *testing.T) {
 
 	src, addr := startPeerAt(t, cfg)
 	// The peer connects and the runtime knows it: the segments of the chain
-	// are kept.
-	stop, _ := startTestPeer(t, cfg, "peer-1", &peerSink{limit: math.MaxUint64}, addr)
+	// are kept. The chain of a runtime that never had a peer starts over when
+	// the first peer connects: the peer joins the chain that is new.
+	stop, _ := startTestPeer(t, cfg, "peer-1", &peerSink{epoch: chainEpoch(src), limit: math.MaxUint64}, addr)
 	if !waitFor(t, func() bool {
 		acks, err := src.sp.PeerAcks()
 		return err == nil && len(acks) > 0

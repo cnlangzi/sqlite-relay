@@ -316,7 +316,12 @@ func (r *relay) waitProgramCatchUp(applied func() uint64) {
 	since := time.Time{}
 	seq := uint64(0)
 	if !waitFor(catchUpTimeout, func() bool {
-		captured := r.sourceStats().CapturedSeq
+		src := r.sourceStats()
+		if src.Idle {
+			// The source waits for the backup: the capture did not start.
+			return false
+		}
+		captured := src.CapturedSeq
 		got := applied()
 		if got != captured {
 			since = time.Time{}

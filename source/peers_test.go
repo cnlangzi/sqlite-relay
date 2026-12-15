@@ -98,8 +98,9 @@ func TestTheRuntimeServesSeveralPeers(t *testing.T) {
 	insert(t, d, "b")
 
 	src, addr := startPeerAt(t, cfg)
-	first := &peerSink{limit: math.MaxUint64}
-	second := &peerSink{limit: math.MaxUint64}
+	epoch := chainEpoch(src)
+	first := &peerSink{epoch: epoch, limit: math.MaxUint64}
+	second := &peerSink{epoch: epoch, limit: math.MaxUint64}
 	startTestPeer(t, cfg, "peer-1", first, addr)
 	startTestPeer(t, cfg, "peer-2", second, addr)
 
@@ -114,8 +115,12 @@ func TestTheRuntimeServesSeveralPeers(t *testing.T) {
 	// The acknowledgement of every peer is in the file of the peer.
 	peers := filepath.Join(dir, "spool", testDatabaseID, "peers")
 	for _, id := range []string{"peer-1", "peer-2"} {
-		if _, err := os.Stat(filepath.Join(peers, id+".ack")); err != nil {
-			t.Errorf("the acknowledgement of %s is missing: %v", id, err)
+		path := filepath.Join(peers, id+".ack")
+		if !waitFor(t, func() bool {
+			_, err := os.Stat(path)
+			return err == nil
+		}) {
+			t.Errorf("the acknowledgement of %s is missing", id)
 		}
 	}
 }
@@ -132,8 +137,9 @@ func TestTheStatsShowThePeers(t *testing.T) {
 	insert(t, d, "b")
 
 	src, addr := startPeerAt(t, cfg)
-	first := &peerSink{limit: math.MaxUint64}
-	second := &peerSink{limit: 1}
+	epoch := chainEpoch(src)
+	first := &peerSink{epoch: epoch, limit: math.MaxUint64}
+	second := &peerSink{epoch: epoch, limit: 1}
 	startTestPeer(t, cfg, "peer-1", first, addr)
 	startTestPeer(t, cfg, "peer-2", second, addr)
 
@@ -186,10 +192,11 @@ func TestTheStatsShowTheUnacknowledgedVolumeOfThePeers(t *testing.T) {
 	insert(t, d, "b")
 
 	src, addr := startPeerAt(t, cfg)
+	epoch := chainEpoch(src)
 	// The first peer applies the whole chain, the second one stops after
 	// the first transaction.
-	startTestPeer(t, cfg, "peer-1", &peerSink{limit: math.MaxUint64}, addr)
-	startTestPeer(t, cfg, "peer-2", &peerSink{limit: 1}, addr)
+	startTestPeer(t, cfg, "peer-1", &peerSink{epoch: epoch, limit: math.MaxUint64}, addr)
+	startTestPeer(t, cfg, "peer-2", &peerSink{epoch: epoch, limit: 1}, addr)
 
 	// The spool keeps the segments that the second peer did not apply: the
 	// volume of the chain is the volume of that peer.
@@ -240,9 +247,10 @@ func TestTheStatsCountTheVolumeOfTheReleasedPeerAsALowerBound(t *testing.T) {
 	}
 
 	src, addr := startPeerAt(t, cfg)
+	epoch := chainEpoch(src)
 	// The first peer keeps up, the second one applies nothing.
-	startTestPeer(t, cfg, "peer-1", &peerSink{limit: math.MaxUint64}, addr)
-	startTestPeer(t, cfg, "peer-2", &peerSink{}, addr)
+	startTestPeer(t, cfg, "peer-1", &peerSink{epoch: epoch, limit: math.MaxUint64}, addr)
+	startTestPeer(t, cfg, "peer-2", &peerSink{epoch: epoch}, addr)
 
 	// The peer that is behind is released and the segments it missed are
 	// collected: they do not hold the chain back any more.
@@ -284,10 +292,11 @@ func TestTheRuntimeReleasesThePeerThatIsBehind(t *testing.T) {
 	}
 
 	src, addr := startPeerAt(t, cfg)
+	epoch := chainEpoch(src)
 	// The first peer applies the first segment and fails on the next one.
-	first := &peerSink{limit: 1}
+	first := &peerSink{epoch: epoch, limit: 1}
 	// The second peer applies nothing.
-	second := &peerSink{}
+	second := &peerSink{epoch: epoch}
 	startTestPeer(t, cfg, "peer-1", first, addr)
 	_, errCh := startTestPeer(t, cfg, "peer-2", second, addr)
 
@@ -328,7 +337,8 @@ func TestTheRuntimeKeepsTheAcknowledgementsOfThePeersAfterARestart(t *testing.T)
 	insert(t, d, "a")
 
 	src, addr := startPeerAt(t, cfg)
-	startTestPeer(t, cfg, "peer-1", &peerSink{limit: math.MaxUint64}, addr)
+	epoch := chainEpoch(src)
+	startTestPeer(t, cfg, "peer-1", &peerSink{epoch: epoch, limit: math.MaxUint64}, addr)
 	if !waitFor(t, func() bool { return src.Stats().PeerSeq > 0 }) {
 		t.Fatalf("the peer did not acknowledge the chain: %+v", src.Stats().Peers)
 	}
@@ -392,7 +402,8 @@ func TestTheStatsTellThePeersThatAreOnTheLine(t *testing.T) {
 	insert(t, d, "a")
 
 	src, addr := startPeerAt(t, cfg)
-	stop, _ := startTestPeer(t, cfg, "peer-1", &peerSink{limit: math.MaxUint64}, addr)
+	epoch := chainEpoch(src)
+	stop, _ := startTestPeer(t, cfg, "peer-1", &peerSink{epoch: epoch, limit: math.MaxUint64}, addr)
 
 	// The peer applied the chain and it is on the line.
 	if !waitFor(t, func() bool {
@@ -438,9 +449,10 @@ func TestTheStatsShowThePeerThatDidNotAcknowledgeYet(t *testing.T) {
 	cfg.Driver = d
 
 	src, addr := startPeerAt(t, cfg)
+	epoch := chainEpoch(src)
 	// The peer tells the source that it applied the first transactions of
 	// the chain. It has none to apply: it does not acknowledge anything.
-	startTestPeer(t, cfg, "peer-1", &peerSink{applied: 7, limit: math.MaxUint64}, addr)
+	startTestPeer(t, cfg, "peer-1", &peerSink{epoch: epoch, applied: 7, limit: math.MaxUint64}, addr)
 
 	if !waitFor(t, func() bool {
 		peer, ok := peerOf(src.Stats(), "peer-1")
@@ -470,7 +482,8 @@ func TestTheRuntimeDoesNotCollectTheChainOfTheOldAcknowledgements(t *testing.T) 
 	insert(t, d, "b")
 
 	src, addr := startPeerAt(t, cfg)
-	stop, _ := startTestPeer(t, cfg, "peer-1", &peerSink{limit: math.MaxUint64}, addr)
+	epoch := chainEpoch(src)
+	stop, _ := startTestPeer(t, cfg, "peer-1", &peerSink{epoch: epoch, limit: math.MaxUint64}, addr)
 	if !waitFor(t, func() bool { return src.Stats().PeerSeq > 0 }) {
 		t.Fatalf("the peer did not acknowledge the chain: %+v", src.Stats().Peers)
 	}

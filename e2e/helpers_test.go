@@ -111,8 +111,13 @@ type settings struct {
 	// FULL.
 	SpoolMode string `json:"spoolMode"`
 	// SpoolMaxBytes is the size the spool may not grow beyond. Zero means
-	// no limit.
+	// the default of the spool.
 	SpoolMaxBytes int64 `json:"spoolMaxBytes"`
+	// WALLimitBytes is the size of the write-ahead log of the primary
+	// database above which the driver reclaims the log without waiting for
+	// the acknowledgement of the consumer. Zero means the default of the
+	// driver.
+	WALLimitBytes int64 `json:"walLimitBytes"`
 	// SegmentMaxBytes is the size a segment of the spool may not grow
 	// beyond. Zero means the default of the spool.
 	SegmentMaxBytes int64 `json:"segmentMaxBytes"`
@@ -655,6 +660,7 @@ func runPrimary() {
 		driver.WithReclaimBytes(1<<20),
 		driver.WithReclaimInterval(reclaimInterval),
 		driver.WithReclaimTimeout(10*time.Second),
+		driver.WithWALLimitBytes(set.WALLimitBytes),
 	)
 	if err != nil {
 		fatal("open the driver: %v", err)
@@ -1325,6 +1331,11 @@ func (r *relay) waitCatchUp() {
 	if !waitFor(catchUpTimeout, func() bool {
 		src := r.sourceStats()
 		bck := r.backupStats()
+		if src.Idle {
+			// The source waits for the backup: the capture did not start.
+			since = time.Time{}
+			return false
+		}
 		if src.CapturedSeq != bck.AppliedSeq || src.PeerSeq != src.CapturedSeq || src.SpoolFull {
 			since = time.Time{}
 			return false
@@ -1350,8 +1361,8 @@ func (r *relay) waitCatchUp() {
 	}) {
 		src := r.sourceStats()
 		bck := r.backupStats()
-		r.t.Fatalf("the backup did not catch up: the source captured %d, the backup applied %d, the source holds the acknowledgement %d, the spool is full: %t",
-			src.CapturedSeq, bck.AppliedSeq, src.PeerSeq, src.SpoolFull)
+		r.t.Fatalf("the backup did not catch up: the source captured %d, the backup applied %d, the source holds the acknowledgement %d, the spool is full: %t, source error: %q, driver error: %q, backup error: %q, backup state: %q",
+			src.CapturedSeq, bck.AppliedSeq, src.PeerSeq, src.SpoolFull, src.LastError, src.Driver.LastError, bck.LastError, bck.State)
 	}
 }
 

@@ -507,22 +507,22 @@ func TestTheStatsShowThePendingWorkOfTheSpool(t *testing.T) {
 	cfg.Spool.SyncInterval = time.Hour
 	// The barrier is due as soon as a segment waits for it.
 	cfg.Spool.SyncBytes = 1
-	// The segments cannot be published: the directory of the segments is
-	// read-only.
-	spoolDir := filepath.Join(cfg.Spool.Root, testDatabaseID)
-	if err := os.MkdirAll(spoolDir, 0o755); err != nil {
-		t.Fatalf("create the directory of the spool: %v", err)
-	}
-	segments := filepath.Join(spoolDir, "segments")
-	if err := os.MkdirAll(segments, 0o555); err != nil {
-		t.Fatalf("create the directory of the segments: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(segments, 0o755) })
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
 	createTable(t, d)
 
 	p := startPeer(t, cfg)
+
+	// The segments cannot be published: the directory of the segments is
+	// read-only. The runtime serves the peer by now: the chain of the
+	// segments starts over when the first peer connects and the spool has
+	// to be able to empty itself then.
+	segments := filepath.Join(cfg.Spool.Root, testDatabaseID, "segments")
+	if err := os.Chmod(segments, 0o555); err != nil {
+		t.Fatalf("make the directory of the segments read-only: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(segments, 0o755) })
+
 	insert(t, d, "a")
 
 	// The segment waits for the barrier: the spool holds the work and the
@@ -655,7 +655,7 @@ func TestTheStatsReportTheConnectionOfThePeer(t *testing.T) {
 	t.Cleanup(cancel)
 	pcfg := cfg.Protocol
 	pcfg.PeerID = "peer-1"
-	b, err := protocol.NewPeer(pcfg, &testSink{epoch: p.Stats().Spool.Epoch})
+	b, err := protocol.NewPeer(pcfg, &testSink{epoch: chainEpoch(p)})
 	if err != nil {
 		t.Fatalf("NewPeer: %v", err)
 	}
@@ -692,7 +692,7 @@ func TestTheStatsCountTheResyncsOfTheRuntime(t *testing.T) {
 	t.Cleanup(cancel)
 	pcfg := cfg.Protocol
 	pcfg.PeerID = "peer-1"
-	b, err := protocol.NewPeer(pcfg, &testSink{epoch: p.Stats().Spool.Epoch + 1})
+	b, err := protocol.NewPeer(pcfg, &testSink{epoch: chainEpoch(p) + 1})
 	if err != nil {
 		t.Fatalf("NewPeer: %v", err)
 	}

@@ -116,14 +116,36 @@ func TestConfigDefaults(t *testing.T) {
 	if cfg.SegmentMaxBytes != 8<<20 {
 		t.Errorf("the size of a segment is %d, want 8MiB", cfg.SegmentMaxBytes)
 	}
-	if cfg.MaxBytes != 0 {
-		t.Errorf("the limit of the spool is %d, want 0", cfg.MaxBytes)
+	if cfg.MaxBytes != 1<<30 {
+		t.Errorf("the limit of the spool is %d, want 1GiB", cfg.MaxBytes)
 	}
-	if cfg.WarnBytes != 0 {
-		t.Errorf("the warning is at %d bytes, want 0", cfg.WarnBytes)
+	if cfg.WarnBytes != 512<<20 {
+		t.Errorf("the warning is at %d bytes, want 512MiB", cfg.WarnBytes)
 	}
 	if cfg.Retention != 0 {
 		t.Errorf("the retention is %v, want 0", cfg.Retention)
+	}
+}
+
+// TestTheThresholdsOfTheSpoolHaveDefaults checks that the spool has a limit
+// and a warning line.
+//
+// A spool without them grows until the disk is full.
+func TestTheThresholdsOfTheSpoolHaveDefaults(t *testing.T) {
+	s := newTestSpool(t, Config{})
+	st := s.Stats()
+	if st.WarnBytes != 512<<20 {
+		t.Errorf("the spool warns at %d bytes, want 512MiB", st.WarnBytes)
+	}
+	if st.MaxBytes != 1<<30 {
+		t.Errorf("the spool stops at %d bytes, want 1GiB", st.MaxBytes)
+	}
+	// A threshold that is not greater than zero is the default.
+	s = newTestSpool(t, Config{WarnBytes: -1, MaxBytes: -1})
+	st = s.Stats()
+	if st.WarnBytes != 512<<20 || st.MaxBytes != 1<<30 {
+		t.Errorf("the thresholds of the spool are %d and %d bytes, want 512MiB and 1GiB",
+			st.WarnBytes, st.MaxBytes)
 	}
 }
 

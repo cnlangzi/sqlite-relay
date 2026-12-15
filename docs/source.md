@@ -93,6 +93,11 @@ if err := p.Run(ctx, ln); err != nil {
 
 ## The capture
 
+A runtime that never had a peer does not capture: it waits for a peer. The
+primary database is on its own and the write-ahead log behaves like the log
+of a plain SQLite database. The capture starts when the first peer connects
+and it never stops afterwards.
+
 The capture is woken by the notifications of the driver and by the periodic
 scan. Both are a hint that there is something to capture. The boundary of an
 increment is decided by the bytes of the log and not by a notification: a
@@ -114,6 +119,35 @@ A capture round runs in a fixed order:
 The spool hands out the sequence numbers. The sequence number of the driver
 is not used: it does not survive a restart.
 
+### The idle runtime
+
+A runtime is idle when no peer ever connected and when nothing was captured
+yet. The decision is made when the runtime starts and it is made from the
+state of the spool: the acknowledgements of the peers and the durable
+acknowledgement of the spool are on the disk, a restart does not forget that
+the runtime had a peer.
+
+An idle runtime does not scan the driver, it does not write the segments of
+the spool and it does not hand a capture acknowledgement to the driver. The
+driver writes the frames of the log back on its own: the log of the primary
+database stays as small as the log of a database that nobody watches.
+
+The idle state is one way. The capture starts when the first peer connects:
+
+1. The capture is suspended and the round that is running ends.
+2. The driver is told that the consumer acknowledges the capture again.
+3. The chain of the segments starts over: the epoch is raised and the
+   segments of the old chain are gone.
+4. The chain starts with the transactions that the log holds now.
+5. The capture continues.
+
+The epoch is raised before the handshake of the peer is answered, so that the
+peer that connects gets the epoch of the new chain and takes its baseline
+from it. A peer that holds an older baseline gets a resync and takes a new
+one.
+
+`Stats` reports whether the runtime is idle.
+
 ### The spool that is full
 
 A spool that reached its limit refuses the transactions that do not fit into
@@ -123,9 +157,10 @@ driver, so that the backlog does not grow in the memory of the runtime, and
 it does not hand a capture acknowledgement to the driver, so that the frames
 of the log stay in the log.
 
-A runtime that never had a peer collects the segments of the spool: the space
-is free again and the backlog is written into the spool. The write-ahead log
-of the primary database does not wait for a peer that does not exist.
+The write-ahead log of the primary database has a limit of its own: the
+driver reclaims the log without waiting for the acknowledgement of the
+capture when it grows over it. The frames that were not captured are lost and
+the chain breaks: the peers take a new baseline.
 
 The frames of the log stay in the log while the spool is full and the log
 grows. The runtime gives the chain of the segments up when the log grows past
@@ -163,13 +198,14 @@ threshold back and the segments it did not apply stay on the disk. When the
 spool holds more bytes than `WarnBytes`, the runtime lets the peer that is the
 most behind go: it does not hold the threshold back any more and the segments
 it did not apply are collected. The peer does not lose anything, it finds the
-gap when it comes back and it takes a new snapshot.
+gap when it comes back and it takes a new snapshot. When every peer is gone,
+the end of the chain is the threshold: the chain is of no use to the peers and
+the space is free again. The same holds for a runtime with a single peer that
+does not apply the chain: the chain is of no use to it.
 
-A runtime that never had a peer has no backup to keep: it collects the
-segments of the spool as soon as they are published, without waiting for the
-retention of the spool. The threshold of the collection is the durable
-sequence number then. A peer that connects later has no chain to catch up
-with: it takes a snapshot of the primary database.
+A runtime that never had a peer waits for a peer: it captures nothing and
+the segments of the spool stay empty. A peer that connects later has no
+chain to catch up with: it takes a snapshot of the primary database.
 
 ## The restart
 
@@ -263,6 +299,12 @@ waited for the segments of the old chain would wait for ever. The peer
 connects again, the source tells it that a new baseline is needed and the
 peer asks for a snapshot in the hello of its next connection. The source
 produces one and the peer installs it over the old database.
+
+The log may also be reset while the driver captured all of its frames: the
+chain survives the reset and ends in the generation that is gone. The
+transactions of the new generation are appended to the chain when a peer asks
+for a baseline: the chain covers the database again and the baseline of the
+snapshot is the end of the chain.
 
 The acknowledgement of a peer belongs to the chain it was given in. The
 source does not report the sequence number of a chain that was reset: it
@@ -377,6 +419,7 @@ losses within one generation of the log.
 | `Sessions` | the number of the sessions the source accepted since it started |
 | `Resyncs` | the number of the resyncs the source asked the peers for since it started |
 | `SpoolFull` | the spool reached its limit and the capture stands still |
+| `Idle` | the runtime never had a peer and it captures nothing |
 | `SnapshotRequired` | the chain is broken and the peers need a new baseline |
 | `SnapshotReason` | why the chain is broken |
 | `Abandons` | the number of the chains the runtime gave up |

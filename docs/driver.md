@@ -305,6 +305,44 @@ the log: a log that grew past a limit is a big log and the business waits
 while it is written back. The result of the attempt is reported in
 `Stats.Reclaim`.
 
+### The idle driver
+
+A driver that nobody watches writes the frames of the WAL back on its own:
+the checkpoints do not wait for the acknowledgement of the consumer, they do
+not take a read mark and the reclaim does not run. The WAL of a primary
+database that no peer consumes behaves like the WAL of a plain SQLite
+database.
+
+`SetIdle` tells the driver that no consumer acknowledges the capture.
+`SetIdle(false)` puts the acknowledgement back in front of the checkpoints
+and arms the capture cursor: the next scan starts at the beginning of the
+current generation of the log. The frames that the log held while the driver
+was idle are not captured: a consumer takes a snapshot of the database for its
+baseline.
+
+### The limit of the WAL
+
+The log of the primary database has a limit of its own: `WALLimitBytes`, one
+gigabyte by default. A value that is not greater than zero is the default.
+
+The limit counts the frames of the log that are not in the database file yet.
+The size of the WAL file is not the measure: the file is the high water mark
+of the log and it does not shrink when the frames are written back.
+
+When the log grows over the limit, the driver gives the space back without
+waiting for the acknowledgement of the consumer: it takes the write lock and
+writes the whole log back. The frames that the consumer did not acknowledge
+are lost: the consumer needs a new baseline. The primary database comes
+first.
+
+A driver that does not trust its increments still gives the space of the log
+back: the frames that cannot be trusted may not keep the database from taking
+them back.
+
+When a reader holds the log, SQLite does not let the driver write the frames
+back. The driver does not take the write lock over and over again: it waits
+for the reclaim interval and it reports the situation in `Stats.LastError`.
+
 ### Snapshots
 
 ```go

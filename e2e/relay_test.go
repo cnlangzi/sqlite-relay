@@ -102,9 +102,8 @@ func TestTheBackupGrowsAndShrinksWithThePrimary(t *testing.T) {
 // TestTheRelayKeepsThePrimaryWritableWhileTheBackupIsAway checks that the
 // primary database stays writable while the backup is not connected.
 //
-// A transaction of the business does not wait for the network: the
-// increments are captured into the local spool and the write-ahead log of
-// the primary database does not grow without a bound.
+// A transaction of the business does not wait for the network: the runtime
+// waits for the backup and the driver writes the frames of the log back.
 func TestTheRelayKeepsThePrimaryWritableWhileTheBackupIsAway(t *testing.T) {
 	r := newRelay(t)
 	r.startPrimary()
@@ -117,22 +116,18 @@ func TestTheRelayKeepsThePrimaryWritableWhileTheBackupIsAway(t *testing.T) {
 		t.Errorf("the 1000 commits took %s, want less than 30s", elapsed)
 	}
 
-	// The capture runs after the commits: the statistics are polled until
-	// the runtime caught up.
+	// The runtime waits for the backup: it captures nothing.
 	if !waitFor(catchUpTimeout, func() bool {
 		st := r.sourceStats()
-		return st.CapturedSeq >= 1000 && st.Spool.Segments == 0
+		return st.Idle && st.CapturedSeq == 0 && st.Spool.Segments == 0
 	}) {
-		t.Errorf("the source captured %d transactions and the spool holds %d segments, want the capture of the transactions and no segment",
+		t.Errorf("the source captured %d transactions and the spool holds %d segments, want the runtime to wait for the backup",
 			r.sourceStats().CapturedSeq, r.sourceStats().Spool.Segments)
 	}
-	// The increments are durable in the spool: the driver writes the frames
-	// of the log back.
+	// The driver writes the frames of the log back: the log of the primary
+	// database does not grow.
 	if !waitFor(catchUpTimeout, func() bool { return r.sourceStats().Driver.Checkpoint.Checkpointed > 0 }) {
 		t.Errorf("the driver did not write a frame back: %+v", r.sourceStats().Driver.Checkpoint)
-	}
-	if !waitFor(catchUpTimeout, func() bool { return r.sourceStats().Driver.AckPosition.Frame > 0 }) {
-		t.Error("the driver holds no acknowledged position")
 	}
 
 	// The backup comes back and catches up.
@@ -339,11 +334,11 @@ func TestTheStatusReportsTheStateOfTheRelay(t *testing.T) {
 		r.createSchema()
 		r.insert(100)
 
-		// The backup never connected: the source collects the segments of
-		// the spool and lags nothing.
+		// The backup never connected: the source waits for it and lags
+		// nothing.
 		if !waitFor(catchUpTimeout, func() bool {
 			st := r.sourceStats()
-			return st.CapturedSeq >= 100 && st.Spool.Segments == 0 && st.LagSeq == 0
+			return st.Idle && st.CapturedSeq == 0 && st.Spool.Segments == 0 && st.LagSeq == 0
 		}) {
 			t.Errorf("the source captured %d transactions, the spool holds %d segments and the source lags %d",
 				r.sourceStats().CapturedSeq, r.sourceStats().Spool.Segments, r.sourceStats().LagSeq)

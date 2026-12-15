@@ -4,7 +4,7 @@ SQLite Relay keeps a second copy of a live SQLite database in sync. The primary 
 
 The two sides share one chain of segments. The chain carries an **epoch** (its generation) and **sequence numbers** (the counter of the transactions of the chain). The driver turns the committed transactions of the log into **increments**, the **spool** stores them in **segments**, and the protocol server of the primary side pushes the segments to the peers.
 
-A **peer** is a remote end that consumes the chain. It may be a cold backup or a read-only replica. The primary side serves every peer that connects, each peer has an acknowledgement of its own and a segment is collected when every peer acknowledged it. A primary side that never had a peer collects the segments as soon as they are published: there is no backup to keep.
+A **peer** is a remote end that consumes the chain. It may be a cold backup or a read-only replica. The primary side serves every peer that connects, each peer has an acknowledgement of its own and a segment is collected when every peer acknowledged it. A primary side that never had a peer waits: it captures nothing and the write-ahead log of the primary database behaves like the log of a plain SQLite database.
 
 ```mermaid
 flowchart LR
@@ -423,6 +423,7 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `source.Peer.Stats().Peers` (`source.PeerStat`) | `UnackedAge` | the age of the oldest of those segments |
 | `source.Peer.Stats()` | `Pending` | the work the spool holds: the segments that are not published yet, the bytes of the closed segments, the bytes of the segment that is open, the age of the oldest one and whether the spool should sync |
 | `source.Peer.Stats()` | `SpoolFull` | the spool reached its limit and the capture stands still |
+| `source.Peer.Stats()` | `Idle` | the runtime never had a peer and it captures nothing |
 | `source.Peer.Stats()` | `SnapshotRequired` | the chain is broken and the peers need a new baseline |
 | `source.Peer.Stats()` | `SnapshotReason` | why the chain is broken |
 | `source.Peer.Stats()` | `Abandons` | the chains the runtime gave up |
@@ -446,6 +447,8 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `UnackedBytes` | the bytes of the published segments that no peer acknowledged |
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `UnackedAge` | the age of the oldest segment that no peer acknowledged |
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `Warn` | the spool holds more bytes than it should |
+| `source.Peer.Stats().Spool` (`spool.Stats`) | `WarnBytes` | the size the spool warns about |
+| `source.Peer.Stats().Spool` (`spool.Stats`) | `MaxBytes` | the size the spool may not grow beyond |
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `DiskFreeBytes` | the bytes left on the file system of the spool |
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `Broken` | the chain of the segments has a hole |
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `BrokenReason` | why the chain of the segments is broken |
@@ -469,9 +472,11 @@ the spool and the state of every peer.
 
 The spool of the primary side grows while a peer is offline: the source
 keeps the segments that peer did not acknowledge. `spool.Config.MaxBytes` is
-the brake: the spool refuses the transactions that do not fit into it.
-`spool.Config.WarnBytes` is the line the spool warns about, and
-`spool.Stats.Warn` reports that the spool is over it.
+the brake: the spool refuses the transactions that do not fit into it. It is
+one gigabyte by default. `spool.Config.WarnBytes` is the line the spool warns
+about, it is 512 megabytes by default, and `spool.Stats.Warn` reports that the
+spool is over it. A threshold that is not greater than zero is the default:
+the spool always has a brake.
 
 The volume of every peer is in the statistics of the runtime: the published
 segments the peer did not apply, their bytes and the age of the oldest one.
@@ -482,6 +487,13 @@ A full spool stops the capture without stopping the business. The runtime
 keeps the transactions that do not fit into the spool and writes them as soon
 as the spool has room again. It hands no capture acknowledgement to the
 driver in the meantime, so the frames of the write-ahead log stay in the log.
+
+The write-ahead log of the primary database has a limit of its own:
+`driver.WithWALLimitBytes` and `store.WithWALLimitBytes` set it, one gigabyte
+by default. The driver reclaims the log without waiting for the
+acknowledgement of the consumer when it grows over the limit: the frames that
+were not captured are lost and the peers take a new baseline. The primary
+database comes first.
 
 The log of the primary database does not wait for a peer that is gone.
 `source.Config.WALMaxBytes` is the limit of that log: when it grows past the

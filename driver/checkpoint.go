@@ -62,11 +62,22 @@ func (p *readPin) release() {
 // The checkpoint is bounded by the read mark of the pin. The pin is only
 // released once the captured increments have been acknowledged up to its
 // mark, so the backfill stays behind the acknowledged position.
+//
+// A driver that is idle does not wait for anybody: nobody acknowledges the
+// capture while the driver is idle and the frames of the log have to go back
+// into the database file.
 func (d *Driver) runCheckpoint(ctx context.Context) (CheckpointStats, error) {
 	d.ckptMu.Lock()
 	defer d.ckptMu.Unlock()
 	if d.ckptPaused {
 		return d.checkpointStats(), nil
+	}
+
+	if d.idleMode() {
+		d.releasePin()
+		st, err := d.checkpoint(ctx, "PASSIVE")
+		d.setCheckpointStats(st)
+		return st, err
 	}
 
 	if d.pin == nil {
@@ -137,10 +148,9 @@ func (d *Driver) walFrames(ctx context.Context) (log, ckpt int, err error) {
 	d.fenceMu.Lock()
 	defer d.fenceMu.Unlock()
 
-	var busy int
-	err = d.ctlConn.QueryRowContext(ctx, "PRAGMA main.wal_checkpoint(NOOP)").Scan(&busy, &log, &ckpt)
+	log, ckpt, err = d.walStateLocked(ctx)
 	if err != nil {
-		return 0, 0, fmt.Errorf("driver: read wal state: %w", err)
+		return 0, 0, err
 	}
 	// There is nothing to compare when the pragma could not read the state.
 	if ckpt >= 0 {
@@ -151,9 +161,67 @@ func (d *Driver) walFrames(ctx context.Context) (log, ckpt int, err error) {
 	return log, ckpt, nil
 }
 
+// walStateLocked reads the frame counts of the write-ahead log.
+//
+// The caller holds the lock of the fence.
+func (d *Driver) walStateLocked(ctx context.Context) (log, ckpt int, err error) {
+	var busy int
+	err = d.ctlConn.QueryRowContext(ctx, "PRAGMA main.wal_checkpoint(NOOP)").Scan(&busy, &log, &ckpt)
+	if err != nil {
+		return 0, 0, fmt.Errorf("driver: read wal state: %w", err)
+	}
+	return log, ckpt, nil
+}
+
+// walState reads the frame counts of the write-ahead log.
+//
+// The fence of the backfill is not checked: a driver that is fatal still has
+// to know how big the log is.
+func (d *Driver) walState(ctx context.Context) (log, ckpt int, err error) {
+	d.fenceMu.Lock()
+	defer d.fenceMu.Unlock()
+	return d.walStateLocked(ctx)
+}
+
+// walBytes returns the number of bytes the frames of the write-ahead log
+// hold.
+//
+// The frames of the generation that is alive are the active ones: the file
+// keeps the frames of the generations that are gone and it does not shrink
+// when the frames are written back. The size of the file is not the measure
+// either: it is the high water mark of the log.
+func (d *Driver) walBytes(ctx context.Context) (int64, error) {
+	log, _, err := d.walState(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if log < 0 {
+		return 0, fmt.Errorf("driver: SQLite could not report the state of the WAL")
+	}
+	return int64(log) * int64(d.pageSize), nil
+}
+
 // walFrameCount returns the number of frames the WAL holds.
 func (d *Driver) walFrameCount(ctx context.Context) (int, error) {
 	log, _, err := d.walFrames(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if log < 0 {
+		return 0, fmt.Errorf("driver: SQLite could not report the frame count of the WAL")
+	}
+	return log, nil
+}
+
+// frameCount returns the number of frames the WAL holds.
+//
+// A forced reclaim reads the count without the fence of the backfill: a
+// driver that is fatal gives the space of the log back all the same.
+func (d *Driver) frameCount(ctx context.Context, force bool) (int, error) {
+	if !force {
+		return d.walFrameCount(ctx)
+	}
+	log, _, err := d.walState(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -248,33 +316,42 @@ type reclaimResult struct {
 // The wait in step 1 is bounded by ReclaimTimeout: if the consumer does not
 // catch up, the reclaim is given up and the WAL keeps growing until it does.
 //
+// A forced reclaim does not wait for the acknowledgement of the consumer: it
+// skips the waits of step 1 and step 4. The frames that the consumer did
+// not acknowledge are lost and the consumer needs a new baseline.
+//
 // The business is held for the time of the reclaim. The wait for the readers
 // that are in flight is bounded by the stall budget: a reclaim that cannot
 // hold the business in time gives up and gives the hold back.
-func (d *Driver) reclaim(ctx context.Context) (reclaimResult, error) {
-	d.ckptMu.Lock()
-	defer d.ckptMu.Unlock()
-	if d.ckptPaused {
-		return reclaimResult{Reason: "the checkpoint manager is paused"}, nil
-	}
-
+func (d *Driver) reclaim(ctx context.Context, force bool) (reclaimResult, error) {
 	start := time.Now()
 
 	// The frames the consumer has to acknowledge before the WAL can be
 	// written back. The business writers run while the consumer catches up.
-	log, err := d.walFrameCount(ctx)
+	log, err := d.frameCount(ctx, force)
 	if err != nil {
 		return reclaimResult{Reason: "the frame count could not be read"}, err
 	}
-	if err := d.waitForAck(ctx, uint64(log), time.Now().Add(d.cfg.ReclaimTimeout), 10*time.Millisecond); err != nil {
-		res := reclaimResult{
-			Reason: fmt.Sprintf("the consumer acknowledged %d of %d frames in time", d.ackFrames(), log),
-			Stall:  time.Since(start),
+	if !force {
+		// The wait for the acknowledgement does not hold the checkpoint
+		// manager: the manager gives the space of the log back while the
+		// consumer catches up.
+		if err := d.waitForAck(ctx, uint64(log), time.Now().Add(d.cfg.ReclaimTimeout), 10*time.Millisecond); err != nil {
+			res := reclaimResult{
+				Reason: fmt.Sprintf("the consumer acknowledged %d of %d frames in time", d.ackFrames(), log),
+				Stall:  time.Since(start),
+			}
+			if errors.Is(err, errAckTimeout) {
+				return res, nil
+			}
+			return res, err
 		}
-		if errors.Is(err, errAckTimeout) {
-			return res, nil
-		}
-		return res, err
+	}
+
+	d.ckptMu.Lock()
+	defer d.ckptMu.Unlock()
+	if d.ckptPaused {
+		return reclaimResult{Reason: "the checkpoint manager is paused"}, nil
 	}
 
 	// The readers hold a read mark on the log: they have to be gone before
@@ -298,19 +375,21 @@ func (d *Driver) reclaim(ctx context.Context) (reclaimResult, error) {
 	// The frame count is frozen now that the write lock is held. A
 	// transaction that was committed in between has to be acknowledged as
 	// well.
-	log, err = d.walFrameCount(ctx)
+	log, err = d.frameCount(ctx, force)
 	if err != nil {
 		return reclaimResult{Reason: "the frame count could not be read", Stall: time.Since(start)}, err
 	}
-	if err := d.waitForAck(ctx, uint64(log), time.Now().Add(d.stallBudget()), time.Millisecond); err != nil {
-		res := reclaimResult{
-			Reason: fmt.Sprintf("the consumer acknowledged %d of %d frames in time", d.ackFrames(), log),
-			Stall:  time.Since(start),
+	if !force {
+		if err := d.waitForAck(ctx, uint64(log), time.Now().Add(d.stallBudget()), time.Millisecond); err != nil {
+			res := reclaimResult{
+				Reason: fmt.Sprintf("the consumer acknowledged %d of %d frames in time", d.ackFrames(), log),
+				Stall:  time.Since(start),
+			}
+			if errors.Is(err, errAckTimeout) {
+				return res, nil
+			}
+			return res, err
 		}
-		if errors.Is(err, errAckTimeout) {
-			return res, nil
-		}
-		return res, err
 	}
 
 	// The pin holds the checkpoint back, and the pin would keep the frames

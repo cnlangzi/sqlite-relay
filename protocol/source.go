@@ -406,7 +406,7 @@ func (sess *sourceSession) run(ctx context.Context) error {
 		_ = sess.conn.Close()
 	}()
 
-	if err := sess.handshake(); err != nil {
+	if err := sess.handshake(ctx); err != nil {
 		return err
 	}
 
@@ -484,7 +484,7 @@ func (sess *sourceSession) end() {
 //
 // Every check that fails ends the connection with an error message, no
 // segment is pushed to a peer that did not prove itself.
-func (sess *sourceSession) handshake() error {
+func (sess *sourceSession) handshake(ctx context.Context) error {
 	t, payload, err := sess.conn.readFrame()
 	if err != nil {
 		if errors.Is(err, ErrInvalidFrame) {
@@ -540,6 +540,15 @@ func (sess *sourceSession) handshake() error {
 	if hello.StreamID != sess.src.cfg.StreamID {
 		sess.sendError(CodeIdentity, "the stream does not match")
 		return errors.New("protocol: the stream does not match")
+	}
+	// The peer proved itself. The source may have to prepare itself for
+	// the peer before it answers: the epoch of the answer is the epoch the
+	// callback left behind.
+	if cb := sess.src.cfg.OnPeerConnected; cb != nil {
+		if err := cb(ctx, hello.PeerID); err != nil {
+			sess.sendError(CodeProtocol, "the source is not ready to serve the peer")
+			return fmt.Errorf("protocol: the source is not ready to serve the peer: %w", err)
+		}
 	}
 	epoch := sess.src.src.Epoch()
 	// A peer that asks for a snapshot has no chain yet. There is nothing

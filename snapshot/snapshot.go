@@ -227,8 +227,14 @@ func (p *Producer) snapshotPath() (string, error) {
 // drain appends the transactions between the chain and the boundary of the
 // snapshot to the spool.
 //
-// The chain is not continuous any more when the write-ahead log was reset
-// while the snapshot was taken: the snapshot has to be taken again.
+// The log was reset before the snapshot was taken: the frames of the old
+// generation are gone and the chain ends in a generation that is not the one
+// of the log. The transactions of the new generation are read from its first
+// frame: the chain covers the database again and the baseline of the snapshot
+// is the end of the chain.
+//
+// The log was reset while the snapshot was taken: the transactions between
+// the chain and the boundary are gone. The snapshot is taken again.
 func (p *Producer) drain(ctx context.Context, ack spool.Ack, boundary driver.Position) error {
 	if ack.Seq == 0 {
 		// The chain is empty, the snapshot is the baseline of the chain
@@ -241,19 +247,23 @@ func (p *Producer) drain(ctx context.Context, ack spool.Ack, boundary driver.Pos
 		// and the chain ends at the baseline of the snapshot.
 		return nil
 	}
-	if ack.Pos.Salt1 != boundary.Salt1 || ack.Pos.Salt2 != boundary.Salt2 {
-		return fmt.Errorf("%w: the write-ahead log was reset while the snapshot was taken", errRetry)
-	}
-	if boundary.Frame <= ack.Pos.Frame {
-		// The chain already ends at the boundary of the snapshot.
-		return nil
-	}
-	batch, err := p.drv.ReadChanges(ctx, driver.Position{
+	from := driver.Position{
 		Salt1:     ack.Pos.Salt1,
 		Salt2:     ack.Pos.Salt2,
 		Frame:     ack.Pos.Frame,
 		WALOffset: ack.Pos.WALOffset,
-	})
+	}
+	if ack.Pos.Salt1 != boundary.Salt1 || ack.Pos.Salt2 != boundary.Salt2 {
+		// The log was reset after the chain ended: the frames of the old
+		// generation are gone. The transactions of the new generation are
+		// read from its first frame.
+		from = driver.Position{Salt1: boundary.Salt1, Salt2: boundary.Salt2}
+	}
+	if boundary.Frame <= from.Frame {
+		// The chain already ends at the boundary of the snapshot.
+		return nil
+	}
+	batch, err := p.drv.ReadChanges(ctx, from)
 	if err != nil {
 		return fmt.Errorf("%w: read the changes: %w", errRetry, err)
 	}
