@@ -166,8 +166,9 @@ func markerPosOf(pos spool.Pos) markerPos {
 // The generation of the log tells whether the log was reset. A log that was
 // reset while the runtime was down may have lost the transactions that the
 // chain does not hold: the marker of the last clean close proves that it does
-// not.
-func judgeChain(ack spool.Ack, cursor driver.Position, marker *cleanMarker, counters func() (primary, chain changeCounter)) verdict {
+// not. A log that was reset while the runtime was running lost nothing: the
+// log is only reset when every frame of it is in the spool.
+func judgeChain(ack spool.Ack, cursor driver.Position, marker *cleanMarker, ours bool, counters func() (primary, chain changeCounter)) verdict {
 	switch {
 	case ack.Seq == 0:
 		// The chain is empty, there is nothing to judge.
@@ -190,6 +191,11 @@ func judgeChain(ack spool.Ack, cursor driver.Position, marker *cleanMarker, coun
 			return verdictBroken
 		}
 		// The log was not reset, the chain continues where it ended.
+		return verdictContinuous
+	case ours:
+		// The chain was captured by this run of the runtime and the log was
+		// reset after it: the log is only reset when every frame of it is
+		// in the spool.
 		return verdictContinuous
 	case marker != nil && marker.Seq == ack.Seq && marker.Pos == markerPosOf(ack.Pos):
 		// The log was reset after the runtime closed cleanly: the chain

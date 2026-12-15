@@ -422,6 +422,7 @@ checkpoint, the reclaim and the failure of the driver.
 | `ScanCompensations` | the number of capture rounds that returned transactions that no notification announced |
 | `CommitFrames` | the number of frames of the current generation of the log that are committed: the boundary of the last complete transaction |
 | `WALFrames` | the number of frames SQLite reports for the log |
+| `WALLimitBytes` | the size of the log above which the driver gives the space of the log back without waiting for the acknowledgement of the consumer |
 
 The counters tell how the commits of the primary database reached the
 consumer. A notification that the full channel did not take costs a wake-up:

@@ -1,47 +1,55 @@
 package source
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/cnlangzi/sqlite-relay/driver"
 	"github.com/cnlangzi/sqlite-relay/protocol"
+	"github.com/cnlangzi/sqlite-relay/spool"
 )
 
 // abandonConfig returns the configuration of a runtime that gives its chain
 // up.
 //
 // The spool holds a few transactions only and the log of the primary database
-// is given up when it grows past its limit.
+// is given up when it grows past the limit of the spool.
 func abandonConfig(t *testing.T, dir string) Config {
 	t.Helper()
 	cfg := testConfig(t, dir)
 	cfg.Spool.MaxBytes = 64 << 10
-	cfg.WALMaxBytes = 64 << 10
 	return cfg
 }
 
 // abandon makes the runtime give the chain up.
 //
 // The business keeps writing: the spool fills up, the capture stands still
-// and the log of the primary database grows past its limit.
+// and the log of the primary database grows past its limit. The business
+// stops writing when the chain is gone: the log is written back into the
+// primary database and the business writes into it again.
 func abandon(t *testing.T, src *Peer, d *driver.Driver) {
 	t.Helper()
 	db := sql.OpenDB(d.Connector())
 	defer db.Close()
+	epoch := src.Stats().Spool.Epoch
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := db.Exec("INSERT INTO t(v) VALUES('row')"); err != nil {
 			t.Fatalf("insert: %v", err)
 		}
-		if src.Stats().Abandons > 0 {
+		if src.Stats().Spool.Epoch != epoch {
 			return
 		}
 	}
@@ -87,6 +95,9 @@ func TestTheRuntimeGivesTheChainUpWhenTheLogGrowsPastItsLimit(t *testing.T) {
 	before := src.Stats()
 
 	abandon(t, src, d)
+	if !waitFor(t, func() bool { return src.Stats().Abandons > 0 }) {
+		t.Fatalf("the runtime did not give the chain up: %+v", src.Stats())
+	}
 
 	st := src.Stats()
 	if st.Abandons != 1 {
@@ -102,11 +113,11 @@ func TestTheRuntimeGivesTheChainUpWhenTheLogGrowsPastItsLimit(t *testing.T) {
 	if _, err := fmt.Sscanf(st.SnapshotReason, "the write-ahead log holds %d bytes, the limit is %d bytes", &size, &limit); err != nil {
 		t.Fatalf("the reason does not name the size of the log and the limit: %q", st.SnapshotReason)
 	}
-	if limit != cfg.WALMaxBytes {
-		t.Errorf("the reason names the limit %d, want %d", limit, cfg.WALMaxBytes)
+	if limit != cfg.Spool.MaxBytes {
+		t.Errorf("the reason names the limit %d, want %d", limit, cfg.Spool.MaxBytes)
 	}
-	if size <= cfg.WALMaxBytes {
-		t.Errorf("the reason names the size %d, want more than %d", size, cfg.WALMaxBytes)
+	if size <= cfg.Spool.MaxBytes {
+		t.Errorf("the reason names the size %d, want more than %d", size, cfg.Spool.MaxBytes)
 	}
 	// The log was written back into the primary database: it does not hold
 	// the frames any more.
@@ -133,13 +144,13 @@ func TestTheRuntimeGivesTheChainUpWhenTheLogGrowsPastItsLimit(t *testing.T) {
 // TestTheRuntimeKeepsTheChainWhenTheLogGrowsAndTheCaptureMoves checks that
 // the runtime does not give the chain up while the capture moves.
 //
-// A big transaction or a bulk import makes the log grow for a moment: the
-// capture gives the space of the log back by itself.
+// The log of the primary database grows with the business and it does not
+// shrink: a capture that moves gives the space of the log back by itself. The
+// chain is only given up when the capture stands still and the log grew past
+// the limit of the spool.
 func TestTheRuntimeKeepsTheChainWhenTheLogGrowsAndTheCaptureMoves(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
-	// The log is small enough to be given up right away.
-	cfg.WALMaxBytes = 1
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
 	createTable(t, d)
@@ -158,6 +169,155 @@ func TestTheRuntimeKeepsTheChainWhenTheLogGrowsAndTheCaptureMoves(t *testing.T) 
 	if got := src.Stats().Abandons; got != 0 {
 		t.Errorf("the runtime gave %d chains up, want none", got)
 	}
+}
+
+// TestTheRuntimeKeepsTheChainWhenTheLogCannotBeWrittenBack checks that the
+// runtime does not give the chain up when the log of the primary database
+// cannot be written back.
+//
+// The frames that are in the log are not in the database file: the peers
+// would get a baseline that does not hold them. The runtime tries again in
+// the next round of the collection.
+func TestTheRuntimeKeepsTheChainWhenTheLogCannotBeWrittenBack(t *testing.T) {
+	dir := t.TempDir()
+	cfg := abandonConfig(t, dir)
+	// The driver cannot hold the business: it cannot write the log back.
+	d, _ := newTestDriverWith(t, dir, driver.WithQuiescer(failingQuiescer{}))
+	cfg.Driver = d
+	createTable(t, d)
+
+	src, addr := startPeerAt(t, cfg)
+	// The peer connects and the runtime knows it: the segments of the chain
+	// are kept.
+	stop, _ := startTestPeer(t, cfg, "peer-1", &peerSink{epoch: chainEpoch(src), limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool {
+		acks, err := src.sp.PeerAcks()
+		return err == nil && len(acks) > 0
+	}) {
+		t.Fatal("the runtime did not know the peer")
+	}
+	// The peer goes away: its acknowledgement holds the segments of the
+	// spool back.
+	stop()
+	epoch := src.Stats().Spool.Epoch
+
+	// The business writes until the spool is full and the log of the primary
+	// database grew past the limit of the spool.
+	db := sql.OpenDB(d.Connector())
+	defer db.Close()
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := db.Exec("INSERT INTO t(v) VALUES('row')"); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		st := src.Stats()
+		if st.SpoolFull && st.Driver.WALBytes > cfg.Spool.MaxBytes {
+			break
+		}
+	}
+	if !src.Stats().SpoolFull {
+		t.Fatal("the runtime did not report that the spool is full")
+	}
+
+	// The runtime tries to give the chain up and fails: the epoch is not
+	// raised.
+	if !waitFor(t, func() bool { return src.Stats().LastError != "" }) {
+		t.Fatal("the runtime did not report the failure of the abandon")
+	}
+	st := src.Stats()
+	if st.Spool.Epoch != epoch {
+		t.Errorf("the epoch of the spool is %d, want %d", st.Spool.Epoch, epoch)
+	}
+	if st.Abandons != 0 {
+		t.Errorf("the runtime gave %d chains up, want none", st.Abandons)
+	}
+}
+
+// TestTheCollectionGivesTheChainUpWhenATransactionDoesNotFit checks that the
+// collection gives the chain up when it finds a transaction that does not fit
+// into the spool.
+//
+// The capture round and the collection write the transactions that did not fit
+// into the spool: the chain is given up in both cases. A transaction that does
+// not fit into the spool is never written into it: the chain would have a
+// hole and the peers would never get the frames of the transaction.
+func TestTheCollectionGivesTheChainUpWhenATransactionDoesNotFit(t *testing.T) {
+	dir := t.TempDir()
+	cfg := abandonConfig(t, dir)
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+
+	src, addr := startPeerAt(t, cfg)
+	startTestPeer(t, cfg, "peer-1", &peerSink{epoch: chainEpoch(src), limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool { return !src.Stats().Idle }) {
+		t.Fatal("the peer did not start the capture")
+	}
+
+	// The capture stands still: the round does not write the transactions
+	// that wait for the spool.
+	ctx := context.Background()
+	resume, err := src.Suspend(ctx)
+	if err != nil {
+		t.Fatalf("suspend the capture: %v", err)
+	}
+	defer resume()
+
+	// The business writes into the log: it grows past the limit of the spool.
+	db := sql.OpenDB(d.Connector())
+	defer db.Close()
+	for range 50 {
+		if _, err := db.Exec("INSERT INTO t(v) VALUES('row')"); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+	if got := src.Stats().Driver.WALBytes; got <= cfg.Spool.MaxBytes {
+		t.Fatalf("the log holds %d bytes, want more than the %d bytes of the spool", got, cfg.Spool.MaxBytes)
+	}
+
+	// The transactions that did not fit into the spool: the small one fits
+	// into it now and the big one does not fit into it at all.
+	src.setPending([]spool.Tx{testTx(1, 1), testTx(2, 32)}, spool.ErrSpoolFull)
+
+	if err := src.abandonIfTooLarge(ctx); err != nil {
+		t.Fatalf("abandonIfTooLarge: %v", err)
+	}
+	st := src.Stats()
+	if st.Abandons != 1 {
+		t.Errorf("the runtime gave %d chains up, want 1", st.Abandons)
+	}
+	if !st.SnapshotRequired {
+		t.Error("the runtime does not report that the peers need a new baseline")
+	}
+	if !strings.Contains(st.SnapshotReason, "does not fit into the spool") {
+		t.Errorf("the reason does not name the transaction that did not fit: %q", st.SnapshotReason)
+	}
+}
+
+// failingQuiescer is a quiescer that cannot hold the business.
+//
+// The driver writes the log back while it holds the business: the hold fails
+// and the log stays in the log.
+type failingQuiescer struct{}
+
+// Acquire lets the business through.
+func (q failingQuiescer) Acquire(ctx context.Context) error { return nil }
+
+// Release does nothing.
+func (q failingQuiescer) Release() {}
+
+// Quiesce does nothing.
+func (q failingQuiescer) Quiesce(ctx context.Context) error { return nil }
+
+// Resume does nothing.
+func (q failingQuiescer) Resume() {}
+
+// Quiesced reports that the gate is open.
+func (q failingQuiescer) Quiesced() bool { return false }
+
+// Hold fails: the business cannot be held.
+func (q failingQuiescer) Hold(ctx context.Context) (func(), error) {
+	return nil, errors.New("source: the business cannot be held")
 }
 
 // TestThePeerThatComesBackAfterTheRotationNeedsANewBaseline checks that the
@@ -207,15 +367,139 @@ func TestThePeerThatComesBackAfterTheRotationNeedsANewBaseline(t *testing.T) {
 
 	// The peer that asks for a snapshot gets one.
 	sink := &snapshotSink{
-		peerSink: peerSink{limit: math.MaxUint64},
-		needs:    true,
-		begun:    make(chan struct{}),
+		peerSink:  peerSink{limit: math.MaxUint64},
+		needs:     true,
+		begun:     make(chan struct{}),
+		committed: make(chan struct{}),
 	}
 	startTestPeer(t, cfg, "peer-2", sink, addr)
 	select {
 	case <-sink.begun:
 	case <-time.After(30 * time.Second):
 		t.Fatal("the source did not send the snapshot")
+	}
+}
+
+// TestTheRuntimeGivesTheChainUpWhenATransactionDoesNotFit checks that the
+// runtime gives the chain of the segments up when a transaction does not fit
+// into the spool.
+//
+// A transaction that is bigger than the whole spool never fits into it: the
+// runtime writes the log back into the primary database, it raises the epoch
+// and the peers need a new baseline.
+func TestTheRuntimeGivesTheChainUpWhenATransactionDoesNotFit(t *testing.T) {
+	dir := t.TempDir()
+	cfg := abandonConfig(t, dir)
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+
+	src, addr := startPeerAt(t, cfg)
+	startTestPeer(t, cfg, "peer-1", &peerSink{epoch: chainEpoch(src), limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool { return !src.Stats().Idle }) {
+		t.Fatal("the peer did not start the capture")
+	}
+
+	// The transaction is bigger than the spool.
+	insertBlob(t, d, 128<<10)
+
+	if !waitFor(t, func() bool { return src.Stats().Abandons > 0 }) {
+		t.Fatalf("the runtime did not give the chain up: %+v", src.Stats())
+	}
+	st := src.Stats()
+	if st.Abandons != 1 {
+		t.Errorf("the runtime gave %d chains up, want 1", st.Abandons)
+	}
+	if !st.SnapshotRequired {
+		t.Error("the runtime does not report that the peers need a new baseline")
+	}
+	if st.TxTooLargeBytes <= cfg.Spool.MaxBytes {
+		t.Errorf("the runtime reports a transaction of %d bytes, want more than the %d bytes of the spool",
+			st.TxTooLargeBytes, cfg.Spool.MaxBytes)
+	}
+	// The reason of the broken chain and the failure of the last round name
+	// the size of the transaction and the limit of the spool.
+	for _, s := range []string{st.SnapshotReason, st.LastError} {
+		if !strings.Contains(s, strconv.FormatInt(st.TxTooLargeBytes, 10)) {
+			t.Errorf("%q does not name the size of the transaction", s)
+		}
+		if !strings.Contains(s, strconv.FormatInt(cfg.Spool.MaxBytes, 10)) {
+			t.Errorf("%q does not name the limit of the spool", s)
+		}
+	}
+	// The runtime does not hold the transaction: it never fits into the
+	// spool and the chain is given up with it.
+	if src.hasPending() {
+		t.Error("the runtime still holds the transaction that did not fit into the spool")
+	}
+	// The log was written back into the primary database: it does not hold
+	// the frames of the transaction any more.
+	if st.Driver.WALBytes >= st.TxTooLargeBytes {
+		t.Errorf("the log holds %d bytes, want less than the %d bytes of the transaction",
+			st.Driver.WALBytes, st.TxTooLargeBytes)
+	}
+
+	// The capture continues: the transaction is not written again and the
+	// chain that follows holds the increments that come after it.
+	insert(t, d, "later")
+	if !waitFor(t, func() bool { return src.Stats().CapturedSeq > 0 }) {
+		t.Errorf("the runtime captured %d transactions, want the ones that follow the transaction",
+			src.Stats().CapturedSeq)
+	}
+	if got := src.Stats().Abandons; got != 1 {
+		t.Errorf("the runtime gave %d chains up, want 1", got)
+	}
+}
+
+// TestTheBaselineOfTheChainThatWasGivenUpHoldsTheRowsOfThePrimary checks
+// that the baseline the peers take after the chain was given up holds the
+// rows of the primary database.
+//
+// The log is written back into the primary database before the epoch is
+// raised: the frames that were in the log are in the baseline of the new
+// chain.
+func TestTheBaselineOfTheChainThatWasGivenUpHoldsTheRowsOfThePrimary(t *testing.T) {
+	dir := t.TempDir()
+	cfg := abandonConfig(t, dir)
+	d, path := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+
+	src, addr := startPeerAt(t, cfg)
+	startTestPeer(t, cfg, "peer-1", &peerSink{epoch: chainEpoch(src), limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool { return !src.Stats().Idle }) {
+		t.Fatal("the peer did not start the capture")
+	}
+
+	// The transaction is bigger than the spool.
+	insertBlob(t, d, 128<<10)
+	if !waitFor(t, func() bool { return src.Stats().Abandons > 0 }) {
+		t.Fatalf("the runtime did not give the chain up: %+v", src.Stats())
+	}
+
+	// The peer that comes back takes a new baseline.
+	sink := &snapshotSink{
+		peerSink:  peerSink{limit: math.MaxUint64},
+		needs:     true,
+		begun:     make(chan struct{}),
+		committed: make(chan struct{}),
+	}
+	startTestPeer(t, cfg, "peer-2", sink, addr)
+	select {
+	case <-sink.committed:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the source did not send the snapshot")
+	}
+
+	// The baseline holds the rows of the primary database: the transaction
+	// that did not fit into the spool is in it.
+	baseline := filepath.Join(dir, "baseline.db")
+	if err := os.WriteFile(baseline, sink.buf.Bytes(), 0o644); err != nil {
+		t.Fatalf("write the baseline: %v", err)
+	}
+	want := rowCount(t, path)
+	if got := rowCount(t, baseline); got != want {
+		t.Errorf("the baseline holds %d rows, want %d", got, want)
 	}
 }
 
@@ -226,7 +510,12 @@ type snapshotSink struct {
 	needs bool
 	// begun is closed when the sink takes the snapshot.
 	begun chan struct{}
-	once  sync.Once
+	// committed is closed when the snapshot is installed.
+	committed chan struct{}
+	// buf holds the bytes of the snapshot.
+	buf  bytes.Buffer
+	once sync.Once
+	done sync.Once
 }
 
 // NeedsSnapshot reports whether the sink has no baseline yet.
@@ -237,10 +526,11 @@ func (s *snapshotSink) NeedsSnapshot() bool {
 // BeginSnapshot starts the installation of a snapshot.
 func (s *snapshotSink) BeginSnapshot(ctx context.Context, meta protocol.SnapshotMeta) (io.Writer, error) {
 	s.once.Do(func() { close(s.begun) })
-	return io.Discard, nil
+	return &s.buf, nil
 }
 
 // CommitSnapshot finishes the installation of the snapshot.
 func (s *snapshotSink) CommitSnapshot(ctx context.Context) error {
+	s.done.Do(func() { close(s.committed) })
 	return nil
 }

@@ -73,6 +73,13 @@ var (
 	// ErrSpoolFull reports that the spool reached its size limit. The
 	// transaction was not written.
 	ErrSpoolFull = errors.New("spool: the spool is full")
+	// ErrTxTooLarge reports that the transaction is bigger than the whole
+	// spool. The transaction was not written.
+	//
+	// The transaction does not fit into the spool, not even when the spool
+	// is empty: the room the peers give back does not help. The caller has
+	// to give the chain of the segments up.
+	ErrTxTooLarge = errors.New("spool: the transaction does not fit into the spool")
 	// ErrChainBroken reports that the chain of the segments has a hole or
 	// a segment that does not hold what it says. The data of the hole is
 	// gone, only a reset and a new snapshot bring the spool back.
@@ -454,9 +461,10 @@ func (s *Spool) DatabaseID() string {
 // The transaction gets the next sequence number of the spool. The sequence
 // numbers survive a restart and they do not belong to the driver.
 //
-// The transaction is not written when the segment is full (ErrSegmentFull)
-// or when the spool reached its size limit (ErrSpoolFull). The caller closes
-// the segment and retries the transaction in the first case.
+// The transaction is not written when the segment is full (ErrSegmentFull),
+// when the spool reached its size limit (ErrSpoolFull) or when the
+// transaction is bigger than the whole spool (ErrTxTooLarge). The caller
+// closes the segment and retries the transaction in the first case.
 func (s *Spool) Append(ctx context.Context, tx Tx) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -470,7 +478,12 @@ func (s *Spool) Append(ctx context.Context, tx Tx) error {
 		return errClosed
 	}
 
-	size := txSize(tx)
+	size := TxSize(tx)
+	if s.cfg.MaxBytes > 0 && size > s.cfg.MaxBytes {
+		// The transaction is bigger than the whole spool: it does not fit
+		// into it, not even when the spool is empty.
+		return fmt.Errorf("%w: the transaction holds %d bytes, the limit is %d bytes", ErrTxTooLarge, size, s.cfg.MaxBytes)
+	}
 	if s.cfg.MaxBytes > 0 && s.totalBytes()+size > s.cfg.MaxBytes {
 		return fmt.Errorf("%w: %d bytes are in use, the limit is %d bytes", ErrSpoolFull, s.totalBytes(), s.cfg.MaxBytes)
 	}
@@ -502,8 +515,12 @@ func (s *Spool) Append(ctx context.Context, tx Tx) error {
 	return nil
 }
 
-// txSize returns the number of bytes a transaction takes in a segment.
-func txSize(tx Tx) int64 {
+// TxSize returns the number of bytes a transaction takes in a segment.
+//
+// The size is the size of the page images of the transaction and the overhead
+// of the record that holds them. The limit of the spool is a limit of the
+// disk: the size of a transaction is measured the way the disk measures it.
+func TxSize(tx Tx) int64 {
 	size := int64(16)
 	for _, p := range tx.Pages {
 		size += int64(4 + len(p.Data))

@@ -24,6 +24,7 @@ func TestJudgeChain(t *testing.T) {
 		ack     spool.Ack
 		cursor  driver.Position
 		marker  *cleanMarker
+		ours    bool
 		primary changeCounter
 		chain   changeCounter
 		want    verdict
@@ -51,6 +52,13 @@ func TestJudgeChain(t *testing.T) {
 			ack:    ack,
 			cursor: driver.Position{Salt1: 33, Salt2: 44, Frame: 3},
 			marker: marker,
+			want:   verdictContinuous,
+		},
+		{
+			name:   "the log was reset while the runtime was running",
+			ack:    ack,
+			cursor: driver.Position{Salt1: 33, Salt2: 44, Frame: 3},
+			ours:   true,
 			want:   verdictContinuous,
 		},
 		{
@@ -106,7 +114,7 @@ func TestJudgeChain(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := judgeChain(tc.ack, tc.cursor, tc.marker, func() (changeCounter, changeCounter) {
+			got := judgeChain(tc.ack, tc.cursor, tc.marker, tc.ours, func() (changeCounter, changeCounter) {
 				return tc.primary, tc.chain
 			})
 			if got != tc.want {
@@ -535,8 +543,8 @@ func TestTheRuntimeRemovesTheMarkerOfAResetChain(t *testing.T) {
 
 	// The chain of the segments is broken: the driver reports that a new
 	// snapshot is needed.
-	if err := p2.recoverChain(context.Background(), driver.ErrSnapshotRequired); err != nil {
-		t.Fatalf("recoverChain: %v", err)
+	if err := p2.breakChain(context.Background(), driver.ErrSnapshotRequired); err != nil {
+		t.Fatalf("breakChain: %v", err)
 	}
 	if m := readMarker(p2.markerPath()); m != nil {
 		t.Errorf("the marker of the chain that is gone is still on the disk: %+v", m)

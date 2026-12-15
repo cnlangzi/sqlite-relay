@@ -291,10 +291,17 @@ holds it back. A value that is not greater than zero is the default: the
 spool always has a limit, a hidden limit would stop the write-ahead log of
 the primary without anybody noticing.
 
+A transaction that is bigger than the limit of the spool fails with
+`ErrTxTooLarge` and the transaction is not written. It does not fit into the
+spool, not even when the spool is empty: the room the peers give back does
+not help. The error names the size of the transaction and the limit of the
+spool.
+
 The spool does not give the chain of the segments up by itself. The source
-does: `source.Config.WALMaxBytes` is the limit of the write-ahead log of the
+does: the limit of the spool is the limit of the write-ahead log of the
 primary database and the source gives the chain up when the log grows past it
-while the spool is full, see
+while the spool is full. It gives the chain up as well when the spool refuses
+a transaction that is too big. See
 [docs/source.md](source.md#the-chain-that-is-given-up).
 
 `WarnBytes` is the size the spool warns about, 512 megabytes by default. The

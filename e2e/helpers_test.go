@@ -1484,6 +1484,22 @@ func (r *relay) insert(n int) {
 	}
 }
 
+// fillTheSpool writes rows until the spool of the source is full.
+//
+// The rows are written in small bursts: the log of the primary database may
+// not grow past the limit of the spool, or the runtime gives the chain of the
+// segments up.
+func (r *relay) fillTheSpool() {
+	r.t.Helper()
+	for range 200 {
+		r.insert(10)
+		if r.sourceStats().SpoolFull {
+			return
+		}
+	}
+	r.t.Fatalf("the spool did not fill up: %+v", r.sourceStats().Spool)
+}
+
 // bulk writes n rows into the accounts table in one transaction.
 func (r *relay) bulk(n int) {
 	r.t.Helper()

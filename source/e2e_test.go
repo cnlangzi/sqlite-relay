@@ -208,8 +208,8 @@ func TestTheRelayResyncsTheBackupAfterAChainReset(t *testing.T) {
 	}
 
 	// The chain of the source is reset.
-	if err := src.recoverChain(context.Background(), driver.ErrSnapshotRequired); err != nil {
-		t.Fatalf("recoverChain: %v", err)
+	if err := src.breakChain(context.Background(), driver.ErrSnapshotRequired); err != nil {
+		t.Fatalf("breakChain: %v", err)
 	}
 
 	// The backup asks for a new baseline and installs it.
@@ -256,8 +256,8 @@ func TestTheRelayHealsTheBackupThatWasPausedWhenTheChainBroke(t *testing.T) {
 	}
 
 	// The chain of the source is reset while the backup is paused.
-	if err := src.recoverChain(context.Background(), driver.ErrSnapshotRequired); err != nil {
-		t.Fatalf("recoverChain: %v", err)
+	if err := src.breakChain(context.Background(), driver.ErrSnapshotRequired); err != nil {
+		t.Fatalf("breakChain: %v", err)
 	}
 
 	// The backup notices that the chain of the source is not its chain.

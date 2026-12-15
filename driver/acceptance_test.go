@@ -247,6 +247,23 @@ func TestResumeAfterRestart(t *testing.T) {
 	}
 }
 
+// TestTheStatsNameTheLimitOfTheLog checks that the statistics of the driver
+// name the limit of the write-ahead log.
+//
+// The limit is the threshold of the forced reclaim: the caller compares the
+// size of the log with it.
+func TestTheStatsNameTheLimitOfTheLog(t *testing.T) {
+	d, _, _ := newTestDriver(t)
+	if got := d.Stats().WALLimitBytes; got != 1<<30 {
+		t.Errorf("the limit of the log is %d bytes, want %d", got, 1<<30)
+	}
+
+	d, _, _ = newTestDriver(t, WithWALLimitBytes(4096))
+	if got := d.Stats().WALLimitBytes; got != 4096 {
+		t.Errorf("the limit of the log is %d bytes, want 4096", got)
+	}
+}
+
 // TestCheckpointDoesNotBlockTheWrites checks that the regular checkpoint
 // does not make a business write fail while the database is written
 // continuously.
