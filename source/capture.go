@@ -276,7 +276,7 @@ func (p *Peer) checkContinuity() error {
 	if ack.Seq > 0 {
 		marker = readMarker(p.markerPath())
 	}
-	switch judgeChain(ack, p.drv.Stats().CaptureCursor, marker, p.changeCounters) {
+	switch judgeChain(ack, p.drv.Stats().CaptureCursor, marker, p.capturedByThisRun(ack), p.changeCounters) {
 	case verdictUnknown:
 		return nil
 	case verdictContinuous:
@@ -285,6 +285,21 @@ func (p *Peer) checkContinuity() error {
 	default:
 		return fmt.Errorf("%w: the chain does not prove that it covers the primary database", errChainBroken)
 	}
+}
+
+// capturedByThisRun reports whether the chain of the segments was captured by
+// this run of the runtime.
+//
+// The chain that the runtime continued from belongs to the run before it: the
+// log of the primary database may have been reset while the runtime was down.
+func (p *Peer) capturedByThisRun(ack spool.Ack) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.resumeSet {
+		// The runtime started with an empty chain.
+		return true
+	}
+	return ack.Seq != p.resumeSeq
 }
 
 // changeCounters reads the change counters of the end of the chain and of

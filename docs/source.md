@@ -267,6 +267,10 @@ waits for the generation of the log: a log that does not exist yet has none.
   close describes the end of the chain: the log was reset after the runtime
   closed, the chain was complete then and the reset lost nothing. The chain
   continues across the generation.
+- The generation of the log is another one and the chain was captured by this
+  run of the runtime: the log was reset while the runtime was running. The log
+  is only reset when every frame of it is in the spool, so the reset lost
+  nothing. The chain continues across the generation.
 - The generation of the log is another one and the marker describes another
   chain or there is none: the chain may have a hole. The runtime resets the
   chain, it takes a snapshot of the primary database and it tells the peers

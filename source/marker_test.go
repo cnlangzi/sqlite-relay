@@ -24,6 +24,7 @@ func TestJudgeChain(t *testing.T) {
 		ack     spool.Ack
 		cursor  driver.Position
 		marker  *cleanMarker
+		ours    bool
 		primary changeCounter
 		chain   changeCounter
 		want    verdict
@@ -51,6 +52,13 @@ func TestJudgeChain(t *testing.T) {
 			ack:    ack,
 			cursor: driver.Position{Salt1: 33, Salt2: 44, Frame: 3},
 			marker: marker,
+			want:   verdictContinuous,
+		},
+		{
+			name:   "the log was reset while the runtime was running",
+			ack:    ack,
+			cursor: driver.Position{Salt1: 33, Salt2: 44, Frame: 3},
+			ours:   true,
 			want:   verdictContinuous,
 		},
 		{
@@ -106,7 +114,7 @@ func TestJudgeChain(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := judgeChain(tc.ack, tc.cursor, tc.marker, func() (changeCounter, changeCounter) {
+			got := judgeChain(tc.ack, tc.cursor, tc.marker, tc.ours, func() (changeCounter, changeCounter) {
 				return tc.primary, tc.chain
 			})
 			if got != tc.want {
