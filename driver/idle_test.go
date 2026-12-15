@@ -2,10 +2,12 @@ package driver
 
 import (
 	"context"
-	"database/sql"
 	"errors"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/cnlangzi/sqlite-relay/internal/conn"
 )
 
 // testPageSize is the size of the pages of the databases of the tests.
@@ -204,33 +206,30 @@ func TestTheDriverReclaimsTheLogWhenItIsFatal(t *testing.T) {
 // TestTheDriverReportsTheLogThatItCannotReclaim checks that the driver
 // reports a log that it cannot take back.
 //
-// A reader holds the log: SQLite does not let the driver write the frames
-// back. The driver does not take the write lock over and over again: it
-// waits for the reclaim interval and it reports the situation instead.
+// A reader of the business holds its rows: the driver cannot hold the
+// business and cannot write the frames back. The driver does not take the
+// write lock over and over again: it waits for the reclaim interval and it
+// reports the situation instead.
 func TestTheDriverReportsTheLogThatItCannotReclaim(t *testing.T) {
-	d, db, path := newTestDriver(t,
+	d, db, _ := newTestDriver(t,
+		WithQuiescer(conn.NewGate()),
 		WithScanInterval(20*time.Millisecond),
 		WithWALLimitBytes(4*testPageSize),
-		WithReclaimInterval(50*time.Millisecond),
+		// The driver does not take the write lock over and over again: it
+		// waits for the reclaim interval.
+		WithReclaimInterval(time.Hour),
+		// The stall budget is half of the busy timeout.
+		WithBusyTimeout(200*time.Millisecond),
 	)
 	createTable(t, db)
 
-	// A reader holds a read mark on the log: the frames cannot be written
+	// A reader of the business holds its rows: the frames cannot be written
 	// back into the database file.
-	reader, err := sql.Open("sqlite3", path+"?_journal_mode=WAL")
+	rows, err := db.Query("SELECT count(*) FROM t")
 	if err != nil {
-		t.Fatalf("open the reader: %v", err)
+		t.Fatalf("query: %v", err)
 	}
-	t.Cleanup(func() { reader.Close() })
-	tx, err := reader.Begin()
-	if err != nil {
-		t.Fatalf("begin the read: %v", err)
-	}
-	t.Cleanup(func() { _ = tx.Rollback() })
-	var n int
-	if err := tx.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil {
-		t.Fatalf("read: %v", err)
-	}
+	defer rows.Close()
 
 	for range 20 {
 		insert(t, db, "a")
@@ -239,6 +238,9 @@ func TestTheDriverReportsTheLogThatItCannotReclaim(t *testing.T) {
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if st := d.Stats(); st.LastError != "" {
+			if !strings.Contains(st.LastError, "the limit") {
+				t.Fatalf("the driver reports %q, want the limit of the log", st.LastError)
+			}
 			return
 		}
 		time.Sleep(10 * time.Millisecond)

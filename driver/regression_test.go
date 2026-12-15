@@ -331,6 +331,38 @@ func TestHookIsRestoredAfterAutocheckpoint(t *testing.T) {
 	t.Fatal("the hook of the connection was not put back")
 }
 
+// TestTheDriverReportsABrokenInvariant checks that the driver reports the
+// connection whose automatic checkpoint was switched on.
+//
+// The connection replaced the WAL hook of the driver: the commits of the
+// business do not reach the consumer any more.
+func TestTheDriverReportsABrokenInvariant(t *testing.T) {
+	d, db, _ := newTestDriver(t)
+	createTable(t, db)
+
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("conn: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(context.Background(), "PRAGMA main.wal_autocheckpoint = 1000"); err != nil {
+		t.Fatalf("pragma: %v", err)
+	}
+
+	// The driver checks the invariants of its connections on every round.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if st := d.Stats(); st.LastError != "" {
+			if !contains(st.LastError, "wal_autocheckpoint") {
+				t.Fatalf("the driver reports %q, want the automatic checkpoint", st.LastError)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("the driver did not report the automatic checkpoint: %+v", d.Stats())
+}
+
 // TestCaptureAckOfAnOlderGenerationIsIgnored checks that a late
 // acknowledgement does not move the acknowledged position back.
 func TestCaptureAckOfAnOlderGenerationIsIgnored(t *testing.T) {
