@@ -439,12 +439,14 @@ are in neither of them.
 managed connection, a checkpoint that failed, a panic in the WAL hook, a
 snapshot that did not come out, a log that grew over its limit. It is the
 state of the driver and not the history of every failure it ran into: a
-failure of the business that is over does not go there.
+failure of the business that is over does not go there. It is empty while the
+driver has no such failure.
 
 A reclaim that gave up is a failure of the business that is over. The driver
 tried to hold the business and could not do it in time, the log is given back
 on the next round and the outcome of the attempt is reported in
-`Stats.Reclaim` with `Done`, `Reason` and `Stall`.
+`Stats.Reclaim` with `Done`, `Reason`, `Stall` and `At`. A reclaim that works
+does not clear `LastError`.
 
 ## Not supported
 

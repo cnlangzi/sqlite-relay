@@ -97,11 +97,12 @@ type Stats struct {
 	// LastError holds the failure of the driver itself: a broken invariant
 	// of a managed connection, a checkpoint that failed, a panic in the WAL
 	// hook, a snapshot that did not come out, a log that grew over its
-	// limit.
+	// limit. It is empty while the driver has no such failure.
 	//
 	// It is the state of the driver and not the history of every failure it
 	// ran into: a failure of the business that is over does not go there. A
 	// reclaim that gave up is one of them, the outcome of the attempt is
-	// reported in Reclaim.
+	// reported in Reclaim with Done, Reason, Stall and At. A reclaim that
+	// works does not clear it.
 	LastError string
 }
