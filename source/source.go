@@ -64,6 +64,14 @@ type Config struct {
 	// GCInterval is the interval of the poll of the acknowledgements of the
 	// peers. The default is five seconds.
 	GCInterval time.Duration
+	// WALMaxBytes is the size the write-ahead log may grow to before the
+	// runtime gives up the chain of the segments. The runtime writes the log
+	// back into the primary database and starts a new chain when the capture
+	// stands still and the log is bigger than this. Zero means no limit.
+	//
+	// The business waits while the log is written back: the stall is
+	// proportional to the size of the log.
+	WALMaxBytes int64
 }
 
 // withDefaults returns the configuration with the defaults filled in.
@@ -156,6 +164,8 @@ type Stats struct {
 	SnapshotRequired bool
 	// SnapshotReason explains why the chain is broken.
 	SnapshotReason string
+	// Abandons is the number of the chains the runtime gave up.
+	Abandons uint64
 	// LastError is the description of the last failure.
 	LastError string
 }
@@ -197,6 +207,8 @@ type Peer struct {
 	snapshotRequired bool
 	// snapshotReason explains why the chain is broken.
 	snapshotReason string
+	// abandons is the number of the chains the runtime gave up.
+	abandons uint64
 	// lastErr is the error of the last failure.
 	lastErr error
 	// ackSeq holds the sequence number that was written into the
@@ -403,6 +415,7 @@ func (p *Peer) Stats() Stats {
 		SnapshotRequired: p.snapshotRequired,
 		SnapshotReason:   p.snapshotReason,
 		Idle:             p.idle,
+		Abandons:         p.abandons,
 	}
 	if p.lastErr != nil {
 		st.LastError = p.lastErr.Error()

@@ -1249,21 +1249,29 @@ func (d *Driver) maybeForceReclaim(ctx context.Context) {
 func (d *Driver) noteReclaim(res reclaimResult, err error) {
 	d.mu.Lock()
 	d.lastReclaim = time.Now()
-	d.reclaimStats = ReclaimStats{
-		At:        d.lastReclaim,
-		Done:      res.Done,
-		Reason:    res.Reason,
-		Stall:     res.Stall,
-		Frames:    res.Frames,
-		Truncated: res.Truncated,
-	}
 	d.mu.Unlock()
+	d.setReclaimStats(res)
 	if err != nil {
 		d.recordError(err)
 		return
 	}
 	if !res.Done {
 		d.recordError(fmt.Errorf("driver: the WAL was not reclaimed: %s", res.Reason))
+	}
+}
+
+// setReclaimStats remembers the result of the last attempt to give the WAL
+// space back.
+func (d *Driver) setReclaimStats(res reclaimResult) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.reclaimStats = ReclaimStats{
+		At:        time.Now(),
+		Done:      res.Done,
+		Reason:    res.Reason,
+		Stall:     res.Stall,
+		Frames:    res.Frames,
+		Truncated: res.Truncated,
 	}
 }
 

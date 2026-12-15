@@ -41,6 +41,13 @@ const (
 // errRetry reports that the snapshot has to be taken again.
 var errRetry = errors.New("snapshot: the snapshot has to be taken again")
 
+// errChainReset reports that the chain of the segments was reset while the
+// snapshot was taken.
+//
+// The snapshot belongs to the chain that is gone: the database it holds is
+// not covered by the chain any more.
+var errChainReset = fmt.Errorf("%w: the chain of the segments was reset while the snapshot was taken", errRetry)
+
 // Config configures a producer.
 type Config struct {
 	// Dir is the directory the snapshots are written into.
@@ -127,6 +134,11 @@ func (p *Producer) Snapshot(ctx context.Context) (protocol.SnapshotMeta, io.Read
 
 // snapshotOnce takes a snapshot and drains the chain to its boundary.
 func (p *Producer) snapshotOnce(ctx context.Context) (protocol.SnapshotMeta, io.ReadCloser, error) {
+	// The snapshot belongs to the chain of this epoch. The chain may not be
+	// reset while the snapshot is taken: the snapshot would be the state of
+	// a database that the chain does not cover any more.
+	epoch := p.sp.Epoch()
+
 	resume, err := p.cap.Suspend(ctx)
 	if err != nil {
 		return protocol.SnapshotMeta{}, nil, fmt.Errorf("snapshot: suspend the capture: %w", err)
@@ -157,6 +169,14 @@ func (p *Producer) snapshotOnce(ctx context.Context) (protocol.SnapshotMeta, io.
 	}
 	boundary := snap.Pos
 
+	// The chain was reset while the snapshot was taken: the snapshot does
+	// not belong to the chain of this epoch and the drain would write the
+	// increments of the old chain into the new one.
+	if p.sp.Epoch() != epoch {
+		_ = os.Remove(path)
+		return protocol.SnapshotMeta{}, nil, errChainReset
+	}
+
 	// The transactions that were committed while the snapshot was taken
 	// are not in the chain yet. They are drained into the spool, so that
 	// the chain ends at the boundary of the snapshot.
@@ -170,9 +190,14 @@ func (p *Producer) snapshotOnce(ctx context.Context) (protocol.SnapshotMeta, io.
 			_ = os.Remove(path)
 			return protocol.SnapshotMeta{}, nil, fmt.Errorf("snapshot: the durable acknowledgement of the spool: %w", err)
 		}
+		// The chain was reset while it was drained.
+		if p.sp.Epoch() != epoch {
+			_ = os.Remove(path)
+			return protocol.SnapshotMeta{}, nil, errChainReset
+		}
 	}
 
-	meta, err := p.meta(ctx, path, ack)
+	meta, err := p.meta(ctx, path, ack, epoch)
 	if err != nil {
 		_ = os.Remove(path)
 		return protocol.SnapshotMeta{}, nil, err
@@ -276,8 +301,10 @@ func (p *Producer) drain(ctx context.Context, ack spool.Ack, boundary driver.Pos
 // meta returns the manifest of the snapshot at path.
 //
 // The baseline of the snapshot is the sequence number of the last
-// transaction the chain holds.
-func (p *Producer) meta(ctx context.Context, path string, ack spool.Ack) (protocol.SnapshotMeta, error) {
+// transaction the chain holds. The epoch is the one the snapshot was taken
+// in: the chain may have been reset since, the snapshot does not belong to
+// the new chain.
+func (p *Producer) meta(ctx context.Context, path string, ack spool.Ack, epoch uint64) (protocol.SnapshotMeta, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return protocol.SnapshotMeta{}, fmt.Errorf("snapshot: stat %s: %w", path, err)
@@ -306,7 +333,7 @@ func (p *Producer) meta(ctx context.Context, path string, ack spool.Ack) (protoc
 		FormatVersion: 1,
 		DatabaseID:    segment.DatabaseID(p.cfg.DatabaseID),
 		StreamID:      p.cfg.StreamID,
-		Epoch:         p.sp.Epoch(),
+		Epoch:         epoch,
 		BaselineSeq:   ack.Seq,
 		PageSize:      pageSize,
 		Bytes:         uint64(info.Size()),
