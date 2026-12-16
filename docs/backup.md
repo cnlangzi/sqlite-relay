@@ -36,7 +36,7 @@ sqlite-relay backup -root /var/lib/relay/backups -token /etc/relay/token \
 | `-addr` | the address of the source, `host:port` |
 | `-verify` | check the integrity of the backup database before a snapshot is installed, off by default |
 | `-full` | take a full copy of the primary database instead of the increments of the chain, off by default |
-| `-full-interval` | the time between two full copies of the database, 24h by default |
+| `-full-interval` | the time between two full copies of the database, a duration like `6h`, 24h by default |
 
 The program writes its status into `<root>/<database>/status.json` and its
 log into the standard error. The status is the JSON of the statistics of the
@@ -105,7 +105,7 @@ peers:
 | `addr` | the address of the source, `host:port` |
 | `verify` | check the integrity of the backup database before a snapshot is installed, off by default |
 | `full` | take a full copy of the primary database instead of the increments of the chain; it belongs to the cold backup alone and a replica may not hold it |
-| `full-interval` | the time between two full copies of the database, 24h by default; it belongs to the cold backup alone and a replica may not hold it |
+| `full-interval` | the time between two full copies of the database, a duration like `6h`, 24h by default; it belongs to the cold backup alone and a replica may not hold it |
 | `checkpoint-bytes` | the size the log of the replica may grow to; it belongs to the replica alone and a cold backup may not hold it |
 
 The keys of an entry are the flags of the program without their leading dash.
@@ -276,7 +276,9 @@ the database, the segments of the chain have to agree with it.
 A cold backup may take full copies of the primary database instead of the
 increments of the chain. The backup asks for a copy on every connection, it
 installs it and it comes back for the next one after the refresh interval of
-its configuration. The interval is 24 hours by default.
+its configuration. The interval is a duration, `-full-interval 6h` or
+`full-interval: 6h`, and it is 24 hours by default. An interval that is not
+positive is the default one.
 
 The mode is the way the backup joins the source: the source serves it like
 every other peer and it pushes no segment of the chain to it. The backup

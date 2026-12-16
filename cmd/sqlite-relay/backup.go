@@ -40,6 +40,9 @@ func bindFullMode(fs *flag.FlagSet) *fullMode {
 //
 // A cold backup that takes the increments of the chain keeps the settings of
 // the incremental mode: the source captures for it as usual.
+//
+// An interval that is not positive is the default of the program: the
+// default of the library is the fallback of the packages that use them.
 func (m fullMode) config(cfg protocol.Config) protocol.Config {
 	if !m.full {
 		return cfg

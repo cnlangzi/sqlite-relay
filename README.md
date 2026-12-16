@@ -289,11 +289,12 @@ the standard error.
 
 The cold backup may take full copies of the primary database instead of the
 increments of the chain: the flag `-full` asks for it and the flag
-`-full-interval` sets the time between two copies, 24 hours by default. The
-copy replaces the whole database, so a business that reads the file at the
-moment of the replacement reads the old file and has to open it again to see
-the new one. The primary side captures nothing for a peer that takes full
-copies: it does not write the log of the primary database for it.
+`-full-interval` sets the time between two copies, a duration like `6h`, 24
+hours by default. The copy replaces the whole database, so a business that
+reads the file at the moment of the replacement reads the old file and has to
+open it again to see the new one. The primary side captures nothing for a
+peer that takes full copies: it does not write the log of the primary
+database for it.
 
 The source checks the name of the peer against `protocol.Config.AllowedPeers`.
 A list that is not empty holds the peers that may connect: the name of
@@ -339,7 +340,7 @@ peers:
 | `addr` | the address of the source, `host:port` |
 | `verify` | check the integrity of the database before a snapshot is installed, off by default |
 | `full` | take a full copy of the primary database instead of the increments of the chain; it belongs to the cold backup alone |
-| `full-interval` | the time between two full copies of the database, 24h by default; it belongs to the cold backup alone |
+| `full-interval` | the time between two full copies of the database, a duration like `6h`, 24h by default; it belongs to the cold backup alone |
 | `checkpoint-bytes` | the size the log of the replica may grow to, 4 MB by default; it belongs to the replica alone |
 
 The keys of an entry are the flags of the roles of the relay without their
