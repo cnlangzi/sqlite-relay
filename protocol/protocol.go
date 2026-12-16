@@ -28,9 +28,11 @@ import (
 
 // ProtocolVersion is the version of the protocol this package speaks.
 //
-// The version is 2: the hello of the peer carries the flag that asks for a
-// snapshot and the snapshot travels in the messages of the version 2.
-const ProtocolVersion = 2
+// The version is 3: the hello of the peer carries the mode it joins in. The
+// mode is covered by the message authentication code of the hello, the
+// layout of the hello changed and a peer of the version 2 does not speak
+// this version.
+const ProtocolVersion = 3
 
 // Defaults of the configuration.
 const (
@@ -40,7 +42,36 @@ const (
 	defaultMaxUnackedBytes   = 8 << 20
 	defaultBackoffMin        = time.Second
 	defaultBackoffMax        = 60 * time.Second
+	defaultRefreshInterval   = 24 * time.Hour
 )
+
+// Mode is the mode a peer joins in.
+//
+// The mode is the demand of the peer: the source serves the mode the hello
+// of the peer carries.
+type Mode uint8
+
+const (
+	// ModeIncremental asks for the increments of the chain. The source
+	// captures the transactions of the primary database and pushes them to
+	// the peer.
+	ModeIncremental Mode = 0
+	// ModeFull asks for a full copy of the primary database. The peer does
+	// not consume the increments of the chain: it takes a copy of the
+	// database and it comes back for the next one.
+	ModeFull Mode = 1
+)
+
+// String returns the name of the mode.
+func (m Mode) String() string {
+	switch m {
+	case ModeIncremental:
+		return "incremental"
+	case ModeFull:
+		return "full"
+	}
+	return fmt.Sprintf("Mode(%d)", uint8(m))
+}
 
 // MaxSegmentsPerBatch is the number of segments one batch may hold.
 const MaxSegmentsPerBatch = 64
@@ -91,12 +122,18 @@ type Config struct {
 	BackoffMin time.Duration
 	// BackoffMax is the longest delay between two connection attempts.
 	BackoffMax time.Duration
+	// Mode is the mode the peer joins in. The source ignores it: the mode
+	// of a peer is the mode its hello carries.
+	Mode Mode
+	// RefreshInterval is the time between two pulls of a full copy. Only
+	// the full mode uses it. The default is 24 hours.
+	RefreshInterval time.Duration
 	// OnPeerConnected is called when a peer proved itself and the source
 	// starts to serve it. The callback runs in the handshake, before the
 	// answer of the handshake is written: the epoch of the answer is the
 	// epoch the callback left behind. The callback returns an error to end
 	// the handshake.
-	OnPeerConnected func(ctx context.Context, peerID string) error
+	OnPeerConnected func(ctx context.Context, peerID string, mode Mode) error
 }
 
 // withDefaults returns the configuration with the defaults filled in.
@@ -121,6 +158,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.BackoffMax <= 0 {
 		c.BackoffMax = defaultBackoffMax
+	}
+	if c.RefreshInterval <= 0 {
+		c.RefreshInterval = defaultRefreshInterval
 	}
 	return c
 }

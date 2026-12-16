@@ -86,6 +86,10 @@ func (c Config) withDefaults() Config {
 type PeerStat struct {
 	// ID is the name of the peer.
 	ID string
+	// Mode is the mode the peer joined in: incremental or full. A full peer
+	// does not consume the increments of the chain: it takes a copy of the
+	// primary database.
+	Mode string
 	// AppliedSeq is the highest sequence number the peer applied and
 	// persisted.
 	AppliedSeq uint64
@@ -324,11 +328,11 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 	// starts when the first peer asks for a baseline. The callback of the
 	// caller runs first.
 	if outer := cfg.Protocol.OnPeerConnected; outer != nil {
-		cfg.Protocol.OnPeerConnected = func(ctx context.Context, peerID string) error {
-			if err := outer(ctx, peerID); err != nil {
+		cfg.Protocol.OnPeerConnected = func(ctx context.Context, peerID string, mode protocol.Mode) error {
+			if err := outer(ctx, peerID, mode); err != nil {
 				return err
 			}
-			return p.onPeerConnected(ctx, peerID)
+			return p.onPeerConnected(ctx, peerID, mode)
 		}
 	} else {
 		cfg.Protocol.OnPeerConnected = p.onPeerConnected
@@ -492,6 +496,7 @@ func (p *Peer) peerStats() []PeerStat {
 		for _, a := range acks {
 			states[a.ID] = &PeerStat{
 				ID:         a.ID,
+				Mode:       protocol.ModeIncremental.String(),
 				AppliedSeq: effectiveSeq(a.Epoch, a.Seq, epoch),
 				LastAck:    a.UpdatedAt,
 			}
@@ -500,9 +505,10 @@ func (p *Peer) peerStats() []PeerStat {
 	for _, a := range p.proto.PeerAcks() {
 		st, ok := states[a.ID]
 		if !ok {
-			st = &PeerStat{ID: a.ID}
+			st = &PeerStat{ID: a.ID, Mode: protocol.ModeIncremental.String()}
 			states[a.ID] = st
 		}
+		st.Mode = a.Mode.String()
 		st.AppliedSeq = effectiveSeq(a.Epoch, a.Seq, epoch)
 		st.LastAck = a.UpdatedAt
 	}
@@ -512,7 +518,7 @@ func (p *Peer) peerStats() []PeerStat {
 	for _, id := range p.proto.ConnectedPeers() {
 		st, ok := states[id]
 		if !ok {
-			st = &PeerStat{ID: id}
+			st = &PeerStat{ID: id, Mode: protocol.ModeIncremental.String()}
 			states[id] = st
 		}
 		st.Connected = true
@@ -724,6 +730,11 @@ func (p *Peer) resumeCapture(ch chan struct{}) {
 // baseline right away, so the capture has to run before the snapshot is
 // taken: the chain of the segments starts at the baseline of the peer.
 //
+// A full peer does not consume the increments of the chain: it takes a copy
+// of the primary database and it comes back for the next one. The runtime
+// stays idle for it: nobody consumes the chain and the driver may write the
+// frames of the log back into the database.
+//
 // The order is fixed:
 //
 //  1. The capture is suspended and the round that is running ends. A round
@@ -737,7 +748,12 @@ func (p *Peer) resumeCapture(ch chan struct{}) {
 // The epoch is raised before the handshake is answered, so that the peer
 // that connects gets the epoch of the new chain and does not need a resync
 // of its own.
-func (p *Peer) onPeerConnected(ctx context.Context, peerID string) error {
+func (p *Peer) onPeerConnected(ctx context.Context, peerID string, mode protocol.Mode) error {
+	if mode == protocol.ModeFull {
+		// The peer does not consume the chain: the runtime stays idle and
+		// the driver gives the space of the log back to SQLite.
+		return nil
+	}
 	p.activateMu.Lock()
 	defer p.activateMu.Unlock()
 

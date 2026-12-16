@@ -236,6 +236,8 @@ type fakeProvider struct {
 	data []byte
 	// calls counts the snapshots that were produced.
 	calls int
+	// made holds the times the snapshots were produced at.
+	made []time.Time
 }
 
 // Snapshot writes a consistent snapshot of the database.
@@ -243,10 +245,18 @@ func (p *fakeProvider) Snapshot(ctx context.Context) (SnapshotMeta, io.ReadClose
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.calls++
+	p.made = append(p.made, time.Now())
 	meta := p.meta
 	meta.Bytes = uint64(len(p.data))
 	meta.Checksum = sha256.Sum256(p.data)
 	return meta, io.NopCloser(bytes.NewReader(p.data)), nil
+}
+
+// times returns the times the snapshots were produced at.
+func (p *fakeProvider) times() []time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]time.Time(nil), p.made...)
 }
 
 // setApplied sets the sequence number the sink holds.

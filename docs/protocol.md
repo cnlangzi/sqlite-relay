@@ -56,7 +56,7 @@ trailer.
 
 | Type | Direction | Payload |
 |---|---|---|
-| `HELLO` | Peer→Source | protocolVersion u32, databaseID 16B, streamID u64, epoch u64, needsSnapshot u8, peerID (u16 length + bytes, at most 64), appliedSeq u64, nonce 32B, mac 32B |
+| `HELLO` | Peer→Source | protocolVersion u32, databaseID 16B, streamID u64, epoch u64, needsSnapshot u8, mode u8, peerID (u16 length + bytes, at most 64), appliedSeq u64, nonce 32B, mac 32B |
 | `HELLO_ACK` | Source→Peer | protocolVersion u32, epoch u64, resumeSeq u64, nonce 32B, mac 32B |
 | `BATCH` | Source→Peer | the segments, each of them with a u32 length that is not zero |
 | `SNAPSHOT_META` | Source→Peer | formatVersion u32, databaseID 16B, streamID u64, epoch u64, baselineSeq u64, pageSize u32, bytes u64, checksum 32B |
@@ -84,9 +84,9 @@ segment is never cut and never split.
 ## The handshake
 
 The peer dials the source and sends the `HELLO`. It names the protocol
-version, the database, the stream, the peer and the sequence number it
-applied and persisted. The nonce and the message authentication code prove
-that the peer knows the token.
+version, the database, the stream, the mode it joins in, the peer and the
+sequence number it applied and persisted. The nonce and the message
+authentication code prove that the peer knows the token.
 
 The source answers with the `HELLO_ACK`. It names the protocol version, the
 epoch of the chain and the sequence number it continues after. Its nonce and
@@ -139,12 +139,33 @@ halves of the position of the peer in the chain.
 A hello that asks for a snapshot skips the checks of the epoch and of the
 chain: the peer has no chain yet, there is nothing to compare its epoch and
 its applied sequence with. The snapshot carries the epoch of the chain it is
-bound to and the peer adopts it.
+bound to and the peer adopts it. A full peer skips the two checks as well:
+it does not consume the increments of the chain.
 
 The token is read from its file again for every handshake, so that a token
 that was rotated takes effect without a restart. There is no grace period
 with two tokens: a connection that is open keeps the token it proved itself
 with, a new connection has to use the token that the file holds.
+
+## The mode
+
+The mode of the `HELLO` tells the source what the peer wants:
+
+| Mode | Meaning |
+|---|---|
+| 0 | incremental: the peer consumes the increments of the chain |
+| 1 | full: the peer wants a copy of the primary database |
+
+The mode is covered by the message authentication code of the `HELLO`: a
+peer cannot claim a mode that it did not sign.
+
+A full peer receives the snapshot of the source and no segment of the chain.
+Its acknowledgement does not count: the source does not hold the chain back
+for it, and a source that serves full peers alone captures nothing.
+
+The peer in the full mode installs the copy and ends the session. It opens
+the connection again after the refresh interval of its configuration and
+takes the next copy. The interval is 24 hours by default.
 
 ## The push
 
@@ -445,6 +466,8 @@ move does not hold the other peers back.
 | `MaxUnackedBytes` | 8MB | the bytes the source may have in flight |
 | `BackoffMin` | 1s | the shortest delay between two connection attempts |
 | `BackoffMax` | 60s | the longest delay between two connection attempts |
+| `Mode` | incremental | the mode the peer joins in, the source ignores it |
+| `RefreshInterval` | 24h | the time between two pulls of a full copy |
 
 ## Not supported
 

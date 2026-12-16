@@ -15,6 +15,7 @@ func TestHelloRoundTrip(t *testing.T) {
 		StreamID:        3,
 		Epoch:           7,
 		NeedsSnapshot:   true,
+		Mode:            ModeFull,
 		PeerID:          "peer-1",
 		AppliedSeq:      42,
 		Nonce:           [32]byte{9: 1, 31: 2},
@@ -39,6 +40,9 @@ func TestHelloRoundTrip(t *testing.T) {
 	if !got.NeedsSnapshot {
 		t.Error("the hello does not ask for a snapshot")
 	}
+	if got.Mode != m.Mode {
+		t.Errorf("the mode is %s, want %s", got.Mode, m.Mode)
+	}
 	if got.PeerID != m.PeerID {
 		t.Errorf("the peer ID is %q, want %q", got.PeerID, m.PeerID)
 	}
@@ -53,9 +57,9 @@ func TestHelloRoundTrip(t *testing.T) {
 	}
 }
 
-// TestTheHelloKeepsItsLayout checks that the rename of the peer did not
-// change the bytes of the hello: the peer ID is still a string with a length
-// at the same place and the version of the protocol did not move.
+// TestTheHelloKeepsItsLayout checks that the peer ID is still a string with
+// a length at the same place and that the mode of the peer sits next to the
+// flag that asks for a snapshot.
 func TestTheHelloKeepsItsLayout(t *testing.T) {
 	m := Hello{
 		ProtocolVersion: ProtocolVersion,
@@ -63,20 +67,24 @@ func TestTheHelloKeepsItsLayout(t *testing.T) {
 		StreamID:        3,
 		Epoch:           7,
 		NeedsSnapshot:   true,
+		Mode:            ModeFull,
 		PeerID:          "peer-1",
 		AppliedSeq:      42,
 	}
 	b := m.encode()
-	// The fields before the peer ID hold 4 + 16 + 8 + 8 + 1 bytes.
-	off := 4 + databaseIDSize + 8 + 8 + 1
+	// The fields before the peer ID hold 4 + 16 + 8 + 8 + 1 + 1 bytes.
+	off := 4 + databaseIDSize + 8 + 8 + 1 + 1
+	if got := Mode(b[off-1]); got != m.Mode {
+		t.Errorf("the mode of the peer is %s, want %s", got, m.Mode)
+	}
 	if got := binary.BigEndian.Uint16(b[off : off+2]); got != uint16(len(m.PeerID)) {
 		t.Errorf("the length of the peer ID is %d, want %d", got, len(m.PeerID))
 	}
 	if got := string(b[off+2 : off+2+len(m.PeerID)]); got != m.PeerID {
 		t.Errorf("the peer ID is %q, want %q", got, m.PeerID)
 	}
-	if ProtocolVersion != 2 {
-		t.Errorf("the protocol version is %d, want 2", ProtocolVersion)
+	if ProtocolVersion != 3 {
+		t.Errorf("the protocol version is %d, want 3", ProtocolVersion)
 	}
 }
 

@@ -40,6 +40,9 @@ type PeerAck struct {
 	Seq uint64
 	// Epoch is the generation of the chain the sequence number belongs to.
 	Epoch uint64
+	// Mode is the mode the peer joined in. A full peer does not consume the
+	// increments of the chain: its sequence number says nothing about them.
+	Mode Mode
 	// UpdatedAt is the time of the last acknowledgement of the peer.
 	UpdatedAt time.Time
 }
@@ -126,13 +129,17 @@ func (s *Source) AppliedSeq() uint64 {
 // PeerSeqs returns the sequence number every peer acknowledged.
 //
 // The key of the map is the name of the peer. The number of a peer whose
-// acknowledgement belongs to another generation of the chain is zero.
+// acknowledgement belongs to another generation of the chain is zero. A full
+// peer does not consume the increments of the chain: it is not in the map.
 func (s *Source) PeerSeqs() map[string]uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	epoch := s.src.Epoch()
 	out := make(map[string]uint64, len(s.peers))
 	for id, ack := range s.peers {
+		if ack.Mode == ModeFull {
+			continue
+		}
 		if ack.Epoch != epoch {
 			out[id] = 0
 			continue
@@ -333,6 +340,7 @@ func validPeerID(peerID string) bool {
 // The acknowledgement of a session that a newer session of the same peer took
 // over from is ignored.
 func (s *Source) setAck(sess *sourceSession, epoch, seq uint64) {
+	mode := sess.modeLocked()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.byPeer[sess.peerID] != sess {
@@ -342,6 +350,7 @@ func (s *Source) setAck(sess *sourceSession, epoch, seq uint64) {
 		ID:        sess.peerID,
 		Seq:       seq,
 		Epoch:     epoch,
+		Mode:      mode,
 		UpdatedAt: time.Now(),
 	}
 }
@@ -362,6 +371,9 @@ type sourceSession struct {
 
 	// peerID is the name of the peer the session serves.
 	peerID string
+
+	// mode is the mode the peer joined in.
+	mode Mode
 
 	mu        sync.Mutex
 	applied   uint64
@@ -545,7 +557,7 @@ func (sess *sourceSession) handshake(ctx context.Context) error {
 	// the peer before it answers: the epoch of the answer is the epoch the
 	// callback left behind.
 	if cb := sess.src.cfg.OnPeerConnected; cb != nil {
-		if err := cb(ctx, hello.PeerID); err != nil {
+		if err := cb(ctx, hello.PeerID, hello.Mode); err != nil {
 			sess.sendError(CodeProtocol, "the source is not ready to serve the peer")
 			return fmt.Errorf("protocol: the source is not ready to serve the peer: %w", err)
 		}
@@ -553,8 +565,9 @@ func (sess *sourceSession) handshake(ctx context.Context) error {
 	epoch := sess.src.src.Epoch()
 	// A peer that asks for a snapshot has no chain yet. There is nothing
 	// to compare the epoch and the applied sequence of the peer with, the
-	// snapshot carries the epoch of the chain it is bound to.
-	if !hello.NeedsSnapshot {
+	// snapshot carries the epoch of the chain it is bound to. A full peer
+	// has no chain at all: it never applies the increments of the chain.
+	if !hello.NeedsSnapshot && hello.Mode != ModeFull {
 		if hello.Epoch != epoch {
 			sess.sendResync(ResyncEpochMismatch, epoch, hello.AppliedSeq)
 			return fmt.Errorf("%w: the epoch of the peer is %d, the epoch of the source is %d", ErrResyncRequired, hello.Epoch, epoch)
@@ -580,6 +593,7 @@ func (sess *sourceSession) handshake(ctx context.Context) error {
 	}
 	sess.mu.Lock()
 	sess.peerID = hello.PeerID
+	sess.mode = hello.Mode
 	sess.applied = hello.AppliedSeq
 	sess.epoch = epoch
 	sess.sent = hello.AppliedSeq
@@ -591,9 +605,10 @@ func (sess *sourceSession) handshake(ctx context.Context) error {
 	sess.src.setSession(sess)
 	// The peer told the source where it is: the acknowledgement of the peer
 	// starts there. A peer that asks for a snapshot has no chain yet: the
-	// sequence number it names belongs to the chain it came from.
+	// sequence number it names belongs to the chain it came from. A full
+	// peer does not consume the chain at all.
 	seq := hello.AppliedSeq
-	if hello.NeedsSnapshot {
+	if hello.NeedsSnapshot || hello.Mode == ModeFull {
 		seq = 0
 	}
 	sess.src.setAck(sess, epoch, seq)
@@ -689,6 +704,7 @@ func (sess *sourceSession) sendLoop(ctx context.Context) error {
 		sent := sess.sent
 		fetched := sess.fetched
 		reset := sess.resetQueue
+		mode := sess.mode
 		sess.mu.Unlock()
 
 		if paused {
@@ -725,6 +741,14 @@ func (sess *sourceSession) sendLoop(ctx context.Context) error {
 			}
 			// The cursors of the session moved to the baseline of the
 			// snapshot, the loop reads them again.
+			continue
+		}
+		if mode == ModeFull {
+			// A full peer does not consume the increments of the chain: the
+			// session waits for the peer to end it.
+			if err := sess.wait(ctx, pollInterval); err != nil {
+				return err
+			}
 			continue
 		}
 
@@ -839,6 +863,13 @@ func (sess *sourceSession) needsSnapshotLocked() bool {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 	return sess.needsSnapshot
+}
+
+// modeLocked returns the mode the peer joined in.
+func (sess *sourceSession) modeLocked() Mode {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.mode
 }
 
 // advance records the segments that were sent.

@@ -16,7 +16,7 @@ func TestTheSourceCallsThePeerConnectedBeforeItAnswers(t *testing.T) {
 	cfg := testConfig(t)
 	src := &fakeSource{}
 	var called string
-	cfg.OnPeerConnected = func(ctx context.Context, peerID string) error {
+	cfg.OnPeerConnected = func(ctx context.Context, peerID string, mode Mode) error {
 		called = peerID
 		// The callback raises the epoch of the chain.
 		src.setEpoch(src.Epoch() + 1)
@@ -55,7 +55,7 @@ func TestTheSourceCallsThePeerConnectedBeforeItAnswers(t *testing.T) {
 func TestTheSourceEndsTheHandshakeWhenTheCallbackFails(t *testing.T) {
 	cfg := testConfig(t)
 	src := &fakeSource{}
-	cfg.OnPeerConnected = func(ctx context.Context, peerID string) error {
+	cfg.OnPeerConnected = func(ctx context.Context, peerID string, mode Mode) error {
 		return errors.New("the source is not ready")
 	}
 	addr, _, _ := startSource(t, cfg, src)
