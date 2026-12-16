@@ -92,10 +92,12 @@ if err := p.Run(ctx, ln); err != nil {
 
 ## The capture
 
-A runtime that never had a peer does not capture: it waits for a peer. The
-primary database is on its own and the write-ahead log behaves like the log
-of a plain SQLite database. The capture starts when the first peer connects
-and it never stops afterwards.
+A runtime that never had a peer that applies the chain does not capture: it
+waits for a peer. The primary database is on its own and the write-ahead log
+behaves like the log of a plain SQLite database. The capture starts when the
+first peer that applies the chain connects and it never stops afterwards. A
+peer that takes full copies of the primary database does not apply the chain:
+it does not wake the runtime and it does not hold it back.
 
 The capture is woken by the notifications of the driver and by the periodic
 scan. Both are a hint that there is something to capture. The boundary of an
@@ -120,18 +122,20 @@ is not used: it does not survive a restart.
 
 ### The idle runtime
 
-A runtime is idle when no peer ever connected and when nothing was captured
-yet. The decision is made when the runtime starts and it is made from the
-state of the spool: the acknowledgements of the peers and the durable
-acknowledgement of the spool are on the disk, a restart does not forget that
-the runtime had a peer.
+A runtime is idle when no peer that applies the chain ever connected and when
+nothing was captured yet. A peer that takes full copies of the primary
+database does not count: it does not consume the chain. The decision is made
+when the runtime starts and it is made from the state of the spool: the
+acknowledgements of the peers and the durable acknowledgement of the spool are
+on the disk, a restart does not forget that the runtime had a peer.
 
 An idle runtime does not scan the driver, it does not write the segments of
 the spool and it does not hand a capture acknowledgement to the driver. The
 driver writes the frames of the log back on its own: the log of the primary
 database stays as small as the log of a database that nobody watches.
 
-The idle state is one way. The capture starts when the first peer connects:
+The idle state is one way. The capture starts when the first peer that
+applies the chain connects:
 
 1. The capture is suspended and the round that is running ends.
 2. The driver is told that the consumer acknowledges the capture again.
@@ -437,7 +441,7 @@ losses within one generation of the log.
 | `LagSeq` | the number of the sequence numbers above the threshold of the collection |
 | `Lag` | the time since the last acknowledgement of the peer that is the most behind among the peers that hold the threshold back |
 | `LastAck` | the time of the last acknowledgement of the peer that is the most behind among the peers that hold the threshold back |
-| `Peers` | the state of every peer: the sequence number it applied, the time of its last acknowledgement, whether it is on the line, whether it was released and the volume of the segments it did not apply |
+| `Peers` | the state of every peer: the mode it joined in, the sequence number it applied, the time of its last acknowledgement, whether it is on the line, whether it was released and the volume of the segments it did not apply |
 | `Connected` | at least one peer is on the line |
 | `Sessions` | the number of the sessions the source accepted since it started |
 | `Resyncs` | the number of the resyncs the source asked the peers for since it started |
@@ -449,10 +453,15 @@ losses within one generation of the log.
 | `Abandons` | the number of the chains the runtime gave up |
 | `LastError` | the description of the last failure |
 
-Every entry of `Peers` is a `PeerStat`. `PeerStat.Connected` tells that the
-peer is on the line: it has a session that ran the handshake. A peer that
-went away keeps its entry and the acknowledgement it sent last, and the lag
-of the peer keeps growing while it is gone.
+Every entry of `Peers` is a `PeerStat`. `PeerStat.Mode` tells the mode the
+peer joined in: `incremental` for a peer that applies the chain and `full`
+for a peer that takes full copies of the primary database. A full peer does
+not consume the chain: its sequence number says nothing about the increments
+and it does not hold the threshold of the collection back.
+`PeerStat.Connected` tells that the peer is on the line: it has a session
+that ran the handshake. A peer that went away keeps its entry and the
+acknowledgement it sent last, and the lag of the peer keeps growing while it
+is gone.
 
 Every peer of `Peers` holds the volume it did not collect yet: `UnackedSegments`
 counts the published segments whose last sequence number is above the sequence

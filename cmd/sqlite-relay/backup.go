@@ -7,10 +7,50 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/cnlangzi/sqlite-relay/backup"
 	"github.com/cnlangzi/sqlite-relay/internal/cli"
+	"github.com/cnlangzi/sqlite-relay/protocol"
 )
+
+// defaultFullInterval is the time between two full copies of the database.
+//
+// The default belongs to the program: it is the choice of the operator and
+// not a constant of the library.
+const defaultFullInterval = 24 * time.Hour
+
+// fullMode holds the settings of the full mode of a cold backup.
+type fullMode struct {
+	// full tells the backup to take full copies of the database.
+	full bool
+	// interval is the time between two full copies of the database.
+	interval time.Duration
+}
+
+// bindFullMode binds the settings of the full mode to the flag set.
+func bindFullMode(fs *flag.FlagSet) *fullMode {
+	m := &fullMode{}
+	fs.BoolVar(&m.full, "full", false, "take a full copy of the database instead of the increments of the chain, off by default")
+	fs.DurationVar(&m.interval, "full-interval", defaultFullInterval, "the time between two full copies")
+	return m
+}
+
+// config returns the settings of the connection of a cold backup.
+//
+// A cold backup that takes the increments of the chain keeps the settings of
+// the incremental mode: the source captures for it as usual.
+func (m fullMode) config(cfg protocol.Config) protocol.Config {
+	if !m.full {
+		return cfg
+	}
+	cfg.Mode = protocol.ModeFull
+	cfg.RefreshInterval = m.interval
+	if cfg.RefreshInterval <= 0 {
+		cfg.RefreshInterval = defaultFullInterval
+	}
+	return cfg
+}
 
 // runBackup runs the cold backup until the program is stopped.
 func runBackup(args []string) error {
@@ -18,6 +58,7 @@ func runBackup(args []string) error {
 	var flags cli.Flags
 	flags.Bind(fs)
 	verify := fs.Bool("verify", false, "check the integrity of the backup database before a snapshot is installed")
+	mode := bindFullMode(fs)
 	// The flag set ends the program on a flag it cannot parse: the error
 	// of the parse never reaches the caller.
 	_ = fs.Parse(args)
@@ -30,7 +71,7 @@ func runBackup(args []string) error {
 
 	peer, err := openBackup(ctx, backup.Config{
 		Root:     flags.Root,
-		Protocol: flags.Protocol(),
+		Protocol: mode.config(flags.Protocol()),
 		Verify:   *verify,
 	}, backupRole)
 	if err != nil {

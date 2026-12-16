@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/cnlangzi/sqlite-relay/protocol"
 )
 
 // TestTheProgramWithARunWithoutAConfigReportsTheUsage checks that the
@@ -76,6 +79,34 @@ func TestTheProgramWithAnInvalidConfigFails(t *testing.T) {
     checkpoint-bytes: 4194304
 `,
 			want: []string{"checkpoint-bytes"},
+		},
+		{
+			name: "the key of the cold backup in a replica",
+			config: `peers:
+  - role: slave
+    root: %root%/replicas
+    token: /etc/relay/token
+    database: primary.db
+    stream: 1
+    peer-id: replica-1
+    addr: 127.0.0.1:9000
+    full: true
+`,
+			want: []string{"full"},
+		},
+		{
+			name: "the interval of the cold backup in a replica",
+			config: `peers:
+  - role: slave
+    root: %root%/replicas
+    token: /etc/relay/token
+    database: primary.db
+    stream: 1
+    peer-id: replica-1
+    addr: 127.0.0.1:9000
+    full-interval: 6h
+`,
+			want: []string{"full-interval"},
 		},
 		{
 			name: "a role that is not known",
@@ -221,6 +252,79 @@ func writeConfig(t *testing.T, dir, config string) string {
 		t.Fatalf("write the configuration file: %v", err)
 	}
 	return path
+}
+
+// TestTheColdBackupOfAConfigFileTakesTheModeOfItsEntry checks that the cold
+// backup of a configuration file runs in the mode of its entry.
+func TestTheColdBackupOfAConfigFileTakesTheModeOfItsEntry(t *testing.T) {
+	tests := []struct {
+		name string
+		// keys holds the keys of the entry that name the mode.
+		keys string
+		// mode is the mode the cold backup has to run in.
+		mode protocol.Mode
+		// interval is the time between two full copies of the database.
+		interval time.Duration
+	}{
+		{
+			name: "an entry without the full mode",
+			mode: protocol.ModeIncremental,
+		},
+		{
+			name:     "an entry that takes full copies",
+			keys:     "    full: true\n",
+			mode:     protocol.ModeFull,
+			interval: 24 * time.Hour,
+		},
+		{
+			name:     "an entry that takes full copies every six hours",
+			keys:     "    full: true\n    full-interval: 6h\n",
+			mode:     protocol.ModeFull,
+			interval: 6 * time.Hour,
+		},
+		{
+			name: "an entry with an interval and without the full mode",
+			keys: "    full-interval: 6h\n",
+			mode: protocol.ModeIncremental,
+		},
+		{
+			name:     "an entry that takes full copies with an interval that is not positive",
+			keys:     "    full: true\n    full-interval: 0s\n",
+			mode:     protocol.ModeFull,
+			interval: 24 * time.Hour,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := writeConfig(t, dir, `peers:
+  - role: backup
+    root: %root%/backups
+    token: /etc/relay/token
+    database: primary.db
+    stream: 1
+    peer-id: backup-1
+    addr: 127.0.0.1:9000
+`+tt.keys)
+
+			entries, err := readPeers(path)
+			if err != nil {
+				t.Fatalf("read the configuration file: %v", err)
+			}
+			if err := checkPeers(entries); err != nil {
+				t.Fatalf("the configuration file is not valid: %v", err)
+			}
+
+			cfg := entries[0].backupConfig()
+			if cfg.Protocol.Mode != tt.mode {
+				t.Errorf("the mode of the cold backup is %s, want %s", cfg.Protocol.Mode, tt.mode)
+			}
+			if cfg.Protocol.RefreshInterval != tt.interval {
+				t.Errorf("the interval of the cold backup is %s, want %s", cfg.Protocol.RefreshInterval, tt.interval)
+			}
+		})
+	}
 }
 
 // TestTheProgramWithAPeerThatCannotBeOpenedFails checks that the program
