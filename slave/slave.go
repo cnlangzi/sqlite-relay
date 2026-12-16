@@ -143,6 +143,9 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 	if cfg.Protocol.DatabaseID == "" {
 		return nil, errors.New("slave: the database ID is empty")
 	}
+	if cfg.Protocol.Mode == protocol.ModeFull {
+		return nil, errors.New("slave: the replica does not support the full mode, it serves the increments of the chain")
+	}
 	dir := filepath.Join(cfg.Root, cfg.Protocol.DatabaseID)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("slave: create %s: %w", dir, err)

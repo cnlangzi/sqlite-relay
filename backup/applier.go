@@ -83,6 +83,9 @@ type applier struct {
 	resume chan struct{}
 	// needsSnapshot reports that the backup needs a new baseline.
 	needsSnapshot bool
+	// full reports that the backup takes a copy of the primary database on
+	// every connection instead of the increments of the chain.
+	full bool
 	// epoch is the generation of the chain the source is part of. It is
 	// zero while the peer does not know it.
 	epoch uint64
@@ -154,9 +157,16 @@ func (a *applier) applyErrorCount() uint64 {
 //
 // The applier does not write while it is paused: the call waits for the
 // resume.
+//
+// A backup in the full mode holds a copy of the primary database: it does
+// not apply the increments of the chain and the call fails.
 func (a *applier) Apply(ctx context.Context, tx segment.Tx) error {
 	for {
 		a.mu.Lock()
+		if a.full {
+			a.mu.Unlock()
+			return errors.New("backup: the backup holds a copy of the database, it does not apply the increments of the chain")
+		}
 		if !a.paused {
 			err := a.applyTx(tx)
 			if err != nil {
@@ -296,11 +306,17 @@ func (a *applier) Epoch() uint64 {
 // A paused backup does not ask for a snapshot: the business reads the
 // backup database and the file may not be replaced under its feet. The
 // backup asks for the snapshot when it is resumed.
+//
+// A backup in the full mode asks for a snapshot on every connection: it
+// holds a copy of the primary database and not the increments of the chain.
 func (a *applier) NeedsSnapshot() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.paused {
 		return false
+	}
+	if a.full {
+		return true
 	}
 	return a.needsSnapshot || a.st.Phase != PhaseReady
 }

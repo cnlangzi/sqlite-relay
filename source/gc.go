@@ -5,6 +5,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/cnlangzi/sqlite-relay/protocol"
 	"github.com/cnlangzi/sqlite-relay/spool"
 )
 
@@ -117,6 +118,9 @@ func (p *Peer) collect(ctx context.Context) error {
 // since. A source that never had a peer has no backup to keep: the segments
 // of the spool are of no use to anyone.
 //
+// A full peer does not consume the chain: it is not a peer that holds the
+// chain back and the runtime stays idle for it.
+//
 // A peer that is on the line but that did not finish its handshake is not
 // known yet: the collection may take the segments it is about to ask for. It
 // has no baseline then: it takes a snapshot of the primary database.
@@ -128,7 +132,12 @@ func (p *Peer) neverHadPeer(acks []spool.PeerAck) bool {
 		// The runtime had a peer: the chain of the segments belongs to it.
 		return false
 	}
-	return len(p.proto.PeerAcks()) == 0
+	for _, ack := range p.proto.PeerAcks() {
+		if ack.Mode != protocol.ModeFull {
+			return false
+		}
+	}
+	return true
 }
 
 // collectFreely collects the segments of the spool when no peer ever
@@ -179,9 +188,16 @@ func (p *Peer) checkBaseline() {
 // The acknowledgement of a peer that belongs to another generation of the
 // chain is not written: the number of the old chain says nothing about the
 // segments of the new one and it may not be used to collect them.
+//
+// The acknowledgement of a full peer is not written either: the peer does
+// not consume the chain and a runtime that only had full peers stays idle
+// when it starts again.
 func (p *Peer) storeAcks(ctx context.Context) error {
 	epoch := p.sp.Epoch()
 	for _, ack := range p.proto.PeerAcks() {
+		if ack.Mode == protocol.ModeFull {
+			continue
+		}
 		if ack.Epoch != epoch {
 			continue
 		}

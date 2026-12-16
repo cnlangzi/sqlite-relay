@@ -109,6 +109,9 @@ type Hello struct {
 	// NeedsSnapshot reports that the peer has no baseline yet. The source
 	// sends a snapshot instead of the segments of the chain.
 	NeedsSnapshot bool
+	// Mode is the mode the peer joins in. A full peer does not consume the
+	// increments of the chain: the source sends it a copy of the database.
+	Mode Mode
 	// PeerID names the peer.
 	PeerID string
 	// AppliedSeq is the highest sequence number the peer applied and
@@ -125,12 +128,13 @@ func (m Hello) Type() MessageType { return MsgHello }
 
 // encode returns the payload of the message.
 func (m Hello) encode() []byte {
-	b := make([]byte, 0, 4+databaseIDSize+8+8+1+2+len(m.PeerID)+8+nonceSize+macSize)
+	b := make([]byte, 0, 4+databaseIDSize+8+8+1+1+2+len(m.PeerID)+8+nonceSize+macSize)
 	b = binary.BigEndian.AppendUint32(b, m.ProtocolVersion)
 	b = append(b, m.DatabaseID[:]...)
 	b = binary.BigEndian.AppendUint64(b, m.StreamID)
 	b = binary.BigEndian.AppendUint64(b, m.Epoch)
 	b = append(b, boolByte(m.NeedsSnapshot))
+	b = append(b, byte(m.Mode))
 	b = binary.BigEndian.AppendUint16(b, uint16(len(m.PeerID)))
 	b = append(b, m.PeerID...)
 	b = binary.BigEndian.AppendUint64(b, m.AppliedSeq)
@@ -554,6 +558,7 @@ func decodeHello(payload []byte) (Hello, error) {
 	m.StreamID = r.u64()
 	m.Epoch = r.u64()
 	m.NeedsSnapshot = r.u8() == 1
+	m.Mode = Mode(r.u8())
 	m.PeerID = r.str(MaxPeerIDLen)
 	m.AppliedSeq = r.u64()
 	copy(m.Nonce[:], r.fixed(nonceSize))

@@ -72,6 +72,16 @@ func testSnapshotProvider(t *testing.T, path, databaseID string, epoch, baseline
 	}
 }
 
+// TestTheReplicaRefusesTheFullMode checks that a replica does not join in
+// the full mode: it serves the increments of the chain to its readers.
+func TestTheReplicaRefusesTheFullMode(t *testing.T) {
+	cfg := testConfig(t, t.TempDir())
+	cfg.Protocol.Mode = protocol.ModeFull
+	if _, err := Open(context.Background(), cfg); err == nil {
+		t.Fatal("the replica accepted the full mode")
+	}
+}
+
 // TestThePeerInstallsTheSnapshotAndAppliesTheChain checks that the replica
 // takes the snapshot of the source as its baseline and that the chain that
 // follows it is applied.

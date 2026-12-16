@@ -62,6 +62,10 @@ type Config struct {
 type Stats struct {
 	// State is the state of the backup: syncing or paused.
 	State string
+	// Mode is the mode of the backup: incremental or full. A backup in the
+	// full mode holds a copy of the primary database and not the increments
+	// of the chain.
+	Mode string
 	// AppliedSeq is the sequence number the backup applied and persisted.
 	AppliedSeq uint64
 	// Epoch is the generation of the chain the backup is part of.
@@ -159,6 +163,7 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 		st:        st,
 		applied:   st.AppliedSeq,
 		pending:   st.AppliedSeq,
+		full:      cfg.Protocol.Mode == protocol.ModeFull,
 	}
 	app.installer = relay.NewInstaller(dir, dbPath, statePath, st, relay.Options{
 		Prepare: app.prepareSnapshot,
@@ -310,6 +315,7 @@ func (p *Peer) Stats() Stats {
 	}
 	st := Stats{
 		State:            state,
+		Mode:             p.cfg.Protocol.Mode.String(),
 		Epoch:            p.app.Epoch(),
 		LastAck:          p.runner.LastAck(),
 		Connected:        p.runner.Connected(),

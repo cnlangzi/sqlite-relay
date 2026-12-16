@@ -14,6 +14,17 @@ import (
 	"github.com/cnlangzi/sqlite-relay/segment"
 )
 
+// The errors of the full mode.
+var (
+	// errSnapshotInstalled reports that the copy of the full mode is
+	// installed. The session of the peer ends and the peer comes back for
+	// the next copy.
+	errSnapshotInstalled = errors.New("protocol: the snapshot is installed")
+	// errNoCopyNeeded reports that the full mode has nothing to fetch. The
+	// session of the peer ends and the peer comes back later.
+	errNoCopyNeeded = errors.New("protocol: the peer needs no snapshot")
+)
+
 // Peer dials the source and applies the segments it pushes.
 //
 // The peer starts the connection, because the durable applied sequence and
@@ -69,6 +80,9 @@ func NewPeer(cfg Config, sink SegmentSink) (*Peer, error) {
 	if s, ok := sink.(SnapshotSink); ok {
 		b.snapSink = s
 	}
+	if cfg.Mode == ModeFull && b.snapSink == nil {
+		return nil, errors.New("protocol: a full peer needs a sink that takes a snapshot")
+	}
 	return b, nil
 }
 
@@ -78,6 +92,10 @@ func NewPeer(cfg Config, sink SegmentSink) (*Peer, error) {
 // The peer opens the connection again when it breaks. The delay grows
 // with every attempt and is capped at the maximum of the configuration. A
 // connection that needs a new snapshot ends the run with ErrResyncRequired.
+//
+// A full peer takes a copy of the database on every connection: the session
+// ends when the copy is installed and the peer comes back after the refresh
+// interval of the configuration.
 func (b *Peer) Run(ctx context.Context, addr string) error {
 	attempt := 0
 	for {
@@ -85,16 +103,41 @@ func (b *Peer) Run(ctx context.Context, addr string) error {
 			return err
 		}
 		started := time.Now()
-		handshaked, err := b.runSession(ctx, addr)
-		if errors.Is(err, ErrResyncRequired) {
-			return err
+		handshaked := false
+		var err error
+		if b.cfg.Mode == ModeFull && !b.needsSnapshot() {
+			// The full mode has nothing to fetch: the peer waits for its
+			// sink and it does not open a connection.
+			err = errNoCopyNeeded
+		} else {
+			handshaked, err = b.runSession(ctx, addr)
+		}
+		switch {
+		case errors.Is(err, errSnapshotInstalled):
+			// The copy is installed: the peer waits for the next one and
+			// the delay of the attempts starts over.
+			b.setLastError(nil)
+			attempt = 0
+			if err := sleep(ctx, b.cfg.RefreshInterval); err != nil {
+				return err
+			}
+			continue
+		case errors.Is(err, errNoCopyNeeded):
+			// The full mode has nothing to fetch: the peer waits for its
+			// sink and comes back later.
+			err = nil
+		case errors.Is(err, ErrResyncRequired):
+			if b.cfg.Mode != ModeFull {
+				return err
+			}
+			// A full peer takes a copy of the database on every connection:
+			// the next connection gets a new copy.
+			err = nil
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		b.mu.Lock()
-		b.lastErr = err
-		b.mu.Unlock()
+		b.setLastError(err)
 		// A connection that lived longer than a heartbeat worked, the
 		// delay starts over. A connection that breaks right away keeps
 		// the delay growing.
@@ -107,6 +150,16 @@ func (b *Peer) Run(ctx context.Context, addr string) error {
 			return err
 		}
 	}
+}
+
+// setLastError remembers the error of the last connection.
+//
+// The error of a connection that ended the way it should is forgotten: it is
+// not a failure of the peer.
+func (b *Peer) setLastError(err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.lastErr = err
 }
 
 // Epoch returns the generation of the chain the source is part of.
@@ -206,7 +259,8 @@ func (b *Peer) isPaused() bool {
 // needsSnapshot reports whether the peer asks for a snapshot.
 //
 // A peer without a baseline asks for one, the source sends it instead of
-// the segments of the chain.
+// the segments of the chain. A full peer asks for a copy of the database on
+// every connection: the sink decides when it is ready for it.
 func (b *Peer) needsSnapshot() bool {
 	return b.snapSink != nil && b.snapSink.NeedsSnapshot()
 }
@@ -393,6 +447,7 @@ func (sess *peerSession) handshake(ctx context.Context) error {
 		StreamID:        sess.b.cfg.StreamID,
 		Epoch:           sess.b.sink.Epoch(),
 		NeedsSnapshot:   sess.b.needsSnapshot(),
+		Mode:            sess.b.cfg.Mode,
 		PeerID:          sess.b.cfg.PeerID,
 		AppliedSeq:      applied,
 		Nonce:           nonce,
@@ -438,6 +493,11 @@ func (sess *peerSession) handshake(ctx context.Context) error {
 	sess.b.sourceEpoch = ack.Epoch
 	sess.b.sess = sess
 	sess.b.mu.Unlock()
+	if sess.b.cfg.Mode == ModeFull && !sess.b.needsSnapshot() {
+		// The sink stopped wanting a copy while the connection was opened:
+		// the session ends and the peer comes back later.
+		return errNoCopyNeeded
+	}
 	return sess.conn.writeMessage(FlowControl{MaxUnackedBytes: uint64(sess.b.cfg.MaxUnackedBytes)})
 }
 
@@ -622,7 +682,15 @@ func (sess *peerSession) writeSnapshotData(ctx context.Context, data []byte) err
 	sess.snapWriter = nil
 	sess.mu.Unlock()
 	sess.b.setLastAck(time.Now())
-	return sess.conn.writeMessage(Ack{AppliedSeq: sess.appliedLocked(), Epoch: sess.epochLocked()})
+	if err := sess.conn.writeMessage(Ack{AppliedSeq: sess.appliedLocked(), Epoch: sess.epochLocked()}); err != nil {
+		return err
+	}
+	if sess.b.cfg.Mode == ModeFull {
+		// The copy of the full mode is installed: the session ends and the
+		// peer comes back for the next copy.
+		return errSnapshotInstalled
+	}
+	return nil
 }
 
 // applyBatch applies the segments of a batch.
