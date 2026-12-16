@@ -46,10 +46,10 @@ type config struct {
 	// ReclaimBytes is the size of the WAL above which the driver tries to
 	// give the WAL space back to SQLite.
 	ReclaimBytes int64
-	// WALLimitBytes is the size of the WAL above which the driver gives
+	// WALMaxBytes is the size of the WAL above which the driver gives
 	// the WAL space back to SQLite without waiting for the capture
 	// position to be acknowledged.
-	WALLimitBytes int64
+	WALMaxBytes int64
 	// ReclaimInterval is the shortest interval between two reclaim attempts.
 	ReclaimInterval time.Duration
 	// ReclaimTimeout bounds how long a reclaim waits for the capture
@@ -76,7 +76,7 @@ const (
 	defaultBusyTimeout     = 5 * time.Second
 	defaultScanInterval    = time.Second
 	defaultReclaimBytes    = 64 << 20
-	defaultWALLimitBytes   = 1 << 30
+	defaultWALMaxBytes     = 512 << 20
 	defaultReclaimInterval = 5 * time.Minute
 	defaultReclaimTimeout  = 5 * time.Second
 	defaultSnapshotRetries = 3
@@ -93,8 +93,8 @@ func (c config) withDefaults() config {
 	if c.ReclaimBytes <= 0 {
 		c.ReclaimBytes = defaultReclaimBytes
 	}
-	if c.WALLimitBytes <= 0 {
-		c.WALLimitBytes = defaultWALLimitBytes
+	if c.WALMaxBytes <= 0 {
+		c.WALMaxBytes = defaultWALMaxBytes
 	}
 	if c.ReclaimInterval <= 0 {
 		c.ReclaimInterval = defaultReclaimInterval
@@ -147,16 +147,16 @@ func WithReclaimBytes(n int64) Option {
 	}
 }
 
-// WithWALLimitBytes sets the size of the write-ahead log above which the
+// WithWALMaxBytes sets the size of the write-ahead log above which the
 // driver gives the WAL space back to SQLite without waiting for the capture
 // position to be acknowledged.
 //
-// The limit counts the frames of the log that are not in the database file
-// yet. A value that is not greater than zero is the default of the driver:
-// one gigabyte.
-func WithWALLimitBytes(n int64) Option {
+// The limit counts the live frames of the log: the frames of the generation
+// of the log that is alive. A value that is not greater than zero is the
+// default of the driver: 512 megabytes.
+func WithWALMaxBytes(n int64) Option {
 	return func(c *config) {
-		c.WALLimitBytes = n
+		c.WALMaxBytes = n
 	}
 }
 
@@ -557,6 +557,18 @@ func (d *Driver) Capturing() bool {
 	return d.capturing
 }
 
+// WALMaxBytes returns the size of the write-ahead log above which the driver
+// gives the WAL space back to SQLite without waiting for the capture position
+// to be acknowledged.
+//
+// The value is the one the driver runs with: a limit that is not greater than
+// zero is the default of the driver.
+func (d *Driver) WALMaxBytes() int64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.cfg.WALMaxBytes
+}
+
 // Checkpoint runs a passive checkpoint of the primary database.
 //
 // The checkpoint only writes back the frames the consumer has acknowledged.
@@ -581,6 +593,10 @@ func (d *Driver) Stats() Stats {
 	if l, c, err := d.walFrames(ctx); err == nil {
 		log, ckpt = l, c
 	}
+	live := int64(0)
+	if log > 0 {
+		live = int64(log) * int64(d.pageSize)
+	}
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -591,7 +607,8 @@ func (d *Driver) Stats() Stats {
 		BackfillFrames:       ckpt,
 		WALFrames:            log,
 		CommitFrames:         d.commitFrames,
-		WALLimitBytes:        d.cfg.WALLimitBytes,
+		WALMaxBytes:          d.cfg.WALMaxBytes,
+		WALLiveBytes:         live,
 		WALHighWater:         d.walHighWater,
 		Notifications:        d.notifications.Load(),
 		DroppedNotifications: d.droppedNotifications.Load(),
@@ -1208,7 +1225,7 @@ func (d *Driver) maybeForceReclaim(ctx context.Context) {
 		// grow until the next write starts a new generation of it.
 		return
 	}
-	if size <= d.cfg.WALLimitBytes {
+	if size <= d.cfg.WALMaxBytes {
 		d.mu.Lock()
 		d.nextForce = time.Time{}
 		d.forcedBytes = 0
@@ -1237,7 +1254,7 @@ func (d *Driver) maybeForceReclaim(ctx context.Context) {
 	d.mu.Lock()
 	d.nextForce = time.Now().Add(d.cfg.ReclaimInterval)
 	d.mu.Unlock()
-	d.recordError(fmt.Errorf("driver: the write-ahead log holds %d bytes, the limit is %d bytes and the reclaim did not free the space", size, d.cfg.WALLimitBytes))
+	d.recordError(fmt.Errorf("driver: the write-ahead log holds %d bytes, the limit is %d bytes and the reclaim did not free the space", size, d.cfg.WALMaxBytes))
 }
 
 // noteReclaim remembers the outcome of a reclaim.

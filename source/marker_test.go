@@ -204,7 +204,7 @@ func TestTheCloseDoesNotMarkAChainThatIsFull(t *testing.T) {
 	cfg := chainConfig(t, dir)
 	// The spool holds a few transactions only.
 	cfg.Spool.MaxBytes = 64 << 10
-	d, _ := newTestDriver(t, dir)
+	d, _ := smallSpoolDriver(t, dir)
 	cfg.Driver = d
 
 	p := startPeer(t, cfg)

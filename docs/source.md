@@ -75,6 +75,12 @@ The application opens the driver and it closes it. The runtime opens the
 spool and it closes the spool: the name of the database of the spool is taken
 from the protocol configuration.
 
+The limit of the spool has to be the bigger one: the spool holds the
+increments the peers did not acknowledge and the write-ahead log of the
+primary database holds the frames of the generation of the log that is alive.
+The two live on different disks and the runtime refuses a configuration whose
+limits contradict each other.
+
 `Run` serves the listener of the peers and it starts the capture and the
 collection of the segments. The listener is created by the application: the
 protocol does not support an encrypted connection, an application that needs
@@ -183,12 +189,10 @@ capture when it grows over it. The frames that were not captured are lost and
 the chain breaks: the peers take a new baseline.
 
 The frames of the log stay in the log while the spool is full and the log
-grows. The runtime gives the chain of the segments up when the log grows past
-the limit of the spool, see
-[the chain that is given up](#the-chain-that-is-given-up). The limit of the
-driver counts the frames that are not in the database file yet and the limit
-of the runtime counts the size of the log: the driver reaches its limit
-first.
+grows. The runtime gives the chain of the segments up when the live frames of
+the log grow past the limit of the driver, see
+[the chain that is given up](#the-chain-that-is-given-up). The driver and the
+runtime count the same frames: the driver reaches its limit first.
 
 The capacity and the age of the backlog are reported by the statistics of the
 runtime.
@@ -347,9 +351,12 @@ runtime judges the chain when it starts, see
 ### The chain that is given up
 
 The runtime gives the chain of the segments up when the write-ahead log of the
-primary database grows past the limit of the spool while the capture stands
-still. The limit of the log is the limit of the spool: the log and the spool
-hold the same increments, one budget in two places.
+primary database grows past the limit of the driver while the capture stands
+still. The limit of the log is the limit of the driver: the log may not grow
+past the size the driver gives the space of the log back at. The runtime
+counts the live frames of the log: the frames of the generation of the log
+that is alive. The size of the file of the log is the high water mark of the
+log and it says nothing about the frames that are in it.
 
 The capture stands still when the spool is full: the runtime does not hand a
 capture acknowledgement to the driver and the frames of the log stay in the
@@ -383,10 +390,12 @@ by all of them and the epoch is raised, so every peer asks for a baseline of
 the primary database again. A peer that is on the line when the chain is given
 up sees its session end and connects again.
 
-The two limits bound the volume the disk may hold: the limit of the spool
+The two limits bound the volume the disks may hold: the limit of the spool
 holds the increments the peers did not acknowledge and the limit of the log
-holds the frames the capture did not acknowledge. The looser the limit, the
-rarer the chain is given up and the longer the peers wait for their baseline.
+holds the frames the capture did not acknowledge. The limit of the spool has
+to be the bigger one: the log lives on the disk of the business and the spool
+on the disk of the relay. The looser the limit, the rarer the chain is given
+up and the longer the peers wait for their baseline.
 
 ## Persistence and the fault models
 

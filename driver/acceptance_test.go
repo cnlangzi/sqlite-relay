@@ -254,13 +254,54 @@ func TestResumeAfterRestart(t *testing.T) {
 // size of the log with it.
 func TestTheStatsNameTheLimitOfTheLog(t *testing.T) {
 	d, _, _ := newTestDriver(t)
-	if got := d.Stats().WALLimitBytes; got != 1<<30 {
-		t.Errorf("the limit of the log is %d bytes, want %d", got, 1<<30)
+	if got := d.Stats().WALMaxBytes; got != 512<<20 {
+		t.Errorf("the limit of the log is %d bytes, want %d", got, 512<<20)
 	}
 
-	d, _, _ = newTestDriver(t, WithWALLimitBytes(4096))
-	if got := d.Stats().WALLimitBytes; got != 4096 {
+	d, _, _ = newTestDriver(t, WithWALMaxBytes(4096))
+	if got := d.Stats().WALMaxBytes; got != 4096 {
 		t.Errorf("the limit of the log is %d bytes, want 4096", got)
+	}
+}
+
+// TestTheStatsReportTheLiveFramesOfTheLog checks that the statistics report
+// the frames of the log that are in it.
+//
+// The file of the log keeps the frames of the generations that are gone: it
+// is the high water mark of the log. The live frames are the frames of the
+// generation that is alive.
+func TestTheStatsReportTheLiveFramesOfTheLog(t *testing.T) {
+	d, db, _ := newTestDriver(t, WithScanInterval(20*time.Millisecond))
+	createTable(t, db)
+	for range 20 {
+		insert(t, db, "a")
+	}
+	if got := d.Stats().WALLiveBytes; got <= 0 {
+		t.Fatalf("the log holds %d live bytes, want some", got)
+	}
+
+	// The frames are captured and acknowledged: the driver writes them back
+	// into the database file and the next write starts a new generation of
+	// the log.
+	scanAll(t, d)
+	if err := d.CaptureAck(context.Background(), d.Stats().CaptureCursor); err != nil {
+		t.Fatalf("CaptureAck: %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for d.Stats().Checkpoint.Checkpointed == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the driver did not write the frames back")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	insert(t, db, "b")
+
+	// The live frames are the frames of the new generation: the file of the
+	// log keeps the frames of the generation that is gone.
+	st := d.Stats()
+	if st.WALLiveBytes >= st.WALBytes {
+		t.Errorf("the log holds %d live bytes and its file %d bytes, want fewer live bytes",
+			st.WALLiveBytes, st.WALBytes)
 	}
 }
 

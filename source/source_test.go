@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -75,6 +76,101 @@ func TestOpenNamesTheMissingField(t *testing.T) {
 				t.Errorf("the error %q does not name %q", err, tc.want)
 			}
 		})
+	}
+}
+
+// TestOpenNamesTheLimitsThatContradict checks that the runtime refuses a
+// configuration whose limits contradict each other.
+//
+// The spool and the write-ahead log of the primary database live on different
+// disks and they hold different increments: the limit of the spool has to be
+// the bigger one. The error names both limits.
+func TestOpenNamesTheLimitsThatContradict(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		spool   int64
+		wal     int64
+		wantErr bool
+	}{
+		{name: "the limit of the spool is the limit of the log", spool: 64 << 10, wal: 64 << 10, wantErr: true},
+		{name: "the limit of the spool is below the limit of the log", spool: 32 << 10, wal: 64 << 10, wantErr: true},
+		{name: "the limit of the spool is above the limit of the log", spool: 64 << 10, wal: 32 << 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := testConfig(t, dir)
+			cfg.Driver, _ = newTestDriverWith(t, dir, driver.WithWALMaxBytes(tc.wal))
+			cfg.Spool.MaxBytes = tc.spool
+
+			p, err := Open(context.Background(), cfg)
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatalf("Open: %v", err)
+				}
+				defer p.Close()
+				return
+			}
+			if err == nil {
+				t.Fatal("the runtime opened a configuration whose limits contradict each other")
+			}
+			// The error names both limits.
+			for _, want := range []string{strconv.FormatInt(tc.spool, 10), strconv.FormatInt(tc.wal, 10)} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the error %q does not name %q", err, want)
+				}
+			}
+		})
+	}
+}
+
+// TestOpenTakesTheDefaultLimits checks that the runtime opens the default
+// configuration.
+//
+// The default limit of the spool is a gigabyte and the default limit of the
+// log of the primary database is half of it.
+func TestOpenTakesTheDefaultLimits(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	cfg.Driver, _ = newTestDriver(t, dir)
+
+	p, err := Open(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer p.Close()
+
+	st := p.Stats()
+	if st.Spool.MaxBytes != 1<<30 {
+		t.Errorf("the limit of the spool is %d bytes, want %d", st.Spool.MaxBytes, 1<<30)
+	}
+	if st.Driver.WALMaxBytes != 512<<20 {
+		t.Errorf("the limit of the log is %d bytes, want %d", st.Driver.WALMaxBytes, 512<<20)
+	}
+}
+
+// TestTheLimitsOfTheRuntimeAreTheLimitsOfTheCaller checks that the runtime
+// uses the limits of the caller and does not convert them into each other.
+//
+// The limit of the spool and the limit of the log are two budgets: they hold
+// different increments and they live on different disks.
+func TestTheLimitsOfTheRuntimeAreTheLimitsOfTheCaller(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	cfg.Driver, _ = newTestDriverWith(t, dir, driver.WithWALMaxBytes(64<<10))
+	cfg.Spool.MaxBytes = 128 << 10
+
+	p, err := Open(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer p.Close()
+
+	st := p.Stats()
+	if st.Spool.MaxBytes != 128<<10 {
+		t.Errorf("the limit of the spool is %d bytes, want %d", st.Spool.MaxBytes, 128<<10)
+	}
+	if st.Driver.WALMaxBytes != 64<<10 {
+		t.Errorf("the limit of the log is %d bytes, want %d", st.Driver.WALMaxBytes, 64<<10)
 	}
 }
 
@@ -256,13 +352,19 @@ func TestCaptureStandsStillWhenTheSpoolIsFull(t *testing.T) {
 	cfg := chainConfig(t, dir)
 	// The spool holds a few transactions only.
 	cfg.Spool.MaxBytes = 64 << 10
-	d, _ := newTestDriver(t, dir)
+	d, _ := smallSpoolDriver(t, dir)
 	cfg.Driver = d
 
 	p := startPeer(t, cfg)
 	createTable(t, d)
+	// The business writes until the spool is full: the log of the primary
+	// database may not grow past the limit of the driver, or the chain is
+	// given up with the frames that the capture did not acknowledge.
 	for i := range 50 {
 		insert(t, d, string(rune('a'+i)))
+		if p.Stats().SpoolFull {
+			break
+		}
 	}
 
 	if !waitFor(t, func() bool { return p.Stats().SpoolFull }) {

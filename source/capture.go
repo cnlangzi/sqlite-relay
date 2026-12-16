@@ -548,20 +548,22 @@ func (p *Peer) moveCapture(ctx context.Context) (bool, error) {
 // log grew past its limit while the capture stood still.
 //
 // The capture stands still when the spool is full: the frames of the log stay
-// in the log and the log grows without bound.
+// in the log and the log grows.
 //
-// The limit of the log is the limit of the spool: the log and the spool hold
-// the same increments, one budget in two places.
+// The limit of the log is the limit of the driver: the log may not grow past
+// the size the driver gives the space of the log back at. The runtime counts
+// the live frames of the log: the file of the log keeps the frames of the
+// generations that are gone and it does not shrink when the frames are
+// written back.
 func (p *Peer) abandonIfTooLarge(ctx context.Context) error {
-	limit := p.sp.Stats().MaxBytes
 	p.mu.Lock()
 	full := p.spoolFull
 	p.mu.Unlock()
 	if !full {
 		return nil
 	}
-	walBytes := p.drv.Stats().WALBytes
-	if walBytes <= limit {
+	st := p.drv.Stats()
+	if st.WALLiveBytes <= st.WALMaxBytes {
 		return nil
 	}
 
@@ -583,6 +585,6 @@ func (p *Peer) abandonIfTooLarge(ctx context.Context) error {
 	if moved {
 		return nil
 	}
-	cause := fmt.Errorf("the write-ahead log holds %d bytes, the limit is %d bytes", walBytes, limit)
+	cause := fmt.Errorf("the write-ahead log holds %d bytes, the limit is %d bytes", st.WALLiveBytes, st.WALMaxBytes)
 	return p.giveUpChain(ctx, cause)
 }

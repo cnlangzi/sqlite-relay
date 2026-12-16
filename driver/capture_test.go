@@ -182,17 +182,17 @@ func TestTheDriverKeepsTheCursorOfTheBaseline(t *testing.T) {
 	}
 }
 
-// TestTheDefaultWALLimitIsOneGigabyte checks that the limit of the log has a
+// TestTheDefaultWALMaxIsHalfAGigabyte checks that the limit of the log has a
 // default: a driver without a limit lets the log grow without a bound.
-func TestTheDefaultWALLimitIsOneGigabyte(t *testing.T) {
+func TestTheDefaultWALMaxIsHalfAGigabyte(t *testing.T) {
 	cfg := config{}.withDefaults()
-	if cfg.WALLimitBytes != 1<<30 {
-		t.Errorf("the limit of the log is %d bytes, want %d", cfg.WALLimitBytes, 1<<30)
+	if cfg.WALMaxBytes != 512<<20 {
+		t.Errorf("the limit of the log is %d bytes, want %d", cfg.WALMaxBytes, 512<<20)
 	}
 	// A limit that is not greater than zero is the default.
-	cfg = config{WALLimitBytes: -1}.withDefaults()
-	if cfg.WALLimitBytes != 1<<30 {
-		t.Errorf("the limit of the log is %d bytes, want %d", cfg.WALLimitBytes, 1<<30)
+	cfg = config{WALMaxBytes: -1}.withDefaults()
+	if cfg.WALMaxBytes != 512<<20 {
+		t.Errorf("the limit of the log is %d bytes, want %d", cfg.WALMaxBytes, 512<<20)
 	}
 }
 
@@ -205,7 +205,7 @@ func TestTheDefaultWALLimitIsOneGigabyte(t *testing.T) {
 func TestTheDriverReclaimsTheLogThatGrewOverItsLimit(t *testing.T) {
 	d, db, _ := newTestDriver(t,
 		WithScanInterval(20*time.Millisecond),
-		WithWALLimitBytes(4*testPageSize),
+		WithWALMaxBytes(4*testPageSize),
 	)
 	createTable(t, db)
 
@@ -234,7 +234,7 @@ func TestTheDriverReclaimsTheLogThatGrewOverItsLimit(t *testing.T) {
 func TestTheDriverReclaimsTheLogWhenItIsFatal(t *testing.T) {
 	d, db, _ := newTestDriver(t,
 		WithScanInterval(20*time.Millisecond),
-		WithWALLimitBytes(4*testPageSize),
+		WithWALMaxBytes(4*testPageSize),
 	)
 	createTable(t, db)
 
@@ -272,7 +272,7 @@ func TestTheDriverReportsTheLogThatItCannotReclaim(t *testing.T) {
 	d, db, _ := newTestDriver(t,
 		WithQuiescer(conn.NewGate()),
 		WithScanInterval(20*time.Millisecond),
-		WithWALLimitBytes(4*testPageSize),
+		WithWALMaxBytes(4*testPageSize),
 		// The driver does not take the write lock over and over again: it
 		// waits for the reclaim interval.
 		WithReclaimInterval(time.Hour),
@@ -315,7 +315,7 @@ func TestTheDriverReportsTheLogThatItCannotReclaim(t *testing.T) {
 func TestTheDriverReportsTheLostFramesAfterAForcedReclaim(t *testing.T) {
 	d, db, _ := newTestDriver(t,
 		WithScanInterval(20*time.Millisecond),
-		WithWALLimitBytes(4*testPageSize),
+		WithWALMaxBytes(4*testPageSize),
 	)
 	createTable(t, db)
 	// The driver captures the first transactions: the generation of the log

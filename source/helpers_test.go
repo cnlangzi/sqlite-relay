@@ -102,6 +102,21 @@ func chainConfig(t *testing.T, dir string) Config {
 	return cfg
 }
 
+// smallSpoolDriver opens the driver of a runtime whose spool holds a few
+// transactions only.
+//
+// The limit of the log of the primary database is below the limit of the
+// spool: the limit of the spool has to be the bigger one. The periodic work
+// of the driver does not run: the chain of the segments is not given up by
+// the forced reclaim of the driver.
+func smallSpoolDriver(t *testing.T, dir string) (*driver.Driver, string) {
+	t.Helper()
+	return newTestDriverWith(t, dir,
+		driver.WithWALMaxBytes(32<<10),
+		driver.WithScanInterval(time.Hour),
+	)
+}
+
 // startPeer opens the runtime, lets it serve the listener and connects a peer
 // that follows the chain.
 //
