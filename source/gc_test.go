@@ -129,9 +129,10 @@ func TestTheRuntimeKeepsTheChainOfThePeersThatCatchUp(t *testing.T) {
 	src, addr := startPeerAt(t, cfg)
 	epoch := chainEpoch(src)
 	// The first peer applies the first transaction only, the second one
-	// applies nothing.
-	startTestPeer(t, cfg, "peer-1", &peerSink{epoch: epoch, limit: 1}, addr)
-	startTestPeer(t, cfg, "peer-2", &peerSink{epoch: epoch}, addr)
+	// applies nothing. The peers take the baseline of the chain: the
+	// transactions that follow it enter the chain.
+	startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: epoch, limit: 1}, addr)
+	startBaselinePeer(t, cfg, "peer-2", &peerSink{epoch: epoch}, addr)
 	if !waitFor(t, func() bool { return len(src.Stats().Peers) == 2 }) {
 		t.Fatalf("the peers did not connect: %+v", src.Stats().Peers)
 	}
