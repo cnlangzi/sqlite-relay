@@ -91,6 +91,8 @@ type config struct {
 	// action when the time is up. The actions of the batch that did not run
 	// yet fail with ErrNotExecuted, the caller runs them again.
 	maxTxDuration time.Duration
+	// latencyObserver watches the latencies of the actions that ran.
+	latencyObserver func(time.Duration)
 }
 
 // The defaults of the configuration.
@@ -141,6 +143,24 @@ func WithMaxLinger(d time.Duration) Option {
 func WithMaxTxDuration(d time.Duration) Option {
 	return func(c *config) {
 		c.maxTxDuration = d
+	}
+}
+
+// WithLatencyObserver sets the observer of the latencies of the actions.
+//
+// The observer is called once for every action that ran: the duration is the
+// time from the submission of the action to the commit of its batch. It
+// holds the wait of the queue, the statements of the action and the commit
+// itself.
+//
+// The actions that were skipped are not told: they never touched the
+// database.
+//
+// The observer runs on the goroutine of the writer: it must not block and it
+// must not panic.
+func WithLatencyObserver(f func(time.Duration)) Option {
+	return func(c *config) {
+		c.latencyObserver = f
 	}
 }
 
@@ -288,6 +308,9 @@ type pending struct {
 	action func(*Tx) error
 	ticket *Ticket
 
+	// submittedAt is the time the action was handed to the writer. It is
+	// the zero time when nobody watches the latencies.
+	submittedAt time.Time
 	// started reports that the action ran.
 	started bool
 	// err is the result of the action.
@@ -342,6 +365,11 @@ func (w *Writer) Exec(ctx context.Context, action func(*Tx) error) (*Ticket, err
 		return nil, errors.New("batch: the context is nil")
 	}
 	p := &pending{ctx: ctx, action: action, ticket: &Ticket{done: make(chan struct{})}}
+	if w.cfg.latencyObserver != nil {
+		// The clock is read only when somebody watches the latencies: the
+		// writer reads no clock for an action that nobody asked about.
+		p.submittedAt = time.Now()
+	}
 
 	w.mu.Lock()
 	if w.closing {
@@ -572,10 +600,29 @@ func (w *Writer) dispatch(batch []*pending) {
 	} else {
 		_ = tx.Rollback()
 	}
+	w.reportLatencies(batch)
 	if failure != nil {
 		w.settleFailure(batch, failure, failed)
 	}
 	w.settle(batch)
+}
+
+// reportLatencies tells the observer how long the actions of a batch took.
+//
+// The duration is the time from the submission of the action to the commit
+// of the batch: it holds the wait of the queue, the statements of the action
+// and the commit itself. The actions that were skipped are not told: they
+// never touched the database.
+func (w *Writer) reportLatencies(batch []*pending) {
+	if w.cfg.latencyObserver == nil {
+		return
+	}
+	for _, op := range batch {
+		if !op.started {
+			continue
+		}
+		w.cfg.latencyObserver(time.Since(op.submittedAt))
+	}
 }
 
 // settleFailure hands the result of a batch that failed to its tickets.

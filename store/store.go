@@ -264,19 +264,12 @@ type Store struct {
 
 	// statsMu guards the sampling state below.
 	statsMu sync.Mutex
-	// lastSample is the time of the last sample of the rates.
-	lastSample time.Time
-	// lastWrites is the number of the write transactions of the last
-	// sample.
-	lastWrites uint64
-	// lastReads is the number of the queries of the last sample.
-	lastReads uint64
-	// writeRate is the rate of the write transactions of the window.
-	writeRate float64
-	// readRate is the rate of the queries of the window.
-	readRate float64
-	// interval is the length of the window the rates were measured over.
-	interval time.Duration
+	// samples holds the samples of the window of the statistics.
+	samples samples
+	// writeLatency counts the latencies of the write operations.
+	writeLatency histogram
+	// readLatency counts the latencies of the queries.
+	readLatency histogram
 
 	closeOnce sync.Once
 }
@@ -319,14 +312,17 @@ func Open(ctx context.Context, opts ...Option) (*Store, error) {
 		slow = newSlowLog(cfg.slowThreshold, cfg.slowWriter)
 	}
 
+	s := &Store{gate: gate, slow: slow, openedAt: time.Now()}
+
+	// The observer of the connections is always there: the histogram of the
+	// latencies of the reads needs it, and the log of the slow statements
+	// is fed by it as well.
 	dopts := append([]driver.Option{
 		driver.WithDSN(cfg.dsn),
 		driver.WithBusyTimeout(cfg.busyTimeout),
 		driver.WithQuiescer(gate),
+		driver.WithSlowObserver(s.observe),
 	}, cfg.driver...)
-	if slow != nil {
-		dopts = append(dopts, driver.WithSlowObserver(slow.observe))
-	}
 	d, err := driver.Open(ctx, dopts...)
 	if err != nil {
 		if slow != nil {
@@ -334,8 +330,7 @@ func Open(ctx context.Context, opts ...Option) (*Store, error) {
 		}
 		return nil, err
 	}
-
-	s := &Store{drv: d, gate: gate, slow: slow, openedAt: time.Now()}
+	s.drv = d
 
 	// The write pool. It holds a single connection: the batch writer is
 	// the only writer of the database.
@@ -349,9 +344,7 @@ func Open(ctx context.Context, opts ...Option) (*Store, error) {
 		conn.WithGate(gate),
 		conn.WithBusyTimeout(cfg.busyTimeout),
 		conn.WithReadOnly(),
-	}
-	if slow != nil {
-		copts = append(copts, conn.WithSlowObserver(slow.observe))
+		conn.WithSlowObserver(s.observe),
 	}
 	read, err := conn.New(cfg.readDSN, copts...)
 	if err != nil {
@@ -364,12 +357,33 @@ func Open(ctx context.Context, opts ...Option) (*Store, error) {
 		s.read.SetMaxIdleConns(cfg.maxOpenReadConns)
 	}
 
-	s.writer, err = batch.New(s.write, cfg.batch...)
+	// The writer reports the latency of every write operation it ran: the
+	// histogram of the writes holds them.
+	bopts := append([]batch.Option{}, cfg.batch...)
+	bopts = append(bopts, batch.WithLatencyObserver(s.writeLatency.observe))
+	s.writer, err = batch.New(s.write, bopts...)
 	if err != nil {
 		_ = s.Close()
 		return nil, err
 	}
 	return s, nil
+}
+
+// observe is the observer of the connections of the store.
+//
+// The queries of the read pool go into the histogram of the latencies of the
+// reads. The statements that took longer than the threshold go into the log
+// of the slow statements.
+//
+// The observer runs on the path of the business: it must not block and it
+// must not panic.
+func (s *Store) observe(ev conn.SlowEvent) {
+	if ev.Pool == conn.PoolRead && ev.Kind == conn.KindQuery {
+		s.readLatency.observe(ev.Duration)
+	}
+	if s.slow != nil {
+		s.slow.observe(ev)
+	}
 }
 
 // Write hands an action to the writer.

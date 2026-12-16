@@ -135,6 +135,7 @@ func (d *Driver) checkpoint(ctx context.Context, mode string) (CheckpointStats, 
 	// responsible for. Anything beyond that came from a connection the
 	// driver does not know about.
 	d.noteBackfill(ckpt)
+	d.noteWALState(log, ckpt)
 	return st, nil
 }
 
@@ -164,12 +165,16 @@ func (d *Driver) walFrames(ctx context.Context) (log, ckpt int, err error) {
 // walStateLocked reads the frame counts of the write-ahead log.
 //
 // The caller holds the lock of the fence.
+//
+// The counts are remembered: the statistics of the driver read them out of
+// the cache instead of reading the disk.
 func (d *Driver) walStateLocked(ctx context.Context) (log, ckpt int, err error) {
 	var busy int
 	err = d.ctlConn.QueryRowContext(ctx, "PRAGMA main.wal_checkpoint(NOOP)").Scan(&busy, &log, &ckpt)
 	if err != nil {
 		return 0, 0, fmt.Errorf("driver: read wal state: %w", err)
 	}
+	d.noteWALState(log, ckpt)
 	return log, ckpt, nil
 }
 

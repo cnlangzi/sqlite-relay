@@ -140,9 +140,9 @@ func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) {
 // pool is the name of the pool the connections of the connector belong to.
 func (c *Connector) pool() string {
 	if c.readOnly {
-		return poolRead
+		return PoolRead
 	}
-	return poolWrite
+	return PoolWrite
 }
 
 // Driver implements driver.Connector.

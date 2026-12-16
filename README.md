@@ -185,15 +185,34 @@ rows, err := st.Query(ctx, "SELECT name, balance FROM accounts WHERE name = ?", 
 
 The store holds the state of the primary database in memory and hands it
 out: `st.Stats()` returns a snapshot of the throughput of the business, of
-the slow statements and of the capture of the driver. The store writes no
-file of its own and it starts no server of its own: the caller decides how
-to show the snapshot.
+the latencies of the business, of the slow statements and of the capture of
+the driver. The store writes no file of its own and it starts no server of
+its own: the caller decides how to show the snapshot.
 
 ```go
 snapshot := st.Stats()
-fmt.Printf("writes: %d (%v/s), reads: %d (%v/s)\n",
-    snapshot.Writes, snapshot.WriteRate, snapshot.Reads, snapshot.ReadRate)
+fmt.Printf("transactions: %d (%v/s, peak %v/s), operations: %d (%v/s), reads: %d (%v/s)\n",
+    snapshot.Transactions, snapshot.TransactionRate, snapshot.TransactionPeak,
+    snapshot.Ops, snapshot.OpRate, snapshot.Reads, snapshot.ReadRate)
+fmt.Printf("latencies: writes p50 %v p99 %v, reads p50 %v p99 %v\n",
+    snapshot.WriteLatency.P50, snapshot.WriteLatency.P99,
+    snapshot.ReadLatency.P50, snapshot.ReadLatency.P99)
 ```
+
+The throughput is reported in three ways. The write transactions are the
+product of the merging of the writer: they say how often the database was
+written. The write operations are the load of the business: they say how many
+writes the business ran. The queries are the reads of the business on the
+read pool.
+
+The rates and the peaks are measured over a window: the span the last sixty
+samples cover. The samples are taken when the caller reads the statistics, so
+the window is as long as the caller polls the store: a caller that reads the
+statistics every second has a window of a minute, a caller that reads them
+every ten seconds has a window of ten minutes. `Interval` reports the span
+the numbers cover, so that the caller knows the resolution of the peak. The
+first window is not established yet: the rates, the peaks and the percentiles
+are zero until the caller reads the statistics the second time.
 
 A connection that the application opens itself with `sql.Open("sqlite3", ...)`
 is outside of the contract: it carries no WAL hook and the driver does not
@@ -464,22 +483,36 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `Broken` | the chain of the segments has a hole |
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `BrokenReason` | why the chain of the segments is broken |
 | `store.Store.Stats()` | `Uptime` | the time since the store was opened |
-| `store.Store.Stats()` | `Writes` | the write transactions the writer dispatched |
+| `store.Store.Stats()` | `Transactions` | the write transactions the writer dispatched |
+| `store.Store.Stats()` | `TransactionRate` | the write transactions of the window per second |
+| `store.Store.Stats()` | `TransactionPeak` | the highest number of write transactions per second the window saw |
+| `store.Store.Stats()` | `Ops` | the write operations the business ran |
+| `store.Store.Stats()` | `OpRate` | the write operations of the window per second |
+| `store.Store.Stats()` | `OpPeak` | the highest number of write operations per second the window saw |
 | `store.Store.Stats()` | `Reads` | the queries the business ran on the read pool |
-| `store.Store.Stats()` | `WriteRate` | the write transactions of the window per second |
 | `store.Store.Stats()` | `ReadRate` | the queries of the window per second |
-| `store.Store.Stats()` | `Interval` | the length of the window the rates were measured over |
+| `store.Store.Stats()` | `ReadPeak` | the highest number of queries per second the window saw |
+| `store.Store.Stats()` | `Interval` | the span the rates and the peaks cover |
+| `store.Store.Stats()` | `WriteLatency` | the percentiles of the write operations of the window |
+| `store.Store.Stats()` | `ReadLatency` | the percentiles of the queries of the window |
 | `store.Store.Stats()` | `Batch` | the state of the batch writer |
 | `store.Store.Stats()` | `Driver` | the state of the driver of the primary database |
 | `store.Store.Stats()` | `Slow` | the state of the log of the slow statements |
+| `store.Store.Stats()` | `ReadPool` | the statistics of the read pool |
 | `store.Store.Stats().Slow` (`store.SlowStats`) | `Count` | the statements that took longer than the threshold |
 | `store.Store.Stats().Slow` (`store.SlowStats`) | `Dropped` | the slow statements the queue of the log could not take |
-| `store.Store.Stats().Slow` (`store.SlowStats`) | `Max` | the time the slowest statement took |
+| `store.Store.Stats().Slow` (`store.SlowStats`) | `Max` | the time the slowest statement of the window took |
+| `store.Store.Stats().WriteLatency`, `store.Store.Stats().ReadLatency` (`store.LatencyStats`) | `Count` | the operations of the window |
+| `store.Store.Stats().WriteLatency`, `store.Store.Stats().ReadLatency` (`store.LatencyStats`) | `P50` | the median latency of the window |
+| `store.Store.Stats().WriteLatency`, `store.Store.Stats().ReadLatency` (`store.LatencyStats`) | `P95` | the latency the 95 percent of the operations of the window are under |
+| `store.Store.Stats().WriteLatency`, `store.Store.Stats().ReadLatency` (`store.LatencyStats`) | `P99` | the latency the 99 percent of the operations of the window are under |
+| `store.Store.Stats().WriteLatency`, `store.Store.Stats().ReadLatency` (`store.LatencyStats`) | `Max` | the largest latency of the window |
 
 The state of the program comes from two places. `store.Store.Stats()` reports
-the primary database: the throughput of the business, the slow statements and
-the state of the capture. `source.Peer.Stats()` reports the relay: the chain,
-the spool and the state of every peer.
+the primary database: the throughput of the business, the latencies of the
+writes and of the reads, the slow statements and the state of the capture.
+`source.Peer.Stats()` reports the relay: the chain, the spool and the state of
+every peer.
 
 The spool of the primary side grows while a peer is offline: the source
 keeps the segments that peer did not acknowledge. `spool.Config.MaxBytes` is

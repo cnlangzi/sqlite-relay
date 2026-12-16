@@ -8,6 +8,10 @@ import "fmt"
 // only do bounded work. It never parses the WAL, never touches the disk and
 // never talks to the network: it hands a notification to the consumer and
 // returns.
+//
+// The frame count of the log comes with the notification: the driver keeps
+// it in the cache of the state of the log, so that the statistics report it
+// without reading the disk.
 func (d *Driver) walHook(dbName string, frames int) (rc int) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -19,6 +23,7 @@ func (d *Driver) walHook(dbName string, frames int) (rc int) {
 			rc = 0
 		}
 	}()
+	d.noteWALFrames(frames)
 	d.announce(Notification{DBName: dbName, Frames: frames})
 	return 0
 }
