@@ -548,7 +548,7 @@ func (p *Peer) moveCapture(ctx context.Context) (bool, error) {
 // log grew past its limit while the capture stood still.
 //
 // The capture stands still when the spool is full: the frames of the log stay
-// in the log and the log grows without bound.
+// in the log and the log grows.
 //
 // The limit of the log is the limit of the driver: the log may not grow past
 // the size the driver gives the space of the log back at. The runtime counts

@@ -304,7 +304,7 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 	// spool has to be the bigger one. The log is written back as a whole when
 	// it grows over its limit and the write lock is held while it happens:
 	// the limit of the log belongs to the disk of the business.
-	spoolMax, walMax := sp.Stats().MaxBytes, cfg.Driver.Stats().WALMaxBytes
+	spoolMax, walMax := sp.Stats().MaxBytes, cfg.Driver.WALMaxBytes()
 	if spoolMax <= walMax {
 		_ = sp.Close()
 		return nil, fmt.Errorf("source: the spool may hold %d bytes, the write-ahead log of the primary may hold %d bytes: "+

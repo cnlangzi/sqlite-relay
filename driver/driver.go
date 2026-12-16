@@ -557,6 +557,18 @@ func (d *Driver) Capturing() bool {
 	return d.capturing
 }
 
+// WALMaxBytes returns the size of the write-ahead log above which the driver
+// gives the WAL space back to SQLite without waiting for the capture position
+// to be acknowledged.
+//
+// The value is the one the driver runs with: a limit that is not greater than
+// zero is the default of the driver.
+func (d *Driver) WALMaxBytes() int64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.cfg.WALMaxBytes
+}
+
 // Checkpoint runs a passive checkpoint of the primary database.
 //
 // The checkpoint only writes back the frames the consumer has acknowledged.

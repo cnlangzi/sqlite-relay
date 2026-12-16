@@ -331,6 +331,8 @@ boundary of the baseline that established the chain is not given up.
 
 The log of the primary database has a limit of its own: `WALMaxBytes`, 512
 megabytes by default. A value that is not greater than zero is the default.
+`WithWALMaxBytes` sets it and `Driver.WALMaxBytes` returns the value the
+driver runs with.
 
 The limit counts the live frames of the log: the frames of the generation of
 the log that is alive. The size of the WAL file is not the measure: the file is
