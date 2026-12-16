@@ -71,8 +71,9 @@ type Capture interface {
 // Producer produces the snapshots of a primary database.
 //
 // The producer keeps one baseline of the chain of the spool: the peers that
-// ask for a baseline share the file of it. The file is removed when the last
-// reader of it is closed.
+// ask for a baseline share the file of it. The file is removed when the chain
+// moves on or when the producer is released; the readers that hold it open
+// keep reading it.
 type Producer struct {
 	cfg Config
 	drv *driver.Driver
@@ -132,8 +133,8 @@ func New(cfg Config, d *driver.Driver, sp *spool.Spool, cap Capture) (*Producer,
 // without a gap and without a repeat.
 //
 // The chain of the spool holds one baseline: the peers that ask for one
-// share the file of it. The file is removed when the last reader of it is
-// closed.
+// share the file of it. The file is removed when the chain moves on, when the
+// producer is released or when the last reader of it is closed.
 func (p *Producer) Snapshot(ctx context.Context) (protocol.SnapshotMeta, io.ReadCloser, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -150,13 +151,14 @@ func (p *Producer) Snapshot(ctx context.Context) (protocol.SnapshotMeta, io.Read
 		p.baseline = &baseline{epoch: p.sp.Epoch(), path: path, meta: meta}
 	}
 
-	file, err := os.Open(p.baseline.path)
+	b := p.baseline
+	file, err := os.Open(b.path)
 	if err != nil {
 		p.discardBaseline()
-		return protocol.SnapshotMeta{}, nil, fmt.Errorf("snapshot: open %s: %w", p.baseline.path, err)
+		return protocol.SnapshotMeta{}, nil, fmt.Errorf("snapshot: open %s: %w", b.path, err)
 	}
-	p.baseline.readers++
-	return p.baseline.meta, &snapshotFile{producer: p, file: file}, nil
+	b.readers++
+	return b.meta, &snapshotFile{producer: p, baseline: b, file: file}, nil
 }
 
 // Release removes the baseline of the chain of the spool.
@@ -182,18 +184,20 @@ func (p *Producer) discardBaseline() {
 
 // releaseBaseline gives the file of the baseline back.
 //
-// The file is removed when the last reader of it is closed.
-func (p *Producer) releaseBaseline() {
+// The file is removed when the last reader of it is closed. The baseline of
+// the reader is the one it opened: the chain may have moved on and the
+// producer may hold another baseline now.
+func (p *Producer) releaseBaseline(b *baseline) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.baseline == nil {
+	b.readers--
+	if b.readers > 0 {
 		return
 	}
-	p.baseline.readers--
-	if p.baseline.readers > 0 {
-		return
+	_ = os.Remove(b.path)
+	if p.baseline == b {
+		p.baseline = nil
 	}
-	p.discardBaseline()
 }
 
 // produce takes a snapshot of the primary database and drains the chain of
@@ -426,8 +430,9 @@ func (p *Producer) meta(ctx context.Context, path string, ack spool.Ack, epoch u
 // The file is removed when the last reader of it is closed.
 type snapshotFile struct {
 	producer *Producer
+	baseline *baseline
 	file     *os.File
-	closed   bool
+	once     sync.Once
 }
 
 // Read reads a part of the file of the snapshot.
@@ -437,11 +442,10 @@ func (s *snapshotFile) Read(p []byte) (int, error) {
 
 // Close closes the file of the snapshot and gives it back.
 func (s *snapshotFile) Close() error {
-	if s.closed {
-		return nil
-	}
-	s.closed = true
-	err := s.file.Close()
-	s.producer.releaseBaseline()
+	var err error
+	s.once.Do(func() {
+		err = s.file.Close()
+		s.producer.releaseBaseline(s.baseline)
+	})
 	return err
 }

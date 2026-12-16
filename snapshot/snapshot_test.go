@@ -660,6 +660,81 @@ func TestTheReadersOfTheChainShareTheBaseline(t *testing.T) {
 	}
 }
 
+// TestTheSnapshotOfAMissingFileIsAnError checks that the producer reports
+// the file of a baseline that is gone instead of failing.
+//
+// The file of the baseline may be removed while the chain holds it: the
+// producer has to report the failure.
+func TestTheSnapshotOfAMissingFileIsAnError(t *testing.T) {
+	d, _ := newTestDriver(t)
+	sp := newTestSpool(t, t.TempDir())
+	createTable(t, d)
+
+	dir := t.TempDir()
+	p, err := New(Config{Dir: dir, DatabaseID: "app.db", StreamID: 1}, d, sp, &idleCapture{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, r, err := p.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	defer r.Close()
+
+	// The file of the baseline is gone: the producer cannot open it.
+	if err := os.Remove(theSnapshotFile(t, dir)); err != nil {
+		t.Fatalf("remove the file of the baseline: %v", err)
+	}
+	if _, _, err := p.Snapshot(context.Background()); err == nil {
+		t.Fatal("the producer opened a file that is gone")
+	}
+}
+
+// TestTheReaderOfTheOldBaselineDoesNotRemoveTheNewOne checks that the reader
+// of a baseline that is gone does not remove the baseline of the chain.
+//
+// The chain was reset while the peer read the old baseline: the reader of the
+// old baseline gives it back when it is done.
+func TestTheReaderOfTheOldBaselineDoesNotRemoveTheNewOne(t *testing.T) {
+	d, _ := newTestDriver(t)
+	sp := newTestSpool(t, t.TempDir())
+	createTable(t, d)
+
+	dir := t.TempDir()
+	p, err := New(Config{Dir: dir, DatabaseID: "app.db", StreamID: 1}, d, sp, &idleCapture{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, old, err := p.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	defer old.Close()
+
+	// The chain is reset: the baseline of the old chain is of no use.
+	if err := sp.Reset(context.Background()); err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	_, r, err := p.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	defer r.Close()
+
+	// The reader of the old baseline is done: the baseline of the chain
+	// stays.
+	if err := old.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read the directory: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Errorf("the directory holds %d files, want the file of the baseline", len(entries))
+	}
+}
+
 // TestTheBaselineOfTheChainThatIsGoneIsDiscarded checks that the producer
 // does not hand out the baseline of a chain that was reset.
 //

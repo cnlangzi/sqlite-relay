@@ -507,10 +507,12 @@ func (d *Driver) CaptureAck(_ context.Context, pos Position) error {
 
 // StartCapture opens the capture.
 //
-// The capture cursor stays where it is: the boundary of the baseline that
-// established the chain is not given up. The acknowledged position is
-// forgotten: the chain has to be acknowledged again before the frames of the
-// log are written back into the database file.
+// The capture cursor stays where it is: the method does not touch it. The
+// caller arms it with the boundary of the baseline that established the
+// chain, the capture continues after it.
+//
+// The acknowledged position is forgotten: the chain has to be acknowledged
+// again before the frames of the log are written back into the database file.
 //
 // A driver that captures already does nothing: the acknowledgement of the
 // capture is not given up.

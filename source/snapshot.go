@@ -26,6 +26,14 @@ type snapshotProvider struct {
 // database and it comes back for the next one. Its copy is not the baseline
 // of the chain and the capture does not start for it.
 func (s *snapshotProvider) Snapshot(ctx context.Context) (protocol.SnapshotMeta, io.ReadCloser, error) {
+	// The file of the cached baseline is of no use when the chain of the
+	// segments has no anchor: the database may have changed since it was
+	// written and the chain does not cover the changes in between. A full
+	// peer wants the database as it is now: the baseline of the chain is
+	// not a copy of it.
+	if !s.p.drv.Capturing() || s.p.fullPeerConnected() {
+		s.p.prod.Release()
+	}
 	meta, r, err := s.inner.Snapshot(ctx)
 	if err != nil {
 		s.p.setError(err)

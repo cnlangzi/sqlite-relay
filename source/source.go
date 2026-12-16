@@ -719,13 +719,46 @@ func (p *Peer) resumeCapture(ch chan struct{}) {
 	p.resumed = nil
 }
 
-// consumesChain reports whether a peer that consumes the chain is known.
+// connectedModes returns the modes of the peers that are on the line.
+//
+// A peer that is on the line has finished its handshake: its mode is known.
+// A peer whose mode is not known consumes the chain: the mode of a peer that
+// is not known is the mode of the protocol.
+func (p *Peer) connectedModes() []protocol.Mode {
+	modes := map[string]protocol.Mode{}
+	for _, ack := range p.proto.PeerAcks() {
+		modes[ack.ID] = ack.Mode
+	}
+	out := make([]protocol.Mode, 0, len(modes))
+	for _, id := range p.proto.ConnectedPeers() {
+		out = append(out, modes[id])
+	}
+	return out
+}
+
+// consumesChain reports whether a peer that consumes the chain is on the line.
 //
 // A full peer does not consume the chain: it takes a copy of the primary
-// database and it comes back for the next one.
+// database and it comes back for the next one. A peer that went away does
+// not consume the chain either: the chain belongs to the peers that are on
+// the line.
 func (p *Peer) consumesChain() bool {
-	for _, ack := range p.proto.PeerAcks() {
-		if ack.Mode != protocol.ModeFull {
+	for _, mode := range p.connectedModes() {
+		if mode != protocol.ModeFull {
+			return true
+		}
+	}
+	return false
+}
+
+// fullPeerConnected reports whether a peer that only wants a copy of the
+// primary database is on the line.
+//
+// A full peer wants the database as it is now: the baseline of the chain is
+// not a copy of it.
+func (p *Peer) fullPeerConnected() bool {
+	for _, mode := range p.connectedModes() {
+		if mode == protocol.ModeFull {
 			return true
 		}
 	}

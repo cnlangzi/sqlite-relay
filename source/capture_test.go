@@ -272,6 +272,44 @@ func TestTheRuntimeWritesTheBaselineOfTheChain(t *testing.T) {
 	}
 }
 
+// TestThePeerOfTheChainGetsAFreshBaseline checks that the peer of the chain
+// does not get the copy of a full peer.
+//
+// A full peer wants the database as it is now: its copy is not the baseline
+// of the chain. The database may have changed since the copy was written and
+// the chain does not cover the changes in between.
+func TestThePeerOfTheChainGetsAFreshBaseline(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	d, path := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+	insert(t, d, "a")
+
+	src, addr := startPeerAt(t, cfg)
+	// The full peer takes a copy of the database: the copy is on its way.
+	full := &fullSink{begun: make(chan struct{}), release: make(chan struct{})}
+	startFullPeer(t, cfg, "full-1", full, addr)
+	<-full.begun
+	// The database changed after the copy was taken.
+	insert(t, d, "b")
+
+	// The peer of the chain gets a baseline that holds the change.
+	sink := &peerSink{epoch: chainEpoch(src), limit: math.MaxUint64}
+	startTestPeer(t, cfg, "peer-1", sink, addr)
+	if !waitFor(t, sink.hasBaseline) {
+		t.Fatal("the peer did not take the baseline")
+	}
+	baseline := filepath.Join(dir, "baseline.db")
+	if err := os.WriteFile(baseline, sink.baseline(), 0o644); err != nil {
+		t.Fatalf("write the baseline: %v", err)
+	}
+	want := rowCount(t, path)
+	if got := rowCount(t, baseline); got != want {
+		t.Errorf("the baseline holds %d rows, want %d", got, want)
+	}
+}
+
 // TestTheRuntimeCapturesWhileThePeerReadsTheBaseline checks that the capture
 // starts before the baseline reached the peer.
 //
@@ -482,8 +520,12 @@ type heldWriter struct {
 }
 
 // Write writes the bytes of the baseline when the test lets them through.
+//
+// A writer without a release channel writes them right away.
 func (w *heldWriter) Write(p []byte) (int, error) {
-	<-w.release
+	if w.release != nil {
+		<-w.release
+	}
 	return w.writer.Write(p)
 }
 

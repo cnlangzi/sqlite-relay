@@ -22,6 +22,13 @@ type fullSink struct {
 	mu sync.Mutex
 	// commits counts the snapshots the sink installed.
 	commits int
+	// release is closed when the test lets the copy through. The copy is
+	// held back while the channel is open: the file of it stays on the
+	// disk.
+	release chan struct{}
+	// begun is closed when the sink takes the copy.
+	begun chan struct{}
+	once  sync.Once
 }
 
 func (s *fullSink) Apply(ctx context.Context, tx segment.Tx) error {
@@ -41,7 +48,10 @@ func (s *fullSink) NeedsSnapshot() bool {
 }
 
 func (s *fullSink) BeginSnapshot(ctx context.Context, meta protocol.SnapshotMeta) (io.Writer, error) {
-	return io.Discard, nil
+	if s.begun != nil {
+		s.once.Do(func() { close(s.begun) })
+	}
+	return &heldWriter{release: s.release, writer: io.Discard}, nil
 }
 
 func (s *fullSink) CommitSnapshot(ctx context.Context) error {
