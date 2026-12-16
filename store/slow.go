@@ -45,8 +45,8 @@ type slowLog struct {
 	// count counts the events that took longer than the threshold.
 	count atomic.Uint64
 	// max is the time the slowest event took since the statistics were read
-	// the last time, in nanoseconds.
-	max atomic.Int64
+	// the last time.
+	max maxCounter
 	// reported is the number of the events the log told about.
 	reported uint64
 	// stop is closed when the log has to drain.
@@ -109,9 +109,7 @@ func (l *slowLog) observe(ev conn.SlowEvent) {
 // The caller holds the lock of the log, so the counter is moved under it.
 // The snapshot of the counters reads it without a lock.
 func (l *slowLog) observeMax(d time.Duration) {
-	if n := int64(d); n > l.max.Load() {
-		l.max.Store(n)
-	}
+	l.max.set(int64(d))
 }
 
 // takeMax returns the time the slowest statement took and forgets it.
@@ -122,7 +120,7 @@ func (l *slowLog) takeMax() time.Duration {
 	if l == nil {
 		return 0
 	}
-	return time.Duration(l.max.Swap(0))
+	return time.Duration(l.max.take())
 }
 
 // slowStats returns the counters of the log of the slow statements.

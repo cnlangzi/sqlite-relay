@@ -6,6 +6,8 @@ import (
 	"math"
 	"testing"
 	"time"
+
+	"github.com/cnlangzi/sqlite-relay/batch"
 )
 
 // TestTheFirstWindowHoldsNoRate checks that the statistics of a store that
@@ -240,5 +242,33 @@ func TestTheSlowLogHoldsTheMaximumOfTheWindow(t *testing.T) {
 	}
 	if got.Count < first.Count {
 		t.Errorf("the log counted %d slow statements, want at least %d", got.Count, first.Count)
+	}
+}
+
+// TestTheStatsDoNotHoldAPeakOfAMoment checks that the peak of the window is
+// not the rate of a moment.
+//
+// Two samples that happen right after each other say nothing about the
+// throughput of the business: the pair would report millions of events per
+// second.
+func TestTheStatsDoNotHoldAPeakOfAMoment(t *testing.T) {
+	st, _ := newTestStore(t)
+	createTableWithThePool(t, st)
+
+	// The window takes its resolution from the samples that are regular.
+	at := time.Now().Add(-400 * time.Millisecond)
+	for range 3 {
+		st.sampleLocked(at, batch.Stats{}, 0)
+		at = at.Add(100 * time.Millisecond)
+	}
+
+	// Two samples that happen right after each other: a transaction lands
+	// between them.
+	st.sampleLocked(at, batch.Stats{Batches: 1}, 0)
+	st.sampleLocked(at.Add(time.Microsecond), batch.Stats{Batches: 2}, 0)
+
+	got := st.samples.window()
+	if got.transactionPeak > 1000 {
+		t.Errorf("the peak is %v per second, want the rate of the window", got.transactionPeak)
 	}
 }

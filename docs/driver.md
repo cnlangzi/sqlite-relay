@@ -161,6 +161,11 @@ span the numbers cover. The first window is not established yet: the rates,
 the peaks and the percentiles are zero until the caller reads the statistics
 the second time.
 
+The peak is the highest rate between two samples of the window. A pair of
+samples that is much shorter than the window is measured over the resolution
+of the window: two reads of the statistics that happen right after each other
+would otherwise report millions of events per second.
+
 `WriteLatency` and `ReadLatency` hold the percentiles of the window: `Count`
 is the number of the operations, `P50`, `P95` and `P99` are the latencies the
 operations are under and `Max` is the largest latency of the window. The

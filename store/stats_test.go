@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -432,5 +433,35 @@ func TestTheStatsHoldTheCountersOfAClosedStore(t *testing.T) {
 	}
 	if got.Ops != 1 {
 		t.Errorf("the snapshot holds %d write operations, want 1", got.Ops)
+	}
+}
+
+// TestTheStoreKeepsTheObserverOfTheCaller checks that the store calls the
+// observer of the latencies that the caller set.
+//
+// The store watches the latencies of the writes itself: the two observers
+// are called.
+func TestTheStoreKeepsTheObserverOfTheCaller(t *testing.T) {
+	var mu sync.Mutex
+	var latencies []time.Duration
+	st, _ := newTestStore(t, WithBatch(batch.WithLatencyObserver(func(d time.Duration) {
+		mu.Lock()
+		defer mu.Unlock()
+		latencies = append(latencies, d)
+	})))
+	createTableWithThePool(t, st)
+
+	// The window starts here.
+	st.Stats()
+	writeOne(t, st)
+	got := st.Stats()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(latencies) != 1 {
+		t.Errorf("the observer of the caller was told %d latencies, want one", len(latencies))
+	}
+	if got.WriteLatency.Count != 1 {
+		t.Errorf("the statistics hold %d write operations, want one", got.WriteLatency.Count)
 	}
 }

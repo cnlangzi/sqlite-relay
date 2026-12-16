@@ -146,6 +146,10 @@ func WithSlowLog(threshold time.Duration, w io.Writer) Option {
 // WithBatch sets the options of the batch writer.
 //
 // The options are the ones of the batch package.
+//
+// The store watches the latencies of the writes itself: the statistics of
+// the store hold them. An observer of the latencies that the caller sets is
+// called as well.
 func WithBatch(opts ...batch.Option) Option {
 	return func(c *config) {
 		c.batch = append(c.batch, opts...)
@@ -316,13 +320,14 @@ func Open(ctx context.Context, opts ...Option) (*Store, error) {
 
 	// The observer of the connections is always there: the histogram of the
 	// latencies of the reads needs it, and the log of the slow statements
-	// is fed by it as well.
+	// is fed by it as well. It comes after the options of the caller, so
+	// that nobody replaces it.
 	dopts := append([]driver.Option{
 		driver.WithDSN(cfg.dsn),
 		driver.WithBusyTimeout(cfg.busyTimeout),
 		driver.WithQuiescer(gate),
-		driver.WithSlowObserver(s.observe),
 	}, cfg.driver...)
+	dopts = append(dopts, driver.WithSlowObserver(s.observe))
 	d, err := driver.Open(ctx, dopts...)
 	if err != nil {
 		if slow != nil {

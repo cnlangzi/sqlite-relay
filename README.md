@@ -214,6 +214,11 @@ the numbers cover, so that the caller knows the resolution of the peak. The
 first window is not established yet: the rates, the peaks and the percentiles
 are zero until the caller reads the statistics the second time.
 
+The peak is the highest rate between two samples of the window. A pair of
+samples that is much shorter than the window is measured over the resolution
+of the window: two reads of the statistics that happen right after each other
+would otherwise report millions of events per second.
+
 A connection that the application opens itself with `sql.Open("sqlite3", ...)`
 is outside of the contract: it carries no WAL hook and the driver does not
 know about it. The driver notices that the frames of the write-ahead log were

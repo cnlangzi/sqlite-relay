@@ -91,8 +91,8 @@ type config struct {
 	// action when the time is up. The actions of the batch that did not run
 	// yet fail with ErrNotExecuted, the caller runs them again.
 	maxTxDuration time.Duration
-	// latencyObserver watches the latencies of the actions that ran.
-	latencyObserver func(time.Duration)
+	// latencyObservers watch the latencies of the actions that ran.
+	latencyObservers []func(time.Duration)
 }
 
 // The defaults of the configuration.
@@ -146,21 +146,24 @@ func WithMaxTxDuration(d time.Duration) Option {
 	}
 }
 
-// WithLatencyObserver sets the observer of the latencies of the actions.
+// WithLatencyObserver adds an observer of the latencies of the actions.
 //
 // The observer is called once for every action that ran: the duration is the
-// time from the submission of the action to the commit of its batch. It
-// holds the wait of the queue, the statements of the action and the commit
-// itself.
+// time from the submission of the action to the end of its batch. It holds
+// the wait of the queue, the statements of the action and the commit of the
+// batch. A batch that was rolled back ends as well: the actions that ran are
+// told, they took their time.
 //
 // The actions that were skipped are not told: they never touched the
 // database.
+//
+// Several observers may be added: every one of them is called.
 //
 // The observer runs on the goroutine of the writer: it must not block and it
 // must not panic.
 func WithLatencyObserver(f func(time.Duration)) Option {
 	return func(c *config) {
-		c.latencyObserver = f
+		c.latencyObservers = append(c.latencyObservers, f)
 	}
 }
 
@@ -365,7 +368,7 @@ func (w *Writer) Exec(ctx context.Context, action func(*Tx) error) (*Ticket, err
 		return nil, errors.New("batch: the context is nil")
 	}
 	p := &pending{ctx: ctx, action: action, ticket: &Ticket{done: make(chan struct{})}}
-	if w.cfg.latencyObserver != nil {
+	if len(w.cfg.latencyObservers) > 0 {
 		// The clock is read only when somebody watches the latencies: the
 		// writer reads no clock for an action that nobody asked about.
 		p.submittedAt = time.Now()
@@ -607,21 +610,25 @@ func (w *Writer) dispatch(batch []*pending) {
 	w.settle(batch)
 }
 
-// reportLatencies tells the observer how long the actions of a batch took.
+// reportLatencies tells the observers how long the actions of a batch took.
 //
-// The duration is the time from the submission of the action to the commit
-// of the batch: it holds the wait of the queue, the statements of the action
-// and the commit itself. The actions that were skipped are not told: they
-// never touched the database.
+// The duration is the time from the submission of the action to the end of
+// the batch: it holds the wait of the queue, the statements of the action
+// and the commit of the batch. A batch that was rolled back ends as well:
+// the actions that ran are told. The actions that were skipped are not told:
+// they never touched the database.
 func (w *Writer) reportLatencies(batch []*pending) {
-	if w.cfg.latencyObserver == nil {
+	if len(w.cfg.latencyObservers) == 0 {
 		return
 	}
 	for _, op := range batch {
 		if !op.started {
 			continue
 		}
-		w.cfg.latencyObserver(time.Since(op.submittedAt))
+		d := time.Since(op.submittedAt)
+		for _, observe := range w.cfg.latencyObservers {
+			observe(d)
+		}
 	}
 }
 

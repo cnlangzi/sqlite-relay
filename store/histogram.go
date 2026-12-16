@@ -32,6 +32,30 @@ var latencyBounds = [...]time.Duration{
 // last bound.
 const latencyBuckets = len(latencyBounds) + 1
 
+// maxCounter holds the largest value that was seen.
+//
+// The counter is moved with a compare-and-swap: two observers that run at
+// the same time cannot lose the larger value.
+type maxCounter struct {
+	// value is the largest value, in nanoseconds.
+	value atomic.Int64
+}
+
+// set records a value when it is greater than the one the counter holds.
+func (m *maxCounter) set(v int64) {
+	for {
+		old := m.value.Load()
+		if v <= old || m.value.CompareAndSwap(old, v) {
+			return
+		}
+	}
+}
+
+// take returns the value of the counter and resets it.
+func (m *maxCounter) take() int64 {
+	return m.value.Swap(0)
+}
+
 // histogram counts the latencies of the operations of the business.
 //
 // The counts are cumulative: they are never reset. The window of the
@@ -41,16 +65,14 @@ const latencyBuckets = len(latencyBounds) + 1
 type histogram struct {
 	// buckets counts the latencies of every bucket.
 	buckets [latencyBuckets]atomic.Uint64
-	// max is the largest latency since the last snapshot, in nanoseconds.
-	max atomic.Int64
+	// max is the largest latency since the last snapshot.
+	max maxCounter
 }
 
 // observe counts a latency.
 func (h *histogram) observe(d time.Duration) {
 	h.buckets[bucketOf(d)].Add(1)
-	if n := int64(d); n > h.max.Load() {
-		h.max.Store(n)
-	}
+	h.max.set(int64(d))
 }
 
 // snapshot returns the counts of the buckets and the largest latency since
@@ -62,7 +84,7 @@ func (h *histogram) snapshot() (counts [latencyBuckets]uint64, max time.Duration
 	for i := range h.buckets {
 		counts[i] = h.buckets[i].Load()
 	}
-	return counts, time.Duration(h.max.Swap(0))
+	return counts, time.Duration(h.max.take())
 }
 
 // bucketOf returns the bucket a latency belongs to.

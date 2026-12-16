@@ -593,9 +593,10 @@ func (d *Driver) Checkpoint(ctx context.Context) (CheckpointStats, error) {
 // state of the last read of the pragma and the frame count of the last
 // commit, so the numbers of the log are at most one scan interval old.
 //
-// The backfill count and the acknowledged position are read together, so
-// that the two can be compared: the acknowledged position never goes back,
-// so the pair is consistent even when a checkpoint runs in between.
+// The backfill count comes out of the cache with the frames of the log. The
+// acknowledged position is read live and it never goes back, so the two can
+// be compared: the frames the driver wrote back never passed the position
+// the consumer acknowledged.
 func (d *Driver) Stats() Stats {
 	// The size of the file of the log is read outside of the lock: the lock
 	// is held by the WAL hook of the business.

@@ -117,10 +117,20 @@ func (s *samples) window() windowStats {
 	}
 
 	// The peak is the highest rate between two samples of the window.
+	//
+	// The resolution of the window is the span a pair of the samples covers
+	// on average. A pair that is much shorter than the resolution says
+	// nothing about the throughput of the business: two reads of the
+	// statistics that happen right after each other would report a rate of
+	// millions per second. The pair is measured over the resolution.
+	resolution := interval / time.Duration(s.count-1) / 2
 	for i := s.count - 1; i > 0; i-- {
 		prev := s.at(i)
 		cur := s.at(i - 1)
 		elapsed := cur.at.Sub(prev.at)
+		if elapsed < resolution {
+			elapsed = resolution
+		}
 		w.transactionPeak = max(w.transactionPeak, perSecond(cur.transactions-prev.transactions, elapsed))
 		w.opPeak = max(w.opPeak, perSecond(cur.ops-prev.ops, elapsed))
 		w.queryPeak = max(w.queryPeak, perSecond(cur.queries-prev.queries, elapsed))
