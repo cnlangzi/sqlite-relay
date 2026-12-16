@@ -2,17 +2,25 @@ package source
 
 import (
 	"context"
+	"errors"
+	"io"
 	"math"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/cnlangzi/sqlite-relay/driver"
+	"github.com/cnlangzi/sqlite-relay/protocol"
 )
 
-// TestTheRuntimeWaitsForAPeerWhenItNeverHadOne checks that the runtime
+// TestTheRuntimeCapturesNothingWhenNoPeerConnected checks that the runtime
 // captures nothing when no peer ever connected.
 //
-// The decision is made from the state of the spool: the acknowledgements of
-// the peers and the durable acknowledgement of the spool are on the disk and
-// a restart does not forget them.
-func TestTheRuntimeWaitsForAPeerWhenItNeverHadOne(t *testing.T) {
+// The chain of the segments has no baseline: the runtime captures nothing and
+// the driver writes the frames of the log back on its own.
+func TestTheRuntimeCapturesNothingWhenNoPeerConnected(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
@@ -20,25 +28,33 @@ func TestTheRuntimeWaitsForAPeerWhenItNeverHadOne(t *testing.T) {
 	createTable(t, d)
 
 	p := startRuntime(t, cfg)
-	if !p.Stats().Idle {
-		t.Error("the runtime does not wait for a peer")
+	if p.Stats().Capturing {
+		t.Error("the runtime captures without a baseline")
+	}
+	// The runtime produces nothing: the spool holds no segment and the
+	// directory of the snapshots holds no file.
+	if names := segmentFiles(t, cfg.Spool.Root); len(names) > 0 {
+		t.Errorf("the spool holds the segments %v, want none", names)
+	}
+	if n := snapshotFiles(t, cfg.SnapshotDir); n != 0 {
+		t.Errorf("the directory of the snapshots holds %d files, want none", n)
 	}
 	// The runtime starts again on the same spool: it still waits for a peer.
 	if err := p.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	again := reopenRuntime(t, cfg)
-	if !again.Stats().Idle {
-		t.Error("the runtime does not wait for a peer after the restart")
+	if again.Stats().Capturing {
+		t.Error("the runtime captures after the restart")
 	}
 }
 
-// TestTheRuntimeCapturesWhenAPeerConnects checks that the capture starts
-// when the first peer connects.
+// TestTheRuntimeCapturesWhenAPeerTakesItsBaseline checks that the capture
+// starts when the first peer takes its baseline.
 //
 // The chain of the segments starts over: the epoch is raised and a peer that
 // holds an old baseline has to take a new one.
-func TestTheRuntimeCapturesWhenAPeerConnects(t *testing.T) {
+func TestTheRuntimeCapturesWhenAPeerTakesItsBaseline(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
@@ -47,51 +63,38 @@ func TestTheRuntimeCapturesWhenAPeerConnects(t *testing.T) {
 
 	p, addr := startPeerAt(t, cfg)
 	epoch := p.Stats().Spool.Epoch
-	if !p.Stats().Idle {
-		t.Fatal("the runtime does not wait for a peer")
+	if p.Stats().Capturing {
+		t.Fatal("the runtime captures without a baseline")
 	}
 
-	startTestPeer(t, cfg, "peer-1", &peerSink{epoch: epoch + 1, limit: math.MaxUint64}, addr)
+	startTestPeer(t, cfg, "peer-1", &peerSink{epoch: epoch, limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool { return p.Stats().Capturing }) {
+		t.Fatalf("the runtime does not capture after the baseline: %+v", p.Stats())
+	}
+	// The transactions that follow the baseline enter the chain.
+	insert(t, d, "a")
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq > 0 }) {
 		t.Fatalf("the runtime captured %d transactions, want more than 0", p.Stats().CapturedSeq)
-	}
-	// The chain of the segments starts over.
-	if got := p.Stats().Spool.Epoch; got != epoch+1 {
-		t.Errorf("the epoch of the chain is %d, want %d", got, epoch+1)
 	}
 	// The peer belongs to the new chain: it did not need a resync.
 	if got := p.Stats().Resyncs; got != 0 {
 		t.Errorf("the runtime asked for %d resyncs, want none", got)
 	}
-	// The runtime does not wait for a peer any more.
-	if p.Stats().Idle {
-		t.Error("the runtime waits for a peer again")
-	}
 
 	// A second peer joins the chain that is there: the epoch does not move.
-	startTestPeer(t, cfg, "peer-2", &peerSink{epoch: epoch + 1, limit: math.MaxUint64}, addr)
+	startTestPeer(t, cfg, "peer-2", &peerSink{epoch: epoch, limit: math.MaxUint64}, addr)
 	if !waitFor(t, func() bool { return len(p.Stats().Peers) == 2 }) {
 		t.Fatalf("the runtime knows %d peers, want 2", len(p.Stats().Peers))
 	}
-	if got := p.Stats().Spool.Epoch; got != epoch+1 {
-		t.Errorf("the epoch of the chain is %d, want %d", got, epoch+1)
-	}
-
-	// The runtime starts again on the same spool: it does not wait for a
-	// peer any more.
-	if err := p.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	again := reopenRuntime(t, cfg)
-	if again.Stats().Idle {
-		t.Error("the runtime waits for a peer after the restart")
+	if got := p.Stats().Spool.Epoch; got != epoch {
+		t.Errorf("the epoch of the chain is %d, want %d", got, epoch)
 	}
 }
 
 // TestTheRuntimeKeepsCapturingAfterItsPeerWentAway checks that the runtime
-// does not go back to the idle mode when its peer went away.
+// does not stop the capture when its peer went away.
 //
-// The idle mode is one way: a runtime that had a peer captures for ever.
+// The capture is one way: a runtime that had a peer captures for ever.
 func TestTheRuntimeKeepsCapturingAfterItsPeerWentAway(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
@@ -101,7 +104,11 @@ func TestTheRuntimeKeepsCapturingAfterItsPeerWentAway(t *testing.T) {
 
 	p, addr := startPeerAt(t, cfg)
 	epoch := p.Stats().Spool.Epoch
-	stop, _ := startTestPeer(t, cfg, "peer-1", &peerSink{epoch: epoch + 1, limit: math.MaxUint64}, addr)
+	stop, _ := startTestPeer(t, cfg, "peer-1", &peerSink{epoch: epoch, limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool { return p.Stats().Capturing }) {
+		t.Fatal("the runtime does not capture after the baseline")
+	}
+	insert(t, d, "a")
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq > 0 }) {
 		t.Fatalf("the runtime captured %d transactions, want more than 0", p.Stats().CapturedSeq)
 	}
@@ -113,9 +120,388 @@ func TestTheRuntimeKeepsCapturingAfterItsPeerWentAway(t *testing.T) {
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq > captured }) {
 		t.Errorf("the runtime captured %d transactions, want more than %d", p.Stats().CapturedSeq, captured)
 	}
-	if p.Stats().Idle {
-		t.Error("the runtime waits for a peer again")
+	if !p.Stats().Capturing {
+		t.Error("the runtime stopped the capture when its peer went away")
 	}
+}
+
+// TestTheRuntimeResetsTheChainThatIsNotAlive checks that the runtime resets
+// the chain of the segments when it opens a chain that is not alive.
+//
+// The epoch is raised: a peer that holds the baseline of the old chain gets a
+// resync instead of waiting for increments that never come.
+func TestTheRuntimeResetsTheChainThatIsNotAlive(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+
+	p := startRuntime(t, cfg)
+	epoch := p.Stats().Spool.Epoch
+
+	// The runtime starts again on the same spool: the chain is still not
+	// alive and the epoch is raised once more.
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	again := reopenRuntime(t, cfg)
+	if got := again.Stats().Spool.Epoch; got <= epoch {
+		t.Errorf("the epoch of the chain is %d, want more than %d", got, epoch)
+	}
+	if again.Stats().Capturing {
+		t.Error("the runtime captures without a baseline")
+	}
+}
+
+// TestThePeerThatHoldsAnOldBaselineGetsAResync checks that a peer that holds
+// the baseline of a chain that was reset gets a resync.
+//
+// The peer waits for increments that never come otherwise: the chain of the
+// source starts over.
+func TestThePeerThatHoldsAnOldBaselineGetsAResync(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+
+	p, addr := startPeerAt(t, cfg)
+	epoch := p.Stats().Spool.Epoch
+
+	// The chain is reset: the epoch is raised.
+	if err := p.breakChain(context.Background(), errChainBroken); err != nil {
+		t.Fatalf("breakChain: %v", err)
+	}
+	if got := p.Stats().Spool.Epoch; got != epoch+1 {
+		t.Fatalf("the epoch of the chain is %d, want %d", got, epoch+1)
+	}
+
+	// The peer that holds the baseline of the old chain is told that it needs
+	// a new one.
+	_, errCh := startTestPeer(t, cfg, "peer-1", &peerSink{epoch: epoch, limit: math.MaxUint64, baselineTaken: true}, addr)
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, protocol.ErrResyncRequired) {
+			t.Fatalf("the peer ended with %v, want %v", err, protocol.ErrResyncRequired)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the peer did not hear that it needs a new baseline")
+	}
+}
+
+// TestTheRuntimeBreaksTheChainWithoutWritingABaseline checks that the runtime
+// does not write the file of a baseline when the chain of the segments
+// breaks.
+//
+// The peers ask for a baseline when they need one: the file is written then.
+// A directory of the snapshots that cannot be written does not stop the
+// runtime from breaking the chain.
+func TestTheRuntimeBreaksTheChainWithoutWritingABaseline(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+
+	p := startPeer(t, cfg)
+	createTable(t, d)
+	// The baseline of the peer is sent: the file of it is gone.
+	if !waitFor(t, func() bool { return snapshotFiles(t, cfg.SnapshotDir) == 0 }) {
+		t.Fatal("the file of the baseline was not removed")
+	}
+	// The directory of the snapshots cannot be written.
+	if err := os.Chmod(cfg.SnapshotDir, 0o555); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(cfg.SnapshotDir, 0o755) })
+
+	// The chain of the segments breaks.
+	p.handleRoundError(context.Background(), driver.ErrSnapshotRequired)
+
+	st := p.Stats()
+	if !st.SnapshotRequired {
+		t.Error("the runtime does not report that the peers need a new baseline")
+	}
+	if st.SnapshotReason == "" {
+		t.Error("the runtime does not explain why the chain is broken")
+	}
+	if st.LastError != "" {
+		t.Errorf("the runtime reports the failure %q, want none", st.LastError)
+	}
+	if n := snapshotFiles(t, cfg.SnapshotDir); n != 0 {
+		t.Errorf("the directory of the snapshots holds %d files, want none", n)
+	}
+}
+
+// TestTheRuntimeWritesTheBaselineOfTheChain checks that the runtime writes
+// the file of a baseline when a peer asks for one.
+//
+// The file holds the state of the primary database: the peer installs it and
+// continues from there.
+func TestTheRuntimeWritesTheBaselineOfTheChain(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	d, path := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+	insert(t, d, "a")
+
+	_, addr := startPeerAt(t, cfg)
+	stop := watchSnapshots(t, cfg.SnapshotDir)
+	sink := newBaselineSink()
+	startTestPeer(t, cfg, "peer-1", sink, addr)
+	<-sink.begun
+	sink.releaseBaseline()
+	if !waitFor(t, sink.hasBaseline) {
+		t.Fatal("the peer did not take the baseline")
+	}
+	seen, _ := stop()
+
+	// The runtime wrote the file of the baseline.
+	if seen == 0 {
+		t.Error("the runtime wrote no file of the baseline")
+	}
+	// The baseline holds the rows of the primary database.
+	baseline := filepath.Join(dir, "baseline.db")
+	if err := os.WriteFile(baseline, sink.baseline(), 0o644); err != nil {
+		t.Fatalf("write the baseline: %v", err)
+	}
+	want := rowCount(t, path)
+	if got := rowCount(t, baseline); got != want {
+		t.Errorf("the baseline holds %d rows, want %d", got, want)
+	}
+}
+
+// TestTheRuntimeCapturesWhileThePeerReadsTheBaseline checks that the capture
+// starts before the baseline reached the peer.
+//
+// The chain grows while the peer reads the file of the baseline: the
+// transactions that follow the baseline enter the chain.
+func TestTheRuntimeCapturesWhileThePeerReadsTheBaseline(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+	insert(t, d, "a")
+
+	src, addr := startPeerAt(t, cfg)
+	sink := newBaselineSink()
+	startTestPeer(t, cfg, "peer-1", sink, addr)
+	<-sink.begun
+
+	// The capture runs while the peer reads the file of the baseline.
+	if !src.Stats().Capturing {
+		t.Fatal("the runtime does not capture while the peer reads the baseline")
+	}
+	insert(t, d, "b")
+	if !waitFor(t, func() bool { return src.Stats().CapturedSeq > 0 }) {
+		t.Error("the runtime did not capture the transaction that follows the baseline")
+	}
+	sink.releaseBaseline()
+}
+
+// TestTheChainHoldsOneBaseline checks that the peers that ask for a baseline
+// share the file of it.
+//
+// The chain of the segments holds one baseline: the file of it is written
+// once and it is removed when the last peer that reads it is done.
+func TestTheChainHoldsOneBaseline(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	d, path := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+	insert(t, d, "a")
+
+	_, addr := startPeerAt(t, cfg)
+	stop := watchSnapshots(t, cfg.SnapshotDir)
+	first := newBaselineSink()
+	second := newBaselineSink()
+	startTestPeer(t, cfg, "peer-1", first, addr)
+	<-first.begun
+	startTestPeer(t, cfg, "peer-2", second, addr)
+	<-second.begun
+	first.releaseBaseline()
+	second.releaseBaseline()
+	for _, sink := range []*baselineSink{first, second} {
+		if !waitFor(t, sink.hasBaseline) {
+			t.Fatal("the peer did not take the baseline")
+		}
+	}
+	seen, max := stop()
+
+	// The chain holds one baseline: the directory never holds two files.
+	if seen == 0 {
+		t.Error("the runtime wrote no file of the baseline")
+	}
+	if max > 1 {
+		t.Errorf("the directory of the snapshots held %d files, want one", max)
+	}
+	// The baseline holds the rows of the primary database.
+	for _, sink := range []*baselineSink{first, second} {
+		baseline := filepath.Join(dir, "baseline.db")
+		if err := os.WriteFile(baseline, sink.baseline(), 0o644); err != nil {
+			t.Fatalf("write the baseline: %v", err)
+		}
+		want := rowCount(t, path)
+		if got := rowCount(t, baseline); got != want {
+			t.Errorf("the baseline holds %d rows, want %d", got, want)
+		}
+	}
+
+	// The last peer that read the file is done: it is removed.
+	if !waitFor(t, func() bool { return snapshotFiles(t, cfg.SnapshotDir) == 0 }) {
+		t.Error("the file of the baseline was not removed")
+	}
+}
+
+// watchSnapshots watches the directory of the snapshots.
+//
+// The returned function stops the watcher and tells how often it saw a file
+// and how many files were in the directory at the same time.
+func watchSnapshots(t *testing.T, dir string) func() (seen, max int) {
+	t.Helper()
+	var mu sync.Mutex
+	seen, max := 0, 0
+	done := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				continue
+			}
+			n := 0
+			for _, e := range entries {
+				if filepath.Ext(e.Name()) == ".db" {
+					n++
+				}
+			}
+			mu.Lock()
+			if n > 0 {
+				seen++
+			}
+			if n > max {
+				max = n
+			}
+			mu.Unlock()
+		}
+	}()
+	var once sync.Once
+	stop := func() (int, int) {
+		once.Do(func() { close(done) })
+		mu.Lock()
+		defer mu.Unlock()
+		return seen, max
+	}
+	t.Cleanup(func() { stop() })
+	return stop
+}
+
+// TestTheRuntimeRemovesTheFileOfTheBaselineWhenItCloses checks that the disk
+// holds no file of the baseline when the runtime closes.
+func TestTheRuntimeRemovesTheFileOfTheBaselineWhenItCloses(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+
+	p, addr := startPeerAt(t, cfg)
+	stop := watchSnapshots(t, cfg.SnapshotDir)
+	sink := newBaselineSink()
+	startTestPeer(t, cfg, "peer-1", sink, addr)
+	<-sink.begun
+	if seen, _ := stop(); seen == 0 {
+		t.Fatal("the runtime wrote no file of the baseline")
+	}
+
+	// The runtime closes: the file of the baseline is gone.
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if n := snapshotFiles(t, cfg.SnapshotDir); n != 0 {
+		t.Errorf("the directory of the snapshots holds %d files, want none", n)
+	}
+	sink.releaseBaseline()
+}
+
+// baselineSink is a sink that takes the baseline of the chain and holds it
+// back.
+//
+// The file of the baseline stays on the disk while the peer reads it: the
+// test looks at the directory of the snapshots.
+type baselineSink struct {
+	peerSink
+	// begun is closed when the sink takes the baseline.
+	begun chan struct{}
+	// release is closed when the test lets the baseline through.
+	release chan struct{}
+	once    sync.Once
+	onceRel sync.Once
+}
+
+// newBaselineSink returns a sink that holds the baseline back.
+func newBaselineSink() *baselineSink {
+	return &baselineSink{
+		peerSink: peerSink{limit: math.MaxUint64},
+		begun:    make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+}
+
+// NeedsSnapshot reports that the sink has no baseline yet.
+func (s *baselineSink) NeedsSnapshot() bool {
+	return true
+}
+
+// BeginSnapshot starts the installation of the baseline.
+func (s *baselineSink) BeginSnapshot(ctx context.Context, meta protocol.SnapshotMeta) (io.Writer, error) {
+	s.once.Do(func() { close(s.begun) })
+	writer, err := s.peerSink.BeginSnapshot(ctx, meta)
+	if err != nil {
+		return nil, err
+	}
+	return &heldWriter{release: s.release, writer: writer}, nil
+}
+
+// releaseBaseline lets the baseline through to the peer.
+func (s *baselineSink) releaseBaseline() {
+	s.onceRel.Do(func() { close(s.release) })
+}
+
+// heldWriter is the writer of a baseline that the test holds back.
+type heldWriter struct {
+	release chan struct{}
+	writer  io.Writer
+}
+
+// Write writes the bytes of the baseline when the test lets them through.
+func (w *heldWriter) Write(p []byte) (int, error) {
+	<-w.release
+	return w.writer.Write(p)
+}
+
+// snapshotFiles returns the number of the files of the snapshots in a
+// directory.
+func snapshotFiles(t *testing.T, dir string) int {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read the directory of the snapshots: %v", err)
+	}
+	n := 0
+	for _, e := range entries {
+		if filepath.Ext(e.Name()) == ".db" {
+			n++
+		}
+	}
+	return n
 }
 
 // reopenRuntime opens the runtime again on the same spool.
