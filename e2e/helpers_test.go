@@ -113,11 +113,11 @@ type settings struct {
 	// SpoolMaxBytes is the size the spool may not grow beyond. Zero means
 	// the default of the spool.
 	SpoolMaxBytes int64 `json:"spoolMaxBytes"`
-	// WALLimitBytes is the size of the write-ahead log of the primary
+	// WALMaxBytes is the size of the write-ahead log of the primary
 	// database above which the driver reclaims the log without waiting for
 	// the acknowledgement of the consumer. Zero means the default of the
 	// driver.
-	WALLimitBytes int64 `json:"walLimitBytes"`
+	WALMaxBytes int64 `json:"walMaxBytes"`
 	// SegmentMaxBytes is the size a segment of the spool may not grow
 	// beyond. Zero means the default of the spool.
 	SegmentMaxBytes int64 `json:"segmentMaxBytes"`
@@ -660,7 +660,7 @@ func runPrimary() {
 		driver.WithReclaimBytes(1<<20),
 		driver.WithReclaimInterval(reclaimInterval),
 		driver.WithReclaimTimeout(10*time.Second),
-		driver.WithWALLimitBytes(set.WALLimitBytes),
+		driver.WithWALMaxBytes(set.WALMaxBytes),
 	)
 	if err != nil {
 		fatal("open the driver: %v", err)

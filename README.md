@@ -500,20 +500,22 @@ as the spool has room again. It hands no capture acknowledgement to the
 driver in the meantime, so the frames of the write-ahead log stay in the log.
 
 The write-ahead log of the primary database has a limit of its own:
-`driver.WithWALLimitBytes` and `store.WithWALLimitBytes` set it, one gigabyte
-by default. The driver reclaims the log without waiting for the
-acknowledgement of the consumer when it grows over the limit: the frames that
-were not captured are lost and the peers take a new baseline. The primary
-database comes first.
+`driver.WithWALMaxBytes` and `store.WithWALMaxBytes` set it, 512 megabytes by
+default. The driver reclaims the log without waiting for the acknowledgement
+of the consumer when it grows over the limit: the frames that were not
+captured are lost and the peers take a new baseline. The primary database
+comes first.
 
 The log of the primary database does not wait for a peer that is gone. The
-limit of the spool is the limit of that log: when the log grows past it while
-the capture stands still, the runtime writes the log back into the primary
-database and gives the chain of the segments up. A transaction that is bigger
-than the whole spool gives the chain up as well: it never fits into the spool.
-The peers need a new baseline then, they take a snapshot of the primary
-database when they come back. `source.Peer.Stats().Abandons` counts the chains
-that were given up.
+limit of that log is the limit of the driver: when the live frames of the log
+grow past it while the capture stands still, the runtime writes the log back
+into the primary database and gives the chain of the segments up. The limit of
+the spool has to be the bigger one: the spool and the log live on different
+disks and the runtime refuses a configuration whose limits contradict each
+other. A transaction that is bigger than the whole spool gives the chain up
+as well: it never fits into the spool. The peers need a new baseline then,
+they take a snapshot of the primary database when they come back.
+`source.Peer.Stats().Abandons` counts the chains that were given up.
 
 SQLite has no slow query log. The store writes one when
 `store.WithSlowLog` is set: the threshold is the time a statement has to

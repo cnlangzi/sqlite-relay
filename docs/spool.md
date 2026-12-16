@@ -298,8 +298,8 @@ not help. The error names the size of the transaction and the limit of the
 spool.
 
 The spool does not give the chain of the segments up by itself. The source
-does: the limit of the spool is the limit of the write-ahead log of the
-primary database and the source gives the chain up when the log grows past it
+does: the write-ahead log of the primary database has a limit of its own and
+the source gives the chain up when the live frames of the log grow past it
 while the spool is full. It gives the chain up as well when the spool refuses
 a transaction that is too big. See
 [docs/source.md](source.md#the-chain-that-is-given-up).

@@ -74,10 +74,15 @@ type Stats struct {
 	CommitFrames uint64
 	// WALBytes is the size of the WAL file.
 	WALBytes int64
-	// WALLimitBytes is the size of the WAL above which the driver gives
+	// WALLiveBytes is the number of bytes the frames of the generation of
+	// the WAL that is alive hold. The frames of the generations that are
+	// gone stay in the file: the file is the high water mark of the log
+	// and the live bytes are the frames that are still in it.
+	WALLiveBytes int64
+	// WALMaxBytes is the size of the WAL above which the driver gives
 	// the WAL space back to SQLite without waiting for the capture position
 	// to be acknowledged.
-	WALLimitBytes int64
+	WALMaxBytes int64
 	// WALHighWater is the largest WAL file size the driver has seen.
 	WALHighWater int64
 	// Notifications is the number of commit notifications the WAL hook

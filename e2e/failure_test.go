@@ -288,7 +288,7 @@ func TestTheBackupAsksForANewBaselineWhenTheHistoryIsGone(t *testing.T) {
 // continues when the spool has room again.
 func TestTheSourceStandsStillWhenTheSpoolIsFull(t *testing.T) {
 	r := newRelay(t)
-	r.writeSettings(settings{SpoolMaxBytes: 1 << 20})
+	r.writeSettings(settings{SpoolMaxBytes: 1 << 20, WALMaxBytes: 256 << 10})
 	r.startPrimary()
 	r.createSchema()
 	r.startBackup()

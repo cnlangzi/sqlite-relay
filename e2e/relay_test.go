@@ -365,7 +365,7 @@ func TestTheStatusReportsTheStateOfTheRelay(t *testing.T) {
 		r := newRelay(t)
 		// The segments of the chain are kept: the spool fills up with the
 		// increments of the primary.
-		r.writeSettings(settings{SpoolMaxBytes: 1 << 20, Retention: 3600})
+		r.writeSettings(settings{SpoolMaxBytes: 1 << 20, WALMaxBytes: 256 << 10, Retention: 3600})
 		r.startPrimary()
 		// The backup holds the chain of the segments: the primary collects
 		// the segments of the spool when no peer ever connected.

@@ -329,12 +329,13 @@ boundary of the baseline that established the chain is not given up.
 
 ### The limit of the WAL
 
-The log of the primary database has a limit of its own: `WALLimitBytes`, one
-gigabyte by default. A value that is not greater than zero is the default.
+The log of the primary database has a limit of its own: `WALMaxBytes`, 512
+megabytes by default. A value that is not greater than zero is the default.
 
-The limit counts the frames of the log that are not in the database file yet.
-The size of the WAL file is not the measure: the file is the high water mark
-of the log and it does not shrink when the frames are written back.
+The limit counts the live frames of the log: the frames of the generation of
+the log that is alive. The size of the WAL file is not the measure: the file is
+the high water mark of the log and it does not shrink when the frames are
+written back. `Stats.WALLiveBytes` reports the live frames.
 
 When the log grows over the limit, the driver gives the space back without
 waiting for the acknowledgement of the consumer: it takes the write lock and
@@ -426,7 +427,8 @@ checkpoint, the reclaim and the failure of the driver.
 | `ScanCompensations` | the number of capture rounds that returned transactions that no notification announced |
 | `CommitFrames` | the number of frames of the current generation of the log that are committed: the boundary of the last complete transaction |
 | `WALFrames` | the number of frames SQLite reports for the log |
-| `WALLimitBytes` | the size of the log above which the driver gives the space of the log back without waiting for the acknowledgement of the consumer |
+| `WALLiveBytes` | the bytes the frames of the generation of the log that is alive hold |
+| `WALMaxBytes` | the size of the log above which the driver gives the space of the log back without waiting for the acknowledgement of the consumer |
 
 The counters tell how the commits of the primary database reached the
 consumer. A notification that the full channel did not take costs a wake-up:

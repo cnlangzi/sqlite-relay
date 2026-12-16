@@ -49,7 +49,7 @@ func TestTheDriverReclaimsTheLogWithoutTheBackup(t *testing.T) {
 	r := newRelay(t)
 	// The reclaim of the driver does not run every round: the statistics of
 	// the reclaim that gave the space of the log back stay visible.
-	r.writeSettings(settings{SpoolMaxBytes: 1 << 20, WALLimitBytes: 256 << 10, ReclaimInterval: 5})
+	r.writeSettings(settings{SpoolMaxBytes: 1 << 20, WALMaxBytes: 256 << 10, ReclaimInterval: 5})
 	r.startPrimary()
 	r.createSchema()
 	r.startBackup()

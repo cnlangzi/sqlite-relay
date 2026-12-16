@@ -21,16 +21,37 @@ import (
 	"github.com/cnlangzi/sqlite-relay/spool"
 )
 
+// abandonWALMaxBytes is the limit of the write-ahead log of the primary
+// database in the tests that give the chain up.
+//
+// The limit of the spool has to be the bigger one: the spool holds the
+// increments of the chain and the log holds the frames of the generation of
+// the log that is alive.
+const abandonWALMaxBytes = 32 << 10
+
 // abandonConfig returns the configuration of a runtime that gives its chain
 // up.
 //
 // The spool holds a few transactions only and the log of the primary database
-// is given up when it grows past the limit of the spool.
+// is given up when it grows past the limit of the driver.
 func abandonConfig(t *testing.T, dir string) Config {
 	t.Helper()
 	cfg := testConfig(t, dir)
 	cfg.Spool.MaxBytes = 64 << 10
 	return cfg
+}
+
+// abandonDriver opens the driver of a runtime that gives its chain up.
+//
+// The periodic work of the driver does not run: the runtime gives the chain
+// up and not the forced reclaim of the driver, which writes the log back and
+// breaks the chain in another way.
+func abandonDriver(t *testing.T, dir string, opts ...driver.Option) (*driver.Driver, string) {
+	t.Helper()
+	return newTestDriverWith(t, dir, append([]driver.Option{
+		driver.WithWALMaxBytes(abandonWALMaxBytes),
+		driver.WithScanInterval(time.Hour),
+	}, opts...)...)
 }
 
 // abandon makes the runtime give the chain up.
@@ -66,7 +87,7 @@ func abandon(t *testing.T, src *Peer, d *driver.Driver) {
 func TestTheRuntimeGivesTheChainUpWhenTheLogGrowsPastItsLimit(t *testing.T) {
 	dir := t.TempDir()
 	cfg := abandonConfig(t, dir)
-	d, _ := newTestDriver(t, dir)
+	d, _ := abandonDriver(t, dir)
 	cfg.Driver = d
 
 	src, addr := startPeerAt(t, cfg)
@@ -113,11 +134,11 @@ func TestTheRuntimeGivesTheChainUpWhenTheLogGrowsPastItsLimit(t *testing.T) {
 	if _, err := fmt.Sscanf(st.SnapshotReason, "the write-ahead log holds %d bytes, the limit is %d bytes", &size, &limit); err != nil {
 		t.Fatalf("the reason does not name the size of the log and the limit: %q", st.SnapshotReason)
 	}
-	if limit != cfg.Spool.MaxBytes {
-		t.Errorf("the reason names the limit %d, want %d", limit, cfg.Spool.MaxBytes)
+	if limit != abandonWALMaxBytes {
+		t.Errorf("the reason names the limit %d, want %d", limit, abandonWALMaxBytes)
 	}
-	if size <= cfg.Spool.MaxBytes {
-		t.Errorf("the reason names the size %d, want more than %d", size, cfg.Spool.MaxBytes)
+	if size <= abandonWALMaxBytes {
+		t.Errorf("the reason names the size %d, want more than %d", size, abandonWALMaxBytes)
 	}
 	// The log was written back into the primary database: it does not hold
 	// the frames any more.
@@ -147,13 +168,91 @@ func TestTheRuntimeGivesTheChainUpWhenTheLogGrowsPastItsLimit(t *testing.T) {
 	}
 }
 
+// TestTheRuntimeKeepsTheChainWhenTheLiveFramesAreFew checks that the runtime
+// does not give the chain up when the live frames of the log are few and the
+// file of the log is big.
+//
+// The file of the log keeps the frames of the generations that are gone: it
+// is the high water mark of the log. The runtime compares the live frames
+// with the limit of the driver and not the size of the file.
+func TestTheRuntimeKeepsTheChainWhenTheLiveFramesAreFew(t *testing.T) {
+	dir := t.TempDir()
+	cfg := abandonConfig(t, dir)
+	// The spool holds more than the limit of the log: the limit of the spool
+	// has to be the bigger one.
+	cfg.Spool.MaxBytes = 256 << 10
+	// The capture acknowledges the increments at once: the frames of the log
+	// are written back and the log starts a new generation.
+	cfg.ScanInterval = time.Millisecond
+	cfg.Spool.SyncInterval = time.Millisecond
+	d, _ := newTestDriverWith(t, dir, driver.WithWALMaxBytes(abandonWALMaxBytes))
+	cfg.Driver = d
+	createTable(t, d)
+
+	src, addr := startPeerAt(t, cfg)
+	stop, _ := startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: chainEpoch(src), limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool { return src.Stats().Capturing }) {
+		t.Fatal("the peer did not start the capture")
+	}
+	// The peer goes away: its acknowledgement holds the segments of the
+	// spool back and the spool fills up.
+	stop()
+
+	// The transaction is bigger than the limit of the log: the file of the
+	// log is bigger than the limit.
+	insertBlob(t, d, 128<<10)
+	if got := src.Stats().Driver.WALBytes; got <= abandonWALMaxBytes {
+		t.Fatalf("the file of the log holds %d bytes, want more than %d", got, abandonWALMaxBytes)
+	}
+	// The frames of the log are written back into the database file.
+	if !waitFor(t, func() bool {
+		st := src.Stats().Driver
+		return st.Checkpoint.Checkpointed > 0 && st.Checkpoint.Checkpointed >= st.WALFrames
+	}) {
+		t.Fatalf("the frames of the log were not written back: %+v", src.Stats().Driver.Checkpoint)
+	}
+	// The next write starts a new generation of the log: the live frames are
+	// few and the file of the log keeps the frames of the generation that is
+	// gone.
+	insert(t, d, "row")
+	if got := src.Stats().Driver.WALLiveBytes; got >= abandonWALMaxBytes {
+		t.Fatalf("the log holds %d live bytes, want less than %d", got, abandonWALMaxBytes)
+	}
+
+	// The spool fills up: the capture stands still and the frames of the log
+	// stay in the log. The business writes slowly: the frames of the log are
+	// written back before the next generation of the log grows.
+	for range 200 {
+		insert(t, d, "row")
+		if src.Stats().SpoolFull {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !src.Stats().SpoolFull {
+		t.Fatalf("the spool is not full: %+v", src.Stats().Spool)
+	}
+	if got := src.Stats().Driver.WALLiveBytes; got >= abandonWALMaxBytes {
+		t.Fatalf("the log holds %d live bytes, want less than %d", got, abandonWALMaxBytes)
+	}
+
+	// The chain is not given up: the log is under its limit.
+	st := src.Stats()
+	if st.Abandons != 0 {
+		t.Errorf("the runtime gave %d chains up, want none", st.Abandons)
+	}
+	if st.SnapshotRequired {
+		t.Error("the runtime reports that the peers need a new baseline")
+	}
+}
+
 // TestTheRuntimeKeepsTheChainWhenTheLogGrowsAndTheCaptureMoves checks that
 // the runtime does not give the chain up while the capture moves.
 //
 // The log of the primary database grows with the business and it does not
 // shrink: a capture that moves gives the space of the log back by itself. The
 // chain is only given up when the capture stands still and the log grew past
-// the limit of the spool.
+// the limit.
 func TestTheRuntimeKeepsTheChainWhenTheLogGrowsAndTheCaptureMoves(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
@@ -188,7 +287,7 @@ func TestTheRuntimeKeepsTheChainWhenTheLogCannotBeWrittenBack(t *testing.T) {
 	dir := t.TempDir()
 	cfg := abandonConfig(t, dir)
 	// The driver cannot hold the business: it cannot write the log back.
-	d, _ := newTestDriverWith(t, dir, driver.WithQuiescer(failingQuiescer{}))
+	d, _ := abandonDriver(t, dir, driver.WithQuiescer(failingQuiescer{}))
 	cfg.Driver = d
 	createTable(t, d)
 
@@ -208,7 +307,7 @@ func TestTheRuntimeKeepsTheChainWhenTheLogCannotBeWrittenBack(t *testing.T) {
 	epoch := src.Stats().Spool.Epoch
 
 	// The business writes until the spool is full and the log of the primary
-	// database grew past the limit of the spool.
+	// database grew past its limit.
 	db := sql.OpenDB(d.Connector())
 	defer db.Close()
 	deadline := time.Now().Add(30 * time.Second)
@@ -217,7 +316,7 @@ func TestTheRuntimeKeepsTheChainWhenTheLogCannotBeWrittenBack(t *testing.T) {
 			t.Fatalf("insert: %v", err)
 		}
 		st := src.Stats()
-		if st.SpoolFull && st.Driver.WALBytes > cfg.Spool.MaxBytes {
+		if st.SpoolFull && st.Driver.WALLiveBytes > abandonWALMaxBytes {
 			break
 		}
 	}
@@ -250,7 +349,7 @@ func TestTheRuntimeKeepsTheChainWhenTheLogCannotBeWrittenBack(t *testing.T) {
 func TestTheCollectionGivesTheChainUpWhenATransactionDoesNotFit(t *testing.T) {
 	dir := t.TempDir()
 	cfg := abandonConfig(t, dir)
-	d, _ := newTestDriver(t, dir)
+	d, _ := abandonDriver(t, dir)
 	cfg.Driver = d
 	createTable(t, d)
 
@@ -269,7 +368,8 @@ func TestTheCollectionGivesTheChainUpWhenATransactionDoesNotFit(t *testing.T) {
 	}
 	defer resume()
 
-	// The business writes into the log: it grows past the limit of the spool.
+	// The business writes into the log: it grows past the limit of the
+	// driver.
 	db := sql.OpenDB(d.Connector())
 	defer db.Close()
 	for range 50 {
@@ -277,8 +377,8 @@ func TestTheCollectionGivesTheChainUpWhenATransactionDoesNotFit(t *testing.T) {
 			t.Fatalf("insert: %v", err)
 		}
 	}
-	if got := src.Stats().Driver.WALBytes; got <= cfg.Spool.MaxBytes {
-		t.Fatalf("the log holds %d bytes, want more than the %d bytes of the spool", got, cfg.Spool.MaxBytes)
+	if got := src.Stats().Driver.WALLiveBytes; got <= abandonWALMaxBytes {
+		t.Fatalf("the log holds %d bytes, want more than the %d bytes of the limit", got, abandonWALMaxBytes)
 	}
 
 	// The transactions that did not fit into the spool: the small one fits
@@ -334,7 +434,7 @@ func (q failingQuiescer) Hold(ctx context.Context) (func(), error) {
 func TestThePeerThatComesBackAfterTheRotationNeedsANewBaseline(t *testing.T) {
 	dir := t.TempDir()
 	cfg := abandonConfig(t, dir)
-	d, _ := newTestDriver(t, dir)
+	d, _ := abandonDriver(t, dir)
 	cfg.Driver = d
 
 	src, addr := startPeerAt(t, cfg)
@@ -397,7 +497,7 @@ func TestThePeerThatComesBackAfterTheRotationNeedsANewBaseline(t *testing.T) {
 func TestTheRuntimeGivesTheChainUpWhenATransactionDoesNotFit(t *testing.T) {
 	dir := t.TempDir()
 	cfg := abandonConfig(t, dir)
-	d, _ := newTestDriver(t, dir)
+	d, _ := abandonDriver(t, dir)
 	cfg.Driver = d
 	createTable(t, d)
 
@@ -474,7 +574,7 @@ func TestTheRuntimeGivesTheChainUpWhenATransactionDoesNotFit(t *testing.T) {
 func TestTheBaselineOfTheChainThatWasGivenUpHoldsTheRowsOfThePrimary(t *testing.T) {
 	dir := t.TempDir()
 	cfg := abandonConfig(t, dir)
-	d, path := newTestDriver(t, dir)
+	d, path := abandonDriver(t, dir)
 	cfg.Driver = d
 	createTable(t, d)
 
@@ -531,7 +631,7 @@ type snapshotSink struct {
 	done sync.Once
 }
 
-// NeedsSnapshot reports whether the sink has no baseline yet.
+// NeedsSnapshot reports that the sink has no baseline yet.
 func (s *snapshotSink) NeedsSnapshot() bool {
 	return s.needs
 }
