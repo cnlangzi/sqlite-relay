@@ -19,7 +19,7 @@ func TestThePrimaryWaitsForTheBackup(t *testing.T) {
 
 	// The primary side waits for a backup.
 	st := r.sourceStats()
-	if !st.Idle {
+	if st.Capturing {
 		t.Error("the primary side does not wait for a backup")
 	}
 	if st.CapturedSeq != 0 {

@@ -3,6 +3,7 @@ package source
 import (
 	"context"
 	"database/sql"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -102,9 +103,9 @@ func TestCaptureWritesTheTransactionsIntoTheSpool(t *testing.T) {
 	cfg := chainConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
 	for _, v := range []string{"a", "b", "c"} {
 		insert(t, d, v)
 	}
@@ -133,7 +134,6 @@ func TestCaptureSurvivesLostNotifications(t *testing.T) {
 	cfg := chainConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
 
 	// The notifications are dropped before the runtime sees them.
 	go func() {
@@ -142,6 +142,7 @@ func TestCaptureSurvivesLostNotifications(t *testing.T) {
 	}()
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
 	for _, v := range []string{"a", "b", "c", "d", "e"} {
 		insert(t, d, v)
 	}
@@ -165,9 +166,9 @@ func TestCaptureWaitsForTheBarrierOfTheSpool(t *testing.T) {
 	cfg.Spool.SyncInterval = time.Hour
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
 	insert(t, d, "a")
 	time.Sleep(300 * time.Millisecond)
 
@@ -193,9 +194,9 @@ func TestCaptureHandsTheDurableAckToTheDriver(t *testing.T) {
 	cfg.Spool.SyncInterval = 10 * time.Millisecond
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
 	insert(t, d, "a")
 
 	// The durable acknowledgement reaches the driver. The log may be
@@ -223,9 +224,9 @@ func TestCaptureContinuesAfterASegmentIsFull(t *testing.T) {
 	cfg.Spool.SegmentMaxBytes = 1
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
 	for _, v := range []string{"a", "b", "c"} {
 		insert(t, d, v)
 	}
@@ -257,9 +258,9 @@ func TestCaptureStandsStillWhenTheSpoolIsFull(t *testing.T) {
 	cfg.Spool.MaxBytes = 64 << 10
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
 	for i := range 50 {
 		insert(t, d, string(rune('a'+i)))
 	}
@@ -306,7 +307,6 @@ func TestCaptureResumesAfterARestart(t *testing.T) {
 	cfg := chainConfig(t, dir)
 	d, path := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
 
 	// The connection of the test keeps the log of the primary database
 	// alive, the driver hands out its increments again after the restart.
@@ -321,6 +321,7 @@ func TestCaptureResumesAfterARestart(t *testing.T) {
 	}
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
 	for _, v := range []string{"a", "b"} {
 		insert(t, d, v)
 	}
@@ -367,9 +368,9 @@ func TestCaptureKeepsTheTransactionsThatCouldNotBeWritten(t *testing.T) {
 	cfg := chainConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
 	insert(t, d, "a")
 	if !waitFor(t, func() bool { return len(segmentTxs(t, cfg.Spool.Root)) >= 2 }) {
 		t.Fatalf("the spool holds %d transactions, want 2", len(segmentTxs(t, cfg.Spool.Root)))
@@ -410,9 +411,9 @@ func TestSuspendStandsTheCaptureStill(t *testing.T) {
 	cfg := testConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
 	insert(t, d, "a")
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq >= 2 }) {
 		t.Fatalf("the runtime captured %d transactions, want 2", p.Stats().CapturedSeq)
@@ -441,9 +442,9 @@ func TestSuspendCountsItsCallers(t *testing.T) {
 	cfg := testConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
 	insert(t, d, "a")
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq >= 2 }) {
 		t.Fatalf("the runtime captured %d transactions, want 2", p.Stats().CapturedSeq)
@@ -479,9 +480,9 @@ func TestStatsReportTheStateOfTheRuntime(t *testing.T) {
 	cfg := testConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
 	insert(t, d, "a")
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq >= 2 }) {
 		t.Fatalf("the runtime captured %d transactions, want 2", p.Stats().CapturedSeq)
@@ -514,9 +515,9 @@ func TestTheStatsShowThePendingWorkOfTheSpool(t *testing.T) {
 	cfg.Spool.SyncBytes = 1
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
 
 	// The segments cannot be published: the directory of the segments is
 	// read-only. The runtime serves the peer by now: the chain of the
@@ -555,14 +556,18 @@ func TestTheRuntimeRepairsABrokenChain(t *testing.T) {
 	cfg := testConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
 
-	p := startPeer(t, cfg)
+	p, addr := startPeerAt(t, cfg)
+	epoch := p.Stats().Spool.Epoch
+	startTestPeer(t, cfg, "peer-1", &peerSink{epoch: epoch, limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool { return p.Stats().Capturing }) {
+		t.Fatal("the peer did not take the baseline")
+	}
+	createTable(t, d)
 	insert(t, d, "a")
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq >= 2 }) {
 		t.Fatalf("the runtime captured %d transactions, want 2", p.Stats().CapturedSeq)
 	}
-	epoch := p.Stats().Spool.Epoch
 
 	// The chain of the segments is broken: the driver reports that a new
 	// snapshot is needed.
@@ -581,8 +586,26 @@ func TestTheRuntimeRepairsABrokenChain(t *testing.T) {
 	if st.Spool.Segments != 0 {
 		t.Errorf("the spool holds %d segments, want 0", st.Spool.Segments)
 	}
+	// The chain has no baseline: the capture is closed.
+	if st.Capturing {
+		t.Error("the runtime captures without a baseline")
+	}
+	// The chain does not grow while it has no baseline.
+	insert(t, d, "c")
+	time.Sleep(200 * time.Millisecond)
+	if got := p.Stats().CapturedSeq; got != 0 {
+		t.Errorf("the runtime captured %d transactions, want none", got)
+	}
 
-	// The capture continues after the snapshot.
+	// The capture continues after the baseline that the peer takes.
+	startTestPeer(t, cfg, "peer-2", &peerSink{epoch: st.Spool.Epoch, limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool { return p.Stats().Capturing }) {
+		t.Fatal("the runtime does not capture after the baseline")
+	}
+	// The peers do not need a new baseline any more.
+	if st := p.Stats(); st.SnapshotRequired || st.SnapshotReason != "" {
+		t.Errorf("the runtime still asks for a new baseline: %+v", st)
+	}
 	insert(t, d, "b")
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq >= 1 }) {
 		t.Errorf("the runtime captured %d transactions after the repair, want 1", p.Stats().CapturedSeq)

@@ -92,12 +92,13 @@ if err := p.Run(ctx, ln); err != nil {
 
 ## The capture
 
-A runtime that never had a peer that applies the chain does not capture: it
-waits for a peer. The primary database is on its own and the write-ahead log
-behaves like the log of a plain SQLite database. The capture starts when the
-first peer that applies the chain connects and it never stops afterwards. A
-peer that takes full copies of the primary database does not apply the chain:
-it does not wake the runtime and it does not hold it back.
+The runtime captures the increments of the primary database while the chain of
+the segments has a baseline. A runtime that starts without one captures
+nothing: the primary database is on its own and the write-ahead log behaves
+like the log of a plain SQLite database. The capture starts when the first
+peer that consumes the chain takes its baseline and it never stops afterwards.
+A peer that takes full copies of the primary database does not consume the
+chain: the capture does not start for it.
 
 The capture is woken by the notifications of the driver and by the periodic
 scan. Both are a hint that there is something to capture. The boundary of an
@@ -120,36 +121,46 @@ A capture round runs in a fixed order:
 The spool hands out the sequence numbers. The sequence number of the driver
 is not used: it does not survive a restart.
 
-### The idle runtime
+### The baseline and the capture
 
-A runtime is idle when no peer that applies the chain ever connected and when
-nothing was captured yet. A peer that takes full copies of the primary
-database does not count: it does not consume the chain. The decision is made
-when the runtime starts and it is made from the state of the spool: the
-acknowledgements of the peers and the durable acknowledgement of the spool are
-on the disk, a restart does not forget that the runtime had a peer.
+The chain of the segments needs a baseline: the state of the primary database
+that the peers start from. The baseline is a file of the primary database and
+a boundary on the chain. The runtime does not produce the file before a peer
+asks for it.
 
-An idle runtime does not scan the driver, it does not write the segments of
-the spool and it does not hand a capture acknowledgement to the driver. The
-driver writes the frames of the log back on its own: the log of the primary
-database stays as small as the log of a database that nobody watches.
+A peer that takes full copies of the primary database does not take a
+baseline: its copy is the database as it is now and not the anchor of the
+chain.
 
-The idle state is one way. The capture starts when the first peer that
-applies the chain connects:
+A runtime that opens a chain that is not alive resets it: the segments are
+gone, the epoch is raised and the capture is closed. The decision is made
+from the state of the spool: the acknowledgements of the peers and the durable
+acknowledgement of the spool are on the disk, a restart does not forget that
+the runtime had a peer.
+
+A runtime that does not capture does not scan the driver, it does not write
+the segments of the spool and it does not hand a capture acknowledgement to
+the driver. The driver writes the frames of the log back on its own: the log
+of the primary database stays as small as the log of a database that nobody
+watches.
+
+The capture starts when a peer that consumes the chain takes its baseline:
 
 1. The capture is suspended and the round that is running ends.
-2. The driver is told that the consumer acknowledges the capture again.
-3. The chain of the segments starts over: the epoch is raised and the
-   segments of the old chain are gone.
-4. The chain starts with the transactions that the log holds now.
-5. The capture continues.
+2. The driver takes the snapshot of the primary database. It moves the capture
+   cursor of the driver to the boundary of the snapshot.
+3. The chain is drained to the boundary of the snapshot: the transactions that
+   were committed after the chain ended enter it.
+4. The capture continues after the boundary.
+5. The runtime reports that the peers do not need a new baseline any more.
 
-The epoch is raised before the handshake of the peer is answered, so that the
-peer that connects gets the epoch of the new chain and takes its baseline
-from it. A peer that holds an older baseline gets a resync and takes a new
-one.
+The epoch of the chain is raised when the chain is reset. A peer that holds
+the baseline of the old chain gets a resync and takes a new one.
 
-`Stats` reports whether the runtime is idle.
+The chain holds one baseline: the peers that ask for one share the file of
+it. The file is removed when the last peer that reads it is done.
+
+`Stats` reports whether the runtime captures.
 
 ### The spool that is full
 
@@ -216,9 +227,9 @@ the end of the chain is the threshold: the chain is of no use to the peers and
 the space is free again. The same holds for a runtime with a single peer that
 does not apply the chain: the chain is of no use to it.
 
-A runtime that never had a peer waits for a peer: it captures nothing and
-the segments of the spool stay empty. A peer that connects later has no
-chain to catch up with: it takes a snapshot of the primary database.
+A runtime that has no baseline waits for a peer: it captures nothing and the
+segments of the spool stay empty. A peer that connects later has no chain to
+catch up with: it asks for a baseline and the source sends it.
 
 ## The restart
 
@@ -258,8 +269,7 @@ waits for the generation of the log: a log that does not exist yet has none.
 - The change counter of the primary database is smaller than the change
   counter of the end of the chain: the primary database is behind the chain,
   it lost transactions that the chain holds. The runtime resets the chain, it
-  takes a snapshot of the primary database and it tells the peers that they
-  need a new baseline.
+  closes the capture and it tells the peers that they need a new baseline.
 - The generation of the durable acknowledgement is the generation of the log
   and the log holds the frames of the chain: the log was not reset, the
   runtime continues where the chain ended.
@@ -277,8 +287,8 @@ waits for the generation of the log: a log that does not exist yet has none.
   nothing. The chain continues across the generation.
 - The generation of the log is another one and the marker describes another
   chain or there is none: the chain may have a hole. The runtime resets the
-  chain, it takes a snapshot of the primary database and it tells the peers
-  that they need a new baseline.
+  chain, it closes the capture and it tells the peers that they need a new
+  baseline.
 
 The marker is the file `<root of the spool>/<database id>/peer.json`. It
 holds the sequence number and the position of the end of the chain. The
@@ -305,10 +315,13 @@ needed and the runtime repairs the chain:
 
 1. The spool is reset. The segments are gone, the epoch is raised and the
    sequence numbers start over.
-2. A snapshot of the primary database is taken. It moves the capture cursor of
-   the driver to the boundary of the snapshot, the capture continues after
-   it.
+2. The capture is closed. The driver forgets its capture cursor and it writes
+   the frames of the log back on its own.
 3. The runtime reports that the peers need a new baseline.
+
+The file of the baseline is not written here: the peers ask for a baseline
+when they connect and the file is written then. The capture continues after
+the boundary of the baseline that the peer takes.
 
 The session of a peer ends with the reset: the segments of the old chain
 are gone and the sequence numbers of the new chain start over, a session that
@@ -349,12 +362,12 @@ into the primary database and starts a new chain:
    continues in the new generation of the log.
 2. The spool is reset. The segments are gone, the epoch is raised and the
    sequence numbers start over.
-3. The runtime takes a snapshot of the primary database. It is the baseline
-   of the chain that follows it.
+3. The capture is closed. The chain that follows needs a baseline.
 4. The runtime reports that the peers need a new baseline.
 
 The log is written back before the epoch is raised: the frames that were in
-the log are in the database file and in the baseline of the new chain.
+the log are in the database file and in the baseline that the peers take
+later.
 
 Both conditions are needed: the capture has to stand still and the log has to
 be bigger than the limit. A capture that moves gives the space of the log back
@@ -366,9 +379,9 @@ the spool. The transaction is dropped with the chain: it never fits into the
 spool, so the runtime does not try it again.
 
 The peers need a new baseline when the chain is given up. The chain is shared
-by all of them and the epoch is raised, so every peer takes a snapshot of the
-primary database again. A peer that is on the line when the chain is given up
-sees its session end and connects again.
+by all of them and the epoch is raised, so every peer asks for a baseline of
+the primary database again. A peer that is on the line when the chain is given
+up sees its session end and connects again.
 
 The two limits bound the volume the disk may hold: the limit of the spool
 holds the increments the peers did not acknowledge and the limit of the log
@@ -447,7 +460,7 @@ losses within one generation of the log.
 | `Resyncs` | the number of the resyncs the source asked the peers for since it started |
 | `SpoolFull` | the spool reached its limit and the capture stands still |
 | `TxTooLargeBytes` | the size of the transaction that did not fit into the spool, the chain was given up because of it |
-| `Idle` | the runtime never had a peer and it captures nothing |
+| `Capturing` | the runtime captures the increments of the primary database |
 | `SnapshotRequired` | the chain is broken and the peers need a new baseline |
 | `SnapshotReason` | why the chain is broken |
 | `Abandons` | the number of the chains the runtime gave up |

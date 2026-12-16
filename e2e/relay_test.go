@@ -119,7 +119,7 @@ func TestTheRelayKeepsThePrimaryWritableWhileTheBackupIsAway(t *testing.T) {
 	// The runtime waits for the backup: it captures nothing.
 	if !waitFor(catchUpTimeout, func() bool {
 		st := r.sourceStats()
-		return st.Idle && st.CapturedSeq == 0 && st.Spool.Segments == 0
+		return !st.Capturing && st.CapturedSeq == 0 && st.Spool.Segments == 0
 	}) {
 		t.Errorf("the source captured %d transactions and the spool holds %d segments, want the runtime to wait for the backup",
 			r.sourceStats().CapturedSeq, r.sourceStats().Spool.Segments)
@@ -338,7 +338,7 @@ func TestTheStatusReportsTheStateOfTheRelay(t *testing.T) {
 		// nothing.
 		if !waitFor(catchUpTimeout, func() bool {
 			st := r.sourceStats()
-			return st.Idle && st.CapturedSeq == 0 && st.Spool.Segments == 0 && st.LagSeq == 0
+			return !st.Capturing && st.CapturedSeq == 0 && st.Spool.Segments == 0 && st.LagSeq == 0
 		}) {
 			t.Errorf("the source captured %d transactions, the spool holds %d segments and the source lags %d",
 				r.sourceStats().CapturedSeq, r.sourceStats().Spool.Segments, r.sourceStats().LagSeq)

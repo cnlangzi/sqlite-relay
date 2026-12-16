@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"time"
 
 	"github.com/cnlangzi/sqlite-relay/driver"
@@ -109,10 +108,11 @@ func (p *Peer) captureRound(ctx context.Context) error {
 // The acknowledgement is only handed over when the increments crossed the
 // persistence barrier of the spool: it does not wait for the peers.
 //
-// A runtime that is idle captures nothing: the driver is not scanned, the
-// spool stays empty and the driver keeps the frames of the log on its own.
+// A runtime that does not capture holds nothing: the driver is not scanned,
+// the spool stays empty and the driver keeps the frames of the log on its
+// own.
 func (p *Peer) round(ctx context.Context) error {
-	if p.isIdle() {
+	if !p.drv.Capturing() {
 		return nil
 	}
 	// The transactions that did not fit into the spool are written first:
@@ -414,39 +414,24 @@ func (p *Peer) setTxTooLarge(size int64) {
 // breakChain ends the chain of the segments.
 //
 // The chain of the segments is gone: the spool is reset, the epoch is raised
-// and the sequence numbers start over. The peers need a new baseline, the
-// snapshot of the primary database is the baseline of the chain that follows
-// it. Taking the snapshot moves the capture cursor of the driver to the
-// boundary of the snapshot, the capture continues after it.
+// and the sequence numbers start over. The capture is closed: the chain has
+// no baseline and the increments that follow would be covered by the
+// baseline that the peers ask for.
+//
+// The peers need a new baseline. They ask for it when they connect: the
+// baseline is produced then and the capture continues after its boundary.
 func (p *Peer) breakChain(ctx context.Context, cause error) error {
 	if err := p.resetChain(ctx); err != nil {
 		return err
 	}
-	if err := p.baseline(ctx); err != nil {
-		return err
-	}
+	// The capture is closed: the frames of the log are of no use to anybody
+	// until a baseline establishes a new boundary.
+	p.drv.StopCapture()
 
 	p.mu.Lock()
 	p.snapshotReason = cause.Error()
 	p.mu.Unlock()
 	return nil
-}
-
-// baseline produces the baseline of the chain that follows.
-//
-// The bytes of the baseline are not kept: the peers take the baseline when
-// they ask for it.
-func (p *Peer) baseline(ctx context.Context) error {
-	_, r, err := p.prod.Snapshot(ctx)
-	if err != nil {
-		return err
-	}
-	// The file of the snapshot is removed when its reader is closed.
-	if _, err := io.Copy(io.Discard, r); err != nil {
-		_ = r.Close()
-		return err
-	}
-	return r.Close()
 }
 
 // resetChain empties the chain of the segments.

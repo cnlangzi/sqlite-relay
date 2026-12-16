@@ -22,6 +22,11 @@ func TestTheRunProgramRunsThePeersOfAConfigFile(t *testing.T) {
 	r.insert(200)
 
 	r.startRunProgram()
+	// The peers take the baseline of the chain: the transactions that follow
+	// it are applied.
+	r.waitBackupSnapshot()
+	r.waitReplicaSnapshot()
+	r.insert(10)
 	r.waitProgramCatchUp(func() uint64 { return r.backupStatus().AppliedSeq })
 	r.waitProgramCatchUp(func() uint64 { return r.replicaStatus().AppliedSeq })
 

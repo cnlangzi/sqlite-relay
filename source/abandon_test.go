@@ -73,7 +73,7 @@ func TestTheRuntimeGivesTheChainUpWhenTheLogGrowsPastItsLimit(t *testing.T) {
 	// The peer connects and the runtime knows it: the segments of the chain
 	// are kept. The chain of a runtime that never had a peer starts over when
 	// the first peer connects: the peer joins the chain that is new.
-	stop, _ := startTestPeer(t, cfg, "peer-1", &peerSink{epoch: chainEpoch(src), limit: math.MaxUint64}, addr)
+	stop, _ := startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: chainEpoch(src), limit: math.MaxUint64}, addr)
 	if !waitFor(t, func() bool {
 		acks, err := src.sp.PeerAcks()
 		return err == nil && len(acks) > 0
@@ -129,8 +129,14 @@ func TestTheRuntimeGivesTheChainUpWhenTheLogGrowsPastItsLimit(t *testing.T) {
 		t.Errorf("the driver did not shrink the log: %+v", st.Driver.Reclaim)
 	}
 
-	// The capture continues: the new chain holds the increments that follow
-	// the rotation.
+	// The chain has no baseline: the capture is closed.
+	if src.Stats().Capturing {
+		t.Error("the runtime captures without a baseline")
+	}
+
+	// The peer takes a new baseline: the new chain holds the increments that
+	// follow the rotation.
+	startBaselinePeer(t, cfg, "peer-2", &peerSink{epoch: src.Stats().Spool.Epoch, limit: math.MaxUint64}, addr)
 	insert(t, d, "later")
 	if !waitFor(t, func() bool {
 		st := src.Stats()
@@ -250,7 +256,7 @@ func TestTheCollectionGivesTheChainUpWhenATransactionDoesNotFit(t *testing.T) {
 
 	src, addr := startPeerAt(t, cfg)
 	startTestPeer(t, cfg, "peer-1", &peerSink{epoch: chainEpoch(src), limit: math.MaxUint64}, addr)
-	if !waitFor(t, func() bool { return !src.Stats().Idle }) {
+	if !waitFor(t, func() bool { return src.Stats().Capturing }) {
 		t.Fatal("the peer did not start the capture")
 	}
 
@@ -332,10 +338,10 @@ func TestThePeerThatComesBackAfterTheRotationNeedsANewBaseline(t *testing.T) {
 	cfg.Driver = d
 
 	src, addr := startPeerAt(t, cfg)
+	epoch := chainEpoch(src)
 	// The peer connects and the runtime knows it: the segments of the chain
-	// are kept. The chain of a runtime that never had a peer starts over when
-	// the first peer connects: the peer joins the chain that is new.
-	stop, _ := startTestPeer(t, cfg, "peer-1", &peerSink{epoch: chainEpoch(src), limit: math.MaxUint64}, addr)
+	// are kept.
+	stop, _ := startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: epoch, limit: math.MaxUint64}, addr)
 	if !waitFor(t, func() bool {
 		acks, err := src.sp.PeerAcks()
 		return err == nil && len(acks) > 0
@@ -354,8 +360,9 @@ func TestThePeerThatComesBackAfterTheRotationNeedsANewBaseline(t *testing.T) {
 	abandon(t, src, d)
 
 	// The peer that comes back with the epoch of the old chain ends with the
-	// resync of the protocol.
-	_, errCh := startTestPeer(t, cfg, "peer-1", &peerSink{limit: math.MaxUint64}, addr)
+	// resync of the protocol: it holds a baseline that does not belong to the
+	// chain any more.
+	_, errCh := startTestPeer(t, cfg, "peer-1", &peerSink{epoch: epoch, limit: math.MaxUint64, baselineTaken: true}, addr)
 	select {
 	case err := <-errCh:
 		if !errors.Is(err, protocol.ErrResyncRequired) {
@@ -396,7 +403,7 @@ func TestTheRuntimeGivesTheChainUpWhenATransactionDoesNotFit(t *testing.T) {
 
 	src, addr := startPeerAt(t, cfg)
 	startTestPeer(t, cfg, "peer-1", &peerSink{epoch: chainEpoch(src), limit: math.MaxUint64}, addr)
-	if !waitFor(t, func() bool { return !src.Stats().Idle }) {
+	if !waitFor(t, func() bool { return src.Stats().Capturing }) {
 		t.Fatal("the peer did not start the capture")
 	}
 
@@ -439,8 +446,14 @@ func TestTheRuntimeGivesTheChainUpWhenATransactionDoesNotFit(t *testing.T) {
 			st.Driver.WALBytes, st.TxTooLargeBytes)
 	}
 
-	// The capture continues: the transaction is not written again and the
-	// chain that follows holds the increments that come after it.
+	// The chain has no baseline: the capture is closed.
+	if src.Stats().Capturing {
+		t.Error("the runtime captures without a baseline")
+	}
+
+	// The peer takes a new baseline: the transaction is not written again and
+	// the chain that follows holds the increments that come after it.
+	startBaselinePeer(t, cfg, "peer-2", &peerSink{epoch: src.Stats().Spool.Epoch, limit: math.MaxUint64}, addr)
 	insert(t, d, "later")
 	if !waitFor(t, func() bool { return src.Stats().CapturedSeq > 0 }) {
 		t.Errorf("the runtime captured %d transactions, want the ones that follow the transaction",
@@ -467,7 +480,7 @@ func TestTheBaselineOfTheChainThatWasGivenUpHoldsTheRowsOfThePrimary(t *testing.
 
 	src, addr := startPeerAt(t, cfg)
 	startTestPeer(t, cfg, "peer-1", &peerSink{epoch: chainEpoch(src), limit: math.MaxUint64}, addr)
-	if !waitFor(t, func() bool { return !src.Stats().Idle }) {
+	if !waitFor(t, func() bool { return src.Stats().Capturing }) {
 		t.Fatal("the peer did not start the capture")
 	}
 
@@ -532,5 +545,5 @@ func (s *snapshotSink) BeginSnapshot(ctx context.Context, meta protocol.Snapshot
 // CommitSnapshot finishes the installation of the snapshot.
 func (s *snapshotSink) CommitSnapshot(ctx context.Context) error {
 	s.done.Do(func() { close(s.committed) })
-	return nil
+	return s.peerSink.CommitSnapshot(ctx)
 }
