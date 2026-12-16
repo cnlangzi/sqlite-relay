@@ -1331,7 +1331,7 @@ func (r *relay) waitCatchUp() {
 	if !waitFor(catchUpTimeout, func() bool {
 		src := r.sourceStats()
 		bck := r.backupStats()
-		if src.Idle {
+		if !src.Capturing {
 			// The source waits for the backup: the capture did not start.
 			since = time.Time{}
 			return false

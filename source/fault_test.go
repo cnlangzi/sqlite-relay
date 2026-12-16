@@ -19,10 +19,10 @@ func TestTheChainIsRebuiltWhenTheLogLostItsTail(t *testing.T) {
 	cfg := chainConfig(t, dir)
 	d, path := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
-	insert(t, d, "a")
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
+	insert(t, d, "a")
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq >= 2 }) {
 		t.Fatalf("the runtime captured %d transactions, want 2", p.Stats().CapturedSeq)
 	}
@@ -73,10 +73,10 @@ func TestTheChainIsRebuiltWhenTheLogIsGone(t *testing.T) {
 	cfg := chainConfig(t, dir)
 	d, path := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
-	insert(t, d, "a")
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
+	insert(t, d, "a")
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq >= 2 }) {
 		t.Fatalf("the runtime captured %d transactions, want 2", p.Stats().CapturedSeq)
 	}
@@ -135,10 +135,10 @@ func TestTheChainIsRebuiltWhenTheLogIsCorrupt(t *testing.T) {
 	cfg := chainConfig(t, dir)
 	d, path := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
-	insert(t, d, "a")
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
+	insert(t, d, "a")
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq >= 2 }) {
 		t.Fatalf("the runtime captured %d transactions, want 2", p.Stats().CapturedSeq)
 	}
@@ -191,9 +191,9 @@ func TestTheRuntimeReportsAReadOnlyDirectory(t *testing.T) {
 	cfg := chainConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
 	insert(t, d, "a")
 	if !waitFor(t, func() bool { return len(segmentTxs(t, cfg.Spool.Root)) >= 2 }) {
 		t.Fatalf("the spool holds %d transactions, want 2", len(segmentTxs(t, cfg.Spool.Root)))
@@ -297,9 +297,9 @@ func TestTheChainCounterOfAnUnreadableSegment(t *testing.T) {
 	cfg := chainConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq >= 1 }) {
 		t.Fatalf("the runtime captured %d transactions, want 1", p.Stats().CapturedSeq)
 	}

@@ -2,6 +2,7 @@ package source
 
 import (
 	"context"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -131,10 +132,10 @@ func TestTheCloseMarksTheChainAsComplete(t *testing.T) {
 	cfg := chainConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
-	insert(t, d, "a")
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
+	insert(t, d, "a")
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq >= 2 }) {
 		t.Fatalf("the runtime captured %d transactions, want 2", p.Stats().CapturedSeq)
 	}
@@ -198,14 +199,16 @@ func TestTheMarkerThatCannotBeParsedCountsAsNoMarker(t *testing.T) {
 // mark a chain that misses the transactions it could not write.
 func TestTheCloseDoesNotMarkAChainThatIsFull(t *testing.T) {
 	dir := t.TempDir()
-	cfg := testConfig(t, dir)
+	// The collection of the segments does not run: the segments of the spool
+	// stay on the disk and the spool does not get the room again on its own.
+	cfg := chainConfig(t, dir)
 	// The spool holds a few transactions only.
 	cfg.Spool.MaxBytes = 64 << 10
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
 	for i := range 50 {
 		insert(t, d, string(rune('a'+i)))
 	}
@@ -232,10 +235,10 @@ func TestTheCloseDoesNotMarkAChainWhoseBarrierDidNotRun(t *testing.T) {
 	cfg.Spool.SyncInterval = time.Hour
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
-	insert(t, d, "a")
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
+	insert(t, d, "a")
 	if !waitFor(t, func() bool { return p.Stats().Driver.CaptureCursor.Frame > 0 }) {
 		t.Fatal("the runtime did not capture the transaction")
 	}
@@ -262,9 +265,9 @@ func TestTheCloseCapturesTheTransactionsThatFollowTheLastRound(t *testing.T) {
 	cfg := testConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
 	insert(t, d, "a")
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq >= 2 }) {
 		t.Fatalf("the runtime captured %d transactions, want 2", p.Stats().CapturedSeq)
@@ -309,10 +312,10 @@ func TestTheMarkerStaysWhenTheChainDoesNotMove(t *testing.T) {
 	cfg := chainConfig(t, dir)
 	d, path := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
-	insert(t, d, "a")
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
+	insert(t, d, "a")
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq >= 2 }) {
 		t.Fatalf("the runtime captured %d transactions, want 2", p.Stats().CapturedSeq)
 	}
@@ -354,10 +357,10 @@ func TestTheChainContinuesAcrossAGenerationChange(t *testing.T) {
 	cfg := chainConfig(t, dir)
 	d, path := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
-	insert(t, d, "a")
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
+	insert(t, d, "a")
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq >= 2 }) {
 		t.Fatalf("the runtime captured %d transactions, want 2", p.Stats().CapturedSeq)
 	}
@@ -404,10 +407,10 @@ func TestTheChainIsRebuiltWhenTheMarkerIsMissing(t *testing.T) {
 	cfg := chainConfig(t, dir)
 	d, path := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
-	insert(t, d, "a")
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
+	insert(t, d, "a")
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq >= 2 }) {
 		t.Fatalf("the runtime captured %d transactions, want 2", p.Stats().CapturedSeq)
 	}
@@ -425,7 +428,7 @@ func TestTheChainIsRebuiltWhenTheMarkerIsMissing(t *testing.T) {
 
 	d2 := reopenTestDriver(t, path)
 	cfg.Driver = d2
-	p2 := startPeer(t, cfg)
+	p2, addr := startPeerAt(t, cfg)
 	epoch := p2.Stats().Spool.Epoch
 
 	insert(t, d2, "b")
@@ -439,6 +442,8 @@ func TestTheChainIsRebuiltWhenTheMarkerIsMissing(t *testing.T) {
 	if st.Spool.Segments != 0 {
 		t.Errorf("the spool holds %d segments, want 0", st.Spool.Segments)
 	}
+	// The peer takes a new baseline: the capture continues.
+	startBaselinePeer(t, cfg, "peer-2", &peerSink{epoch: st.Spool.Epoch, limit: math.MaxUint64}, addr)
 	// The new chain starts over: the sequence numbers start over.
 	insert(t, d2, "c")
 	if !waitFor(t, func() bool { return p2.Stats().CapturedSeq >= 1 }) {
@@ -465,10 +470,10 @@ func TestTheChainIsRebuiltWhenTheMarkerIsStale(t *testing.T) {
 	cfg := chainConfig(t, dir)
 	d, path := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
-	insert(t, d, "a")
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
+	insert(t, d, "a")
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq >= 2 }) {
 		t.Fatalf("the runtime captured %d transactions, want 2", p.Stats().CapturedSeq)
 	}
@@ -524,10 +529,10 @@ func TestTheRuntimeRemovesTheMarkerOfAResetChain(t *testing.T) {
 	cfg := testConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
-	insert(t, d, "a")
 
 	p := startPeer(t, cfg)
+	createTable(t, d)
+	insert(t, d, "a")
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq >= 2 }) {
 		t.Fatalf("the runtime captured %d transactions, want 2", p.Stats().CapturedSeq)
 	}

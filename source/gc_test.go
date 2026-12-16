@@ -6,13 +6,13 @@ import (
 	"time"
 )
 
-// TestTheRuntimeCapturesNothingWhenNoPeerConnected checks that the runtime
-// captures nothing while no peer ever connected.
+// TestTheRuntimeCollectsNothingWhenNoPeerConnected checks that the runtime
+// collects nothing while no peer ever connected.
 //
 // The primary database is on its own: the runtime does not read the log, it
 // does not write the segments of the spool and it does not acknowledge the
 // capture.
-func TestTheRuntimeCapturesNothingWhenNoPeerConnected(t *testing.T) {
+func TestTheRuntimeCollectsNothingWhenNoPeerConnected(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
@@ -27,8 +27,8 @@ func TestTheRuntimeCapturesNothingWhenNoPeerConnected(t *testing.T) {
 	// The runtime waits for a peer: it captures nothing.
 	time.Sleep(200 * time.Millisecond)
 	st := p.Stats()
-	if !st.Idle {
-		t.Error("the runtime does not report that it is idle")
+	if st.Capturing {
+		t.Error("the runtime captures without a peer")
 	}
 	if st.CapturedSeq != 0 {
 		t.Errorf("the runtime captured %d transactions, want none", st.CapturedSeq)
@@ -53,16 +53,16 @@ func TestTheRuntimeKeepsTheSegmentsWhenAPeerConnected(t *testing.T) {
 	cfg.Spool.Retention = time.Hour
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
-	createTable(t, d)
-	insert(t, d, "a")
 
 	src, addr := startPeerAt(t, cfg)
 	epoch := chainEpoch(src)
 	// The peer applies nothing: it holds the segments of the spool.
-	startTestPeer(t, cfg, "peer-1", &peerSink{epoch: epoch}, addr)
+	startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: epoch}, addr)
 	if !waitFor(t, func() bool { return len(src.Stats().Peers) == 1 }) {
 		t.Fatalf("the peer did not connect: %+v", src.Stats().Peers)
 	}
+	createTable(t, d)
+	insert(t, d, "a")
 
 	if !waitFor(t, func() bool { return src.Stats().Spool.Segments > 0 }) {
 		t.Fatal("the spool holds no segment")

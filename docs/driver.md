@@ -308,7 +308,7 @@ the log: a log that grew past a limit is a big log and the business waits
 while it is written back. The result of the attempt is reported in
 `Stats.Reclaim`.
 
-### The idle driver
+### The capture of the driver
 
 A driver that nobody watches writes the frames of the WAL back on its own:
 the checkpoints do not wait for the acknowledgement of the consumer, they do
@@ -316,12 +316,16 @@ not take a read mark and the reclaim does not run. The WAL of a primary
 database that no peer consumes behaves like the WAL of a plain SQLite
 database.
 
-`SetIdle` tells the driver that no consumer acknowledges the capture.
-`SetIdle(false)` puts the acknowledgement back in front of the checkpoints
-and arms the capture cursor: the next scan starts at the beginning of the
-current generation of the log. The frames that the log held while the driver
-was idle are not captured: a consumer takes a snapshot of the database for its
-baseline.
+`StopCapture` closes the capture. The driver forgets its capture cursor, the
+scan hands out no increments and the checkpoints do not wait for the
+acknowledgement of the consumer. A reset of the log is absorbed silently.
+
+`StartCapture` opens the capture. The acknowledged position is forgotten: the
+chain has to be acknowledged again before the frames of the log are written
+back into the database file. The capture cursor stays where it is: the
+boundary of the baseline that established the chain is not given up.
+
+`Capturing` reports whether the driver captures.
 
 ### The limit of the WAL
 

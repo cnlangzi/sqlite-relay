@@ -60,12 +60,6 @@ func (p *Peer) gcLoop(ctx context.Context) {
 // should. The peer finds the gap when it comes back and it takes a new
 // snapshot.
 func (p *Peer) collect(ctx context.Context) error {
-	// The activation of the capture holds the lock: the collection may not
-	// take the chain of the segments away while the runtime starts it.
-	p.activateMu.Lock()
-	defer p.activateMu.Unlock()
-
-	p.checkBaseline()
 	if err := p.storeAcks(ctx); err != nil {
 		return err
 	}
@@ -119,7 +113,7 @@ func (p *Peer) collect(ctx context.Context) error {
 // of the spool are of no use to anyone.
 //
 // A full peer does not consume the chain: it is not a peer that holds the
-// chain back and the runtime stays idle for it.
+// chain back.
 //
 // A peer that is on the line but that did not finish its handshake is not
 // known yet: the collection may take the segments it is about to ask for. It
@@ -128,8 +122,9 @@ func (p *Peer) neverHadPeer(acks []spool.PeerAck) bool {
 	if len(acks) > 0 {
 		return false
 	}
-	if !p.isIdle() {
-		// The runtime had a peer: the chain of the segments belongs to it.
+	if p.drv.Capturing() {
+		// The runtime captures: the chain of the segments belongs to the
+		// peers that take a baseline.
 		return false
 	}
 	for _, ack := range p.proto.PeerAcks() {
@@ -160,26 +155,6 @@ func (p *Peer) collectFreely(ctx context.Context) error {
 	return err
 }
 
-// checkBaseline clears the demand for a new baseline when the peers applied
-// the increments of the chain of the spool.
-//
-// The chain of the spool was reset: the peers have to take a new snapshot.
-// The demand is over when they apply the increments that follow the new
-// baseline.
-func (p *Peer) checkBaseline() {
-	seq := p.proto.AppliedSeq()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if seq == p.appliedSeen {
-		return
-	}
-	p.appliedSeen = seq
-	if seq > 0 {
-		p.snapshotRequired = false
-		p.snapshotReason = ""
-	}
-}
-
 // storeAcks writes the acknowledgements of the peers into the spool.
 //
 // The acknowledgement of a peer is written after the peer applied and
@@ -190,8 +165,8 @@ func (p *Peer) checkBaseline() {
 // segments of the new one and it may not be used to collect them.
 //
 // The acknowledgement of a full peer is not written either: the peer does
-// not consume the chain and a runtime that only had full peers stays idle
-// when it starts again.
+// not consume the chain and a runtime that only had full peers does not
+// capture when it starts again.
 func (p *Peer) storeAcks(ctx context.Context) error {
 	epoch := p.sp.Epoch()
 	for _, ack := range p.proto.PeerAcks() {

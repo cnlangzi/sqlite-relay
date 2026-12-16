@@ -63,9 +63,9 @@ func (p *readPin) release() {
 // released once the captured increments have been acknowledged up to its
 // mark, so the backfill stays behind the acknowledged position.
 //
-// A driver that is idle does not wait for anybody: nobody acknowledges the
-// capture while the driver is idle and the frames of the log have to go back
-// into the database file.
+// A driver that does not capture does not wait for anybody: nobody
+// acknowledges the capture while it is closed and the frames of the log have
+// to go back into the database file.
 func (d *Driver) runCheckpoint(ctx context.Context) (CheckpointStats, error) {
 	d.ckptMu.Lock()
 	defer d.ckptMu.Unlock()
@@ -73,7 +73,7 @@ func (d *Driver) runCheckpoint(ctx context.Context) (CheckpointStats, error) {
 		return d.checkpointStats(), nil
 	}
 
-	if d.idleMode() {
+	if !d.Capturing() {
 		d.releasePin()
 		st, err := d.checkpoint(ctx, "PASSIVE")
 		d.setCheckpointStats(st)

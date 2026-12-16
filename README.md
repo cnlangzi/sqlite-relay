@@ -423,7 +423,7 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `source.Peer.Stats().Peers` (`source.PeerStat`) | `UnackedAge` | the age of the oldest of those segments |
 | `source.Peer.Stats()` | `Pending` | the work the spool holds: the segments that are not published yet, the bytes of the closed segments, the bytes of the segment that is open, the age of the oldest one and whether the spool should sync |
 | `source.Peer.Stats()` | `SpoolFull` | the spool reached its limit and the capture stands still |
-| `source.Peer.Stats()` | `Idle` | the runtime never had a peer and it captures nothing |
+| `source.Peer.Stats()` | `Capturing` | the runtime captures the increments of the primary database |
 | `source.Peer.Stats()` | `SnapshotRequired` | the chain is broken and the peers need a new baseline |
 | `source.Peer.Stats()` | `SnapshotReason` | why the chain is broken |
 | `source.Peer.Stats()` | `Abandons` | the chains the runtime gave up |

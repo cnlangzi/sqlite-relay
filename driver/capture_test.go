@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -30,16 +31,15 @@ func waitForLogBytes(t *testing.T, d *Driver, limit int64) int64 {
 	return size
 }
 
-// TestTheDriverReclaimsTheLogOnItsOwnWhileItIsIdle checks that the driver
-// writes the frames of the log back while no consumer acknowledges the
-// capture.
+// TestTheDriverReclaimsTheLogOnItsOwnWhileItDoesNotCapture checks that the
+// driver writes the frames of the log back while it does not capture.
 //
 // The log of a primary database that nobody watches has to stay as small as
 // the log of a plain SQLite database.
-func TestTheDriverReclaimsTheLogOnItsOwnWhileItIsIdle(t *testing.T) {
+func TestTheDriverReclaimsTheLogOnItsOwnWhileItDoesNotCapture(t *testing.T) {
 	d, db, path := newTestDriver(t, WithScanInterval(20*time.Millisecond))
 	createTable(t, db)
-	d.SetIdle(true)
+	d.StopCapture()
 
 	for range 50 {
 		insert(t, db, "a")
@@ -59,12 +59,12 @@ func TestTheDriverReclaimsTheLogOnItsOwnWhileItIsIdle(t *testing.T) {
 	}
 }
 
-// TestTheDriverCapturesNothingWhileItIsIdle checks that the driver hands out
-// no increments while no consumer acknowledges the capture.
-func TestTheDriverCapturesNothingWhileItIsIdle(t *testing.T) {
+// TestTheDriverCapturesNothingWhileItDoesNotCapture checks that the driver
+// hands out no increments while it does not capture.
+func TestTheDriverCapturesNothingWhileItDoesNotCapture(t *testing.T) {
 	d, db, _ := newTestDriver(t, WithScanInterval(20*time.Millisecond))
 	createTable(t, db)
-	d.SetIdle(true)
+	d.StopCapture()
 
 	insert(t, db, "a")
 	insert(t, db, "b")
@@ -74,19 +74,19 @@ func TestTheDriverCapturesNothingWhileItIsIdle(t *testing.T) {
 		t.Fatalf("Scan: %v", err)
 	}
 	if len(batch.Changes) != 0 {
-		t.Fatalf("the driver captured %d changes while it was idle, want none", len(batch.Changes))
+		t.Fatalf("the driver captured %d changes while it did not capture, want none", len(batch.Changes))
 	}
 }
 
-// TestTheDriverDoesNotReportALostSnapshotWhileItIsIdle checks that the
-// reset of the log does not trouble a driver that captures nothing.
+// TestTheDriverDoesNotReportALostSnapshotWhileItDoesNotCapture checks that
+// the reset of the log does not trouble a driver that captures nothing.
 //
 // The driver did not capture the frames of the log: it does not have to
 // report that they are gone.
-func TestTheDriverDoesNotReportALostSnapshotWhileItIsIdle(t *testing.T) {
+func TestTheDriverDoesNotReportALostSnapshotWhileItDoesNotCapture(t *testing.T) {
 	d, db, _ := newTestDriver(t, WithScanInterval(20*time.Millisecond))
 	createTable(t, db)
-	d.SetIdle(true)
+	d.StopCapture()
 
 	insert(t, db, "a")
 	// The frames of the log go back into the database file.
@@ -105,22 +105,80 @@ func TestTheDriverDoesNotReportALostSnapshotWhileItIsIdle(t *testing.T) {
 	}
 }
 
-// TestTheDriverCapturesTheLogAfterItLeavesTheIdleMode checks that the driver
-// hands out the increments of the log once a consumer acknowledges the
-// capture again.
-func TestTheDriverCapturesTheLogAfterItLeavesTheIdleMode(t *testing.T) {
+// TestTheDriverCapturesTheLogAfterTheCaptureStarts checks that the driver
+// hands out the increments of the log once it captures again.
+func TestTheDriverCapturesTheLogAfterTheCaptureStarts(t *testing.T) {
 	d, db, _ := newTestDriver(t, WithScanInterval(20*time.Millisecond))
 	createTable(t, db)
-	d.SetIdle(true)
+	d.StopCapture()
 
 	insert(t, db, "a")
 	insert(t, db, "b")
 
-	d.SetIdle(false)
+	d.StartCapture()
 	changes := scanAll(t, d)
 	if len(changes) != 3 {
 		// The CREATE TABLE is a transaction of its own.
 		t.Fatalf("the driver captured %d changes, want 3", len(changes))
+	}
+}
+
+// TestTheDriverForgetsTheCursorWhenTheCaptureStops checks that the capture
+// cursor and the acknowledged position are gone when the capture stops.
+//
+// The frames of the log are of no use to anybody until a baseline establishes
+// a new boundary.
+func TestTheDriverForgetsTheCursorWhenTheCaptureStops(t *testing.T) {
+	d, db, _ := newTestDriver(t, WithScanInterval(20*time.Millisecond))
+	createTable(t, db)
+	insert(t, db, "a")
+	scanAll(t, d)
+	if err := d.CaptureAck(context.Background(), d.Stats().CaptureCursor); err != nil {
+		t.Fatalf("CaptureAck: %v", err)
+	}
+
+	d.StopCapture()
+
+	st := d.Stats()
+	if st.CaptureCursor != (Position{}) {
+		t.Errorf("the cursor is at %v, want the zero position", st.CaptureCursor)
+	}
+	if st.AckPosition != (Position{}) {
+		t.Errorf("the acknowledged position is %v, want the zero position", st.AckPosition)
+	}
+	if d.Capturing() {
+		t.Error("the driver captures after the capture stopped")
+	}
+}
+
+// TestTheDriverKeepsTheCursorOfTheBaseline checks that the capture continues
+// where the baseline of the chain ended.
+//
+// The boundary of the baseline is the anchor of the chain: it may not be
+// given up when the capture starts.
+func TestTheDriverKeepsTheCursorOfTheBaseline(t *testing.T) {
+	d, db, _ := newTestDriver(t, WithScanInterval(20*time.Millisecond))
+	createTable(t, db)
+	insert(t, db, "a")
+	d.StopCapture()
+
+	// The baseline moves the cursor to the boundary of the snapshot.
+	path := filepath.Join(t.TempDir(), "baseline.db")
+	if _, err := d.Snapshot(context.Background(), path); err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	cursor := d.Stats().CaptureCursor
+	if cursor.Frame == 0 {
+		t.Fatalf("the cursor is at the frame %d, want the boundary of the baseline", cursor.Frame)
+	}
+
+	d.StartCapture()
+
+	if got := d.Stats().CaptureCursor; got != cursor {
+		t.Errorf("the cursor is at %v, want %v", got, cursor)
+	}
+	if !d.Capturing() {
+		t.Error("the driver does not capture after the capture started")
 	}
 }
 

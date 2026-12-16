@@ -610,3 +610,164 @@ func TestTheFileOfTheSnapshotIsRemovedWhenItIsClosed(t *testing.T) {
 		t.Error("the file of the snapshot was not removed")
 	}
 }
+
+// TestTheReadersOfTheChainShareTheBaseline checks that the peers that ask
+// for a baseline share the file of it.
+//
+// The chain of the spool holds one baseline: the file of it is written once
+// and it is removed when the last reader of it is closed.
+func TestTheReadersOfTheChainShareTheBaseline(t *testing.T) {
+	d, _ := newTestDriver(t)
+	sp := newTestSpool(t, t.TempDir())
+	createTable(t, d)
+	insert(t, d, "first")
+
+	dir := t.TempDir()
+	p, err := New(Config{Dir: dir, DatabaseID: "app.db", StreamID: 1}, d, sp, &idleCapture{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	first, r1, err := p.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	second, r2, err := p.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if first != second {
+		t.Errorf("the second reader got the manifest %+v, want %+v", second, first)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Errorf("the directory holds %d files, want the file of the baseline", len(entries))
+	}
+
+	// The first reader is done: the file stays for the second one.
+	if err := r1.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Errorf("the directory holds %d files, want the file of the baseline", len(entries))
+	}
+
+	// The last reader is done: the file is gone.
+	if err := r2.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Errorf("the directory holds %d files, want none", len(entries))
+	}
+}
+
+// TestTheSnapshotOfAMissingFileIsAnError checks that the producer reports
+// the file of a baseline that is gone instead of failing.
+//
+// The file of the baseline may be removed while the chain holds it: the
+// producer has to report the failure.
+func TestTheSnapshotOfAMissingFileIsAnError(t *testing.T) {
+	d, _ := newTestDriver(t)
+	sp := newTestSpool(t, t.TempDir())
+	createTable(t, d)
+
+	dir := t.TempDir()
+	p, err := New(Config{Dir: dir, DatabaseID: "app.db", StreamID: 1}, d, sp, &idleCapture{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, r, err := p.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	defer r.Close()
+
+	// The file of the baseline is gone: the producer cannot open it.
+	if err := os.Remove(theSnapshotFile(t, dir)); err != nil {
+		t.Fatalf("remove the file of the baseline: %v", err)
+	}
+	if _, _, err := p.Snapshot(context.Background()); err == nil {
+		t.Fatal("the producer opened a file that is gone")
+	}
+}
+
+// TestTheReaderOfTheOldBaselineDoesNotRemoveTheNewOne checks that the reader
+// of a baseline that is gone does not remove the baseline of the chain.
+//
+// The chain was reset while the peer read the old baseline: the reader of the
+// old baseline gives it back when it is done.
+func TestTheReaderOfTheOldBaselineDoesNotRemoveTheNewOne(t *testing.T) {
+	d, _ := newTestDriver(t)
+	sp := newTestSpool(t, t.TempDir())
+	createTable(t, d)
+
+	dir := t.TempDir()
+	p, err := New(Config{Dir: dir, DatabaseID: "app.db", StreamID: 1}, d, sp, &idleCapture{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, old, err := p.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	defer old.Close()
+
+	// The chain is reset: the baseline of the old chain is of no use.
+	if err := sp.Reset(context.Background()); err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	_, r, err := p.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	defer r.Close()
+
+	// The reader of the old baseline is done: the baseline of the chain
+	// stays.
+	if err := old.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read the directory: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Errorf("the directory holds %d files, want the file of the baseline", len(entries))
+	}
+}
+
+// TestTheBaselineOfTheChainThatIsGoneIsDiscarded checks that the producer
+// does not hand out the baseline of a chain that was reset.
+//
+// The baseline belongs to the chain it was produced in: the peers that ask
+// for one need the state of the database of the chain that is there now.
+func TestTheBaselineOfTheChainThatIsGoneIsDiscarded(t *testing.T) {
+	d, _ := newTestDriver(t)
+	sp := newTestSpool(t, t.TempDir())
+	createTable(t, d)
+	insert(t, d, "first")
+
+	dir := t.TempDir()
+	p, err := New(Config{Dir: dir, DatabaseID: "app.db", StreamID: 1}, d, sp, &idleCapture{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, r, err := p.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	defer r.Close()
+
+	// The chain is reset: the epoch is raised and the baseline of the old
+	// chain is of no use any more.
+	if err := sp.Reset(context.Background()); err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	meta, r2, err := p.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	defer r2.Close()
+	if meta.Epoch != sp.Epoch() {
+		t.Errorf("the baseline names the epoch %d, want the epoch %d of the chain", meta.Epoch, sp.Epoch())
+	}
+}
