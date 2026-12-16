@@ -173,6 +173,9 @@ func (c Config) validate() error {
 	if c.DatabaseID == "" {
 		return errors.New("protocol: the database ID is empty")
 	}
+	if c.Mode != ModeIncremental && c.Mode != ModeFull {
+		return fmt.Errorf("protocol: the mode %d is not a mode of the protocol", uint8(c.Mode))
+	}
 	if c.MaxBatchBytes > c.MaxFrameBytes {
 		return fmt.Errorf("protocol: the batch holds %d bytes, the frame holds %d bytes", c.MaxBatchBytes, c.MaxFrameBytes)
 	}

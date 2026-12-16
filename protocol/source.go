@@ -537,6 +537,10 @@ func (sess *sourceSession) handshake(ctx context.Context) error {
 		sess.sendError(CodeAuth, "the token does not match")
 		return errors.New("protocol: the token does not match")
 	}
+	if hello.Mode != ModeIncremental && hello.Mode != ModeFull {
+		sess.sendError(CodeProtocol, "the mode of the peer is not a mode of the protocol")
+		return fmt.Errorf("protocol: the mode %d is not a mode of the protocol", uint8(hello.Mode))
+	}
 	if !validPeerID(hello.PeerID) {
 		sess.sendError(CodeIdentity, "the name of the peer is not a valid name")
 		return fmt.Errorf("protocol: the name of the peer %q is not a valid name", hello.PeerID)

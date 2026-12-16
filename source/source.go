@@ -505,7 +505,7 @@ func (p *Peer) peerStats() []PeerStat {
 	for _, a := range p.proto.PeerAcks() {
 		st, ok := states[a.ID]
 		if !ok {
-			st = &PeerStat{ID: a.ID, Mode: protocol.ModeIncremental.String()}
+			st = &PeerStat{ID: a.ID}
 			states[a.ID] = st
 		}
 		st.Mode = a.Mode.String()

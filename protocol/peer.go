@@ -103,7 +103,15 @@ func (b *Peer) Run(ctx context.Context, addr string) error {
 			return err
 		}
 		started := time.Now()
-		handshaked, err := b.runSession(ctx, addr)
+		handshaked := false
+		var err error
+		if b.cfg.Mode == ModeFull && !b.needsSnapshot() {
+			// The full mode has nothing to fetch: the peer waits for its
+			// sink and it does not open a connection.
+			err = errNoCopyNeeded
+		} else {
+			handshaked, err = b.runSession(ctx, addr)
+		}
 		switch {
 		case errors.Is(err, errSnapshotInstalled):
 			// The copy is installed: the peer waits for the next one and
@@ -115,8 +123,8 @@ func (b *Peer) Run(ctx context.Context, addr string) error {
 			}
 			continue
 		case errors.Is(err, errNoCopyNeeded):
-			// The full mode has nothing to fetch right now: the peer comes
-			// back later.
+			// The full mode has nothing to fetch: the peer waits for its
+			// sink and comes back later.
 			err = nil
 		case errors.Is(err, ErrResyncRequired):
 			if b.cfg.Mode != ModeFull {
@@ -129,9 +137,7 @@ func (b *Peer) Run(ctx context.Context, addr string) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		b.mu.Lock()
-		b.lastErr = err
-		b.mu.Unlock()
+		b.setLastError(err)
 		// A connection that lived longer than a heartbeat worked, the
 		// delay starts over. A connection that breaks right away keeps
 		// the delay growing.
@@ -488,8 +494,8 @@ func (sess *peerSession) handshake(ctx context.Context) error {
 	sess.b.sess = sess
 	sess.b.mu.Unlock()
 	if sess.b.cfg.Mode == ModeFull && !sess.b.needsSnapshot() {
-		// The full mode has nothing to fetch right now: the session ends
-		// and the peer comes back later.
+		// The sink stopped wanting a copy while the connection was opened:
+		// the session ends and the peer comes back later.
 		return errNoCopyNeeded
 	}
 	return sess.conn.writeMessage(FlowControl{MaxUnackedBytes: uint64(sess.b.cfg.MaxUnackedBytes)})

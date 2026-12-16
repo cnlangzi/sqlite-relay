@@ -62,6 +62,44 @@ func TestTheModeIsCoveredByTheCodeOfTheHello(t *testing.T) {
 	}
 }
 
+// TestTheSourceRefusesAModeItDoesNotSpeak checks that a peer that claims a
+// mode of its own is not served.
+func TestTheSourceRefusesAModeItDoesNotSpeak(t *testing.T) {
+	cfg := testConfig(t)
+	src := &fakeSource{}
+	addr, _, _ := startSource(t, cfg, src)
+
+	cl := dialClient(t, addr)
+	hello := testHello(t, cfg, testToken)
+	hello.Mode = Mode(7)
+	cl.write(signHello(hello, testToken))
+
+	typ, payload, err := cl.read()
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if typ != MsgError {
+		t.Fatalf("the first message is %s, want ERROR", typ)
+	}
+	m, err := decodeError(payload)
+	if err != nil {
+		t.Fatalf("decodeError: %v", err)
+	}
+	if m.Code != CodeProtocol {
+		t.Errorf("the code is %s, want %s", m.Code, CodeProtocol)
+	}
+}
+
+// TestThePeerRefusesAModeItDoesNotSpeak checks that a peer of a mode of its
+// own does not start.
+func TestThePeerRefusesAModeItDoesNotSpeak(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Mode = Mode(7)
+	if _, err := NewPeer(cfg, &fakeSink{}); err == nil {
+		t.Fatal("the peer of an unknown mode was accepted")
+	}
+}
+
 // TestTheFullPeerDoesNotHoldTheChainBack checks that the acknowledgements
 // of the full peers do not count when the source looks at the chain.
 func TestTheFullPeerDoesNotHoldTheChainBack(t *testing.T) {
@@ -149,6 +187,26 @@ func TestTheSourceTellsItsOwnerTheModeOfThePeer(t *testing.T) {
 	}
 	if modes[0] != ModeFull {
 		t.Errorf("the callback got the mode %s, want %s", modes[0], ModeFull)
+	}
+}
+
+// TestTheFullPeerLeavesTheSourceAloneWhenItHasNothingToFetch checks that a
+// full peer whose sink wants no copy does not open a connection.
+//
+// A peer that is paused waits for its sink: the source does not see it and
+// its statistics do not move.
+func TestTheFullPeerLeavesTheSourceAloneWhenItHasNothingToFetch(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Mode = ModeFull
+	cfg.BackoffMin = 20 * time.Millisecond
+	src := &fakeSource{}
+	addr, source, _ := startSource(t, cfg, src)
+
+	// The sink of the peer wants no copy.
+	startPeer(t, cfg, &fakeSink{}, addr)
+	time.Sleep(300 * time.Millisecond)
+	if got := source.Sessions(); got != 0 {
+		t.Errorf("the source accepted %d sessions, want none", got)
 	}
 }
 

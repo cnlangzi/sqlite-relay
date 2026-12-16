@@ -54,11 +54,6 @@ func (a *applier) CommitSnapshot(ctx context.Context) error {
 		a.idle = nil
 	}
 
-	// The handle of the file that the snapshot replaces is closed before the
-	// new one is opened: the backup holds one handle at a time.
-	if err := a.closeFile(); err != nil {
-		return err
-	}
 	f, err := os.OpenFile(a.dbPath, os.O_RDWR, 0o644)
 	if err != nil {
 		return fmt.Errorf("backup: open the backup database: %w", err)
