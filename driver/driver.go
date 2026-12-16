@@ -278,8 +278,9 @@ type Driver struct {
 	walHighWater  int64
 	lastReclaim   time.Time
 	commitFrames  uint64
-	// idle reports that no consumer acknowledges the capture.
-	idle bool
+	// capturing reports that the driver hands out the increments of the
+	// log to a consumer.
+	capturing bool
 	// nextForce is the time the next forced reclaim may run. It is set
 	// when a forced reclaim did not bring the log below its limit.
 	nextForce time.Time
@@ -344,9 +345,10 @@ func Open(ctx context.Context, opts ...Option) (*Driver, error) {
 		return nil, errors.New("driver: the DSN is empty")
 	}
 	d := &Driver{
-		cfg:    cfg,
-		events: make(chan Notification, cfg.EventBuffer),
-		conns:  conn.NewRegistry(),
+		cfg:       cfg,
+		events:    make(chan Notification, cfg.EventBuffer),
+		conns:     conn.NewRegistry(),
+		capturing: true,
 	}
 	d.quiescer = cfg.Quiescer
 	d.gate = cfg.Quiescer
@@ -432,13 +434,13 @@ func (d *Driver) Events() <-chan Notification {
 // The scan advances the capture cursor of the driver. Every change of the
 // batch is a whole transaction.
 //
-// A driver that is idle captures nothing: the frames of the log are of no use
-// to anybody until a consumer acknowledges the capture.
+// A driver that does not capture hands out nothing: the frames of the log
+// are of no use to anybody until a baseline establishes a new boundary.
 func (d *Driver) Scan(ctx context.Context) (Batch, error) {
 	if err := d.fatal(); err != nil {
 		return Batch{}, err
 	}
-	if d.idleMode() {
+	if !d.Capturing() {
 		return Batch{}, nil
 	}
 	return d.capture(ctx)
@@ -503,64 +505,54 @@ func (d *Driver) CaptureAck(_ context.Context, pos Position) error {
 	return nil
 }
 
-// SetIdle tells the driver that no consumer acknowledges the capture.
+// StartCapture opens the capture.
 //
-// While the driver is idle it reclaims the write-ahead log on its own: the
-// checkpoints do not wait for the acknowledgement, the reclaim does not wait
-// for it and the capture cursor is not armed. SetIdle(false) puts the
-// acknowledgement back in front of the checkpoints and arms the cursor: the
-// next scan starts at the beginning of the current generation of the log.
+// The capture cursor stays where it is: the boundary of the baseline that
+// established the chain is not given up. The acknowledged position is
+// forgotten: the chain has to be acknowledged again before the frames of the
+// log are written back into the database file.
 //
-// The frames that the log holds while the driver is idle are not captured.
-// A peer that asks for a baseline gets a snapshot of the database, the chain
-// starts over at that baseline.
-func (d *Driver) SetIdle(idle bool) {
-	// The header of the log is read before the lock: the lock is taken by
-	// every tick and by every scan.
-	var hdr wal.Header
-	var err error
-	if !idle {
-		hdr, err = wal.ReadHeader(d.walPath)
-		if err != nil {
-			// The log does not exist yet: the cursor stays unset and the
-			// first scan takes the generation it sees.
-			hdr = wal.Header{}
-		}
-	}
-
+// A driver that captures already does nothing: the acknowledgement of the
+// capture is not given up.
+func (d *Driver) StartCapture() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.idle == idle {
+	if d.capturing {
 		return
 	}
-	d.idle = idle
-	// The cursor of the capture does not exist while the driver is idle:
-	// the frames of the log are not captured and a reset of the log is
-	// absorbed silently.
+	d.capturing = true
+	d.clearAck()
+}
+
+// StopCapture closes the capture.
+//
+// The capture cursor is forgotten: the frames of the log are of no use to
+// anybody until a baseline establishes a new boundary. The scan hands out no
+// increments, the checkpoints do not wait for an acknowledgement and the
+// driver writes the frames of the log back into the database file on its own.
+// A reset of the log is absorbed silently.
+//
+// A driver that does not capture already does nothing.
+func (d *Driver) StopCapture() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.capturing {
+		return
+	}
+	d.capturing = false
 	d.cursor = Position{}
 	d.cursorSet = false
 	d.walBoundary = 0
 	d.startFrames = 0
 	d.commitFrames = 0
 	d.clearAck()
-	if idle {
-		return
-	}
-	// The capture starts at the beginning of the current generation of the
-	// log. A log that does not exist yet has no generation: the cursor
-	// stays unset and the first scan takes the generation it sees.
-	if hdr.Salt1 == 0 && hdr.Salt2 == 0 {
-		return
-	}
-	d.cursor = Position{Salt1: hdr.Salt1, Salt2: hdr.Salt2, WALOffset: walOffset(0, d.pageSize)}
-	d.cursorSet = true
 }
 
-// idleMode reports whether the driver is idle.
-func (d *Driver) idleMode() bool {
+// Capturing reports whether the driver hands out the increments of the log.
+func (d *Driver) Capturing() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.idle
+	return d.capturing
 }
 
 // Checkpoint runs a passive checkpoint of the primary database.
@@ -1158,7 +1150,7 @@ func (d *Driver) tick() {
 	}
 	if log, _, err := d.walFrames(ctx); err == nil && log >= 0 {
 		d.noteBoundary(log)
-		if !d.idleMode() && uint64(log) > d.cursorPosition().Frame {
+		if d.Capturing() && uint64(log) > d.cursorPosition().Frame {
 			d.notify(Notification{DBName: "main", Frames: log})
 		}
 	}
@@ -1171,10 +1163,10 @@ func (d *Driver) tick() {
 // maybeReclaim gives the WAL space back when it grew too much.
 //
 // The reclaim waits for the capture position to be acknowledged. A driver
-// that is idle does not reclaim: nobody acknowledges the capture and the
-// checkpoint of the idle mode writes the frames back on its own.
+// that does not capture does not reclaim: nobody acknowledges the capture and
+// the checkpoint writes the frames back on its own.
 func (d *Driver) maybeReclaim(ctx context.Context) {
-	if d.idleMode() {
+	if !d.Capturing() {
 		return
 	}
 	info, err := os.Stat(d.walPath)
