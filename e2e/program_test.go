@@ -93,7 +93,8 @@ var builtProgram = sync.OnceValues(buildProgram)
 //
 // The program is the deployment form of the cold backup: it reads its
 // settings from the command line and it writes its status into its file.
-func (r *relay) startBackupProgram(peerID string) *child {
+// The flags of the role are appended to the ones of the deployment.
+func (r *relay) startBackupProgram(peerID string, flags ...string) *child {
 	r.t.Helper()
 	if r.remote == "" {
 		r.t.Fatal("the backup program needs the address of the primary")
@@ -102,14 +103,16 @@ func (r *relay) startBackupProgram(peerID string) *child {
 	if err != nil {
 		r.t.Fatalf("build the program of the relay: %v", err)
 	}
-	c := r.spawnProgram(bin, backupProgram,
+	args := []string{
+		backupProgram,
 		"-root", filepath.Join(r.dir, backupRoot),
 		"-token", filepath.Join(r.dir, tokenName),
 		"-database", databaseID,
 		"-stream", strconv.Itoa(streamID),
 		"-peer-id", peerID,
 		"-addr", r.remote,
-	)
+	}
+	c := r.spawnProgram(bin, append(args, flags...)...)
 	r.coldBackup = c
 	return c
 }

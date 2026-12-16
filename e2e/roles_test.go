@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cnlangzi/sqlite-relay/backup"
 	"github.com/cnlangzi/sqlite-relay/slave"
 )
 
@@ -38,6 +39,9 @@ func TestTheColdBackupProgramHoldsTheDataOfThePrimary(t *testing.T) {
 	if st.State != "syncing" {
 		t.Errorf("the backup program is in the state %q, want %q", st.State, "syncing")
 	}
+	if st.Mode != "incremental" {
+		t.Errorf("the mode of the backup program is %q, want %q", st.Mode, "incremental")
+	}
 
 	// The business reads the database of the backup while the backup is
 	// paused.
@@ -47,6 +51,37 @@ func TestTheColdBackupProgramHoldsTheDataOfThePrimary(t *testing.T) {
 	// The backup continues after the resume.
 	r.resumeBackupProgram()
 	r.waitProgramCatchUp(func() uint64 { return r.backupStatus().AppliedSeq })
+}
+
+// TestTheColdBackupProgramTakesFullCopies checks that the cold backup
+// program takes full copies of the primary database when it is asked to.
+//
+// The program asks for the copies with the flag of the full mode: it does
+// not consume the increments of the chain and the source captures nothing
+// for it.
+func TestTheColdBackupProgramTakesFullCopies(t *testing.T) {
+	r := newRelay(t)
+	r.startPrimary()
+	r.createSchema()
+	r.insert(200)
+
+	r.startBackupProgram(backupPeerID, "-full")
+
+	// The status of the program holds the mode of the backup.
+	if !r.waitBackupStatus(func(st backup.Stats) bool { return st.Mode == "full" }) {
+		t.Fatalf("the backup program is not in the full mode: %+v", r.backupStatus())
+	}
+	// The copy of the primary database is installed.
+	if !r.waitBackupStatus(func(st backup.Stats) bool { return st.Snapshots > 0 }) {
+		t.Fatalf("the backup program did not take a copy of the primary database: %+v", r.backupStatus())
+	}
+	r.compare()
+
+	// The source captures nothing for a peer that takes full copies: it
+	// does not capture.
+	if st := r.sourceStats(); st.Capturing {
+		t.Errorf("the primary side captures for a peer that takes full copies: %+v", st)
+	}
 }
 
 // TestTheReplicaProgramHoldsTheDataOfThePrimary checks that the replica

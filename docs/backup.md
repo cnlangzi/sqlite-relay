@@ -35,14 +35,16 @@ sqlite-relay backup -root /var/lib/relay/backups -token /etc/relay/token \
 | `-peer-id` | the name of the peer: the source tells the peers of a deployment apart by it |
 | `-addr` | the address of the source, `host:port` |
 | `-verify` | check the integrity of the backup database before a snapshot is installed, off by default |
+| `-full` | take a full copy of the primary database instead of the increments of the chain, off by default |
+| `-full-interval` | the time between two full copies of the database, a duration like `6h`, 24h by default |
 
 The program writes its status into `<root>/<database>/status.json` and its
 log into the standard error. The status is the JSON of the statistics of the
 backup: it holds the sequence number the backup applied, the age of its last
-acknowledgement and the state of the backup, `syncing` or `paused`. The
-durations in it are nanoseconds. It is a live snapshot of the running
-program, it is rewritten every second and it does not have to survive a
-crash.
+acknowledgement, the mode of the backup, `incremental` or `full`, and the
+state of the backup, `syncing` or `paused`. The durations in it are
+nanoseconds. It is a live snapshot of the running program, it is rewritten
+every second and it does not have to survive a crash.
 
 The signals of the program:
 
@@ -102,13 +104,18 @@ peers:
 | `peer-id` | the name of the peer: the source tells the peers of a deployment apart by it |
 | `addr` | the address of the source, `host:port` |
 | `verify` | check the integrity of the backup database before a snapshot is installed, off by default |
+| `full` | take a full copy of the primary database instead of the increments of the chain; it belongs to the cold backup alone and a replica may not hold it |
+| `full-interval` | the time between two full copies of the database, a duration like `6h`, 24h by default; it belongs to the cold backup alone and a replica may not hold it |
 | `checkpoint-bytes` | the size the log of the replica may grow to; it belongs to the replica alone and a cold backup may not hold it |
 
 The keys of an entry are the flags of the program without their leading dash.
 An entry that holds a key the program does not know ends the program: a key
 that is spelled wrong would fall back to a default and the peer would not
-reach the source. The file holds one list of peers: a file with a second
-document ends the program, the peers of that document would never run.
+reach the source. A key that belongs to the other role ends the program as
+well: `checkpoint-bytes` belongs to the replica and `full` and
+`full-interval` belong to the cold backup. The file holds one list of peers:
+a file with a second document ends the program, the peers of that document
+would never run.
 
 Two peers of the file may not share the directory `<root>/<database>` and may
 not name the same deployment, that is the same `addr`, `database`, `stream`
@@ -264,6 +271,41 @@ A transaction whose pages do not fit the page size of the backup is refused:
 the page size of the backup comes from the snapshot and from the header of
 the database, the segments of the chain have to agree with it.
 
+## The full mode
+
+A cold backup may take full copies of the primary database instead of the
+increments of the chain. The backup asks for a copy on every connection, it
+installs it and it comes back for the next one after the refresh interval of
+its configuration. The interval is a duration, `-full-interval 6h` or
+`full-interval: 6h`, and it is 24 hours by default. An interval that is not
+positive is the default one.
+
+The mode is the way the backup joins the source: the source serves it like
+every other peer and it pushes no segment of the chain to it. The backup
+applies no increment of the chain, it holds a copy of the primary database
+and nothing else.
+
+The copy replaces the whole database: the file of the snapshot is renamed
+over the backup database and the old file is closed before the rename. A
+business that reads the backup database at the moment of the replacement
+reads the old file, it never reads half a file. It has to open the file again
+to see the new copy.
+
+Every copy costs the source the size of the primary database: the source
+writes the whole database into its snapshot directory and removes it again.
+The interval between two copies belongs to the client: the source does not
+decide how often a peer comes back.
+
+A source that serves full copies alone captures nothing: the chain of the
+source stays empty and the write-ahead log of the primary database behaves
+like the log of a plain SQLite database. A full copy does not hold the chain
+back either: its acknowledgement does not count for the collection of the
+segments.
+
+A cold backup in the full mode that is paused does not take a new copy: the
+file of the backup database may not be replaced under the feet of the
+business. It takes the next copy after the resume.
+
 ## The durability
 
 The backup persists the applied sequence at the boundary of a segment, not at
@@ -321,7 +363,8 @@ sends them again after the resume.
 
 A paused backup does not ask for a snapshot. The business reads the backup
 database and the file may not be replaced under its feet. The backup asks
-for the snapshot when it is resumed.
+for the snapshot when it is resumed. A backup in the full mode does not take
+a new copy while it is paused either: the copy replaces the whole database.
 
 The connection to the source stays open while the backup is paused. The source
 sees that the backup is paused, it keeps the heartbeat running and it does
@@ -402,6 +445,7 @@ chain and a new baseline is one automatic step.
 | Field | Meaning |
 |---|---|
 | `State` | the state of the backup: `syncing` or `paused` |
+| `Mode` | the mode of the backup: `incremental` or `full` |
 | `AppliedSeq` | the sequence number the backup applied and persisted |
 | `Epoch` | the generation of the chain the backup is part of |
 | `LastAck` | the time of the last acknowledgement the backup sent |

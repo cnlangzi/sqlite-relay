@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/cnlangzi/sqlite-relay/backup"
 	"github.com/cnlangzi/sqlite-relay/internal/cli"
@@ -91,6 +92,13 @@ type peerEntry struct {
 	// Verify checks the integrity of the database of the peer before a
 	// snapshot is installed.
 	Verify bool `yaml:"verify"`
+	// Full tells the cold backup to take full copies of the database
+	// instead of the increments of the chain. It belongs to the cold
+	// backup alone.
+	Full bool `yaml:"full"`
+	// FullInterval is the time between two full copies of the database. It
+	// belongs to the cold backup alone.
+	FullInterval *time.Duration `yaml:"full-interval"`
 	// CheckpointBytes is the size the log of the replica may grow to. It
 	// belongs to the replica alone.
 	CheckpointBytes *int64 `yaml:"checkpoint-bytes"`
@@ -168,6 +176,12 @@ func checkPeer(e peerEntry) error {
 	if e.Role == backupRole && e.CheckpointBytes != nil {
 		return errors.New("the key checkpoint-bytes belongs to the replica alone")
 	}
+	if e.Role == slaveRole && e.Full {
+		return errors.New("the key full belongs to the cold backup alone")
+	}
+	if e.Role == slaveRole && e.FullInterval != nil {
+		return errors.New("the key full-interval belongs to the cold backup alone")
+	}
 	return nil
 }
 
@@ -208,11 +222,23 @@ func (e peerEntry) flags() cli.Flags {
 
 // backupConfig returns the settings of the cold backup of the peer.
 func (e peerEntry) backupConfig() backup.Config {
+	mode := fullMode{full: e.Full, interval: e.fullInterval()}
 	return backup.Config{
 		Root:     e.Root,
-		Protocol: e.flags().Protocol(),
+		Protocol: mode.config(e.flags().Protocol()),
 		Verify:   e.Verify,
 	}
+}
+
+// fullInterval returns the time between two full copies of the database.
+//
+// The entry of the configuration file may not hold an interval: the default
+// one is used then.
+func (e peerEntry) fullInterval() time.Duration {
+	if e.FullInterval == nil {
+		return 0
+	}
+	return *e.FullInterval
 }
 
 // slaveConfig returns the settings of the replica of the peer.

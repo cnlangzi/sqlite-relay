@@ -96,7 +96,9 @@ The runtime captures the increments of the primary database while the chain of
 the segments has a baseline. A runtime that starts without one captures
 nothing: the primary database is on its own and the write-ahead log behaves
 like the log of a plain SQLite database. The capture starts when the first
-peer takes its baseline and it never stops afterwards.
+peer that consumes the chain takes its baseline and it never stops afterwards.
+A peer that takes full copies of the primary database does not consume the
+chain: the capture does not start for it.
 
 The capture is woken by the notifications of the driver and by the periodic
 scan. Both are a hint that there is something to capture. The boundary of an
@@ -126,6 +128,10 @@ that the peers start from. The baseline is a file of the primary database and
 a boundary on the chain. The runtime does not produce the file before a peer
 asks for it.
 
+A peer that takes full copies of the primary database does not take a
+baseline: its copy is the database as it is now and not the anchor of the
+chain.
+
 A runtime that opens a chain that is not alive resets it: the segments are
 gone, the epoch is raised and the capture is closed. The decision is made
 from the state of the spool: the acknowledgements of the peers and the durable
@@ -138,7 +144,7 @@ the driver. The driver writes the frames of the log back on its own: the log
 of the primary database stays as small as the log of a database that nobody
 watches.
 
-The capture starts when a peer takes its baseline:
+The capture starts when a peer that consumes the chain takes its baseline:
 
 1. The capture is suspended and the round that is running ends.
 2. The driver takes the snapshot of the primary database. It moves the capture
@@ -448,7 +454,7 @@ losses within one generation of the log.
 | `LagSeq` | the number of the sequence numbers above the threshold of the collection |
 | `Lag` | the time since the last acknowledgement of the peer that is the most behind among the peers that hold the threshold back |
 | `LastAck` | the time of the last acknowledgement of the peer that is the most behind among the peers that hold the threshold back |
-| `Peers` | the state of every peer: the sequence number it applied, the time of its last acknowledgement, whether it is on the line, whether it was released and the volume of the segments it did not apply |
+| `Peers` | the state of every peer: the mode it joined in, the sequence number it applied, the time of its last acknowledgement, whether it is on the line, whether it was released and the volume of the segments it did not apply |
 | `Connected` | at least one peer is on the line |
 | `Sessions` | the number of the sessions the source accepted since it started |
 | `Resyncs` | the number of the resyncs the source asked the peers for since it started |
@@ -460,10 +466,15 @@ losses within one generation of the log.
 | `Abandons` | the number of the chains the runtime gave up |
 | `LastError` | the description of the last failure |
 
-Every entry of `Peers` is a `PeerStat`. `PeerStat.Connected` tells that the
-peer is on the line: it has a session that ran the handshake. A peer that
-went away keeps its entry and the acknowledgement it sent last, and the lag
-of the peer keeps growing while it is gone.
+Every entry of `Peers` is a `PeerStat`. `PeerStat.Mode` tells the mode the
+peer joined in: `incremental` for a peer that applies the chain and `full`
+for a peer that takes full copies of the primary database. A full peer does
+not consume the chain: its sequence number says nothing about the increments
+and it does not hold the threshold of the collection back.
+`PeerStat.Connected` tells that the peer is on the line: it has a session
+that ran the handshake. A peer that went away keeps its entry and the
+acknowledgement it sent last, and the lag of the peer keeps growing while it
+is gone.
 
 Every peer of `Peers` holds the volume it did not collect yet: `UnackedSegments`
 counts the published segments whose last sequence number is above the sequence

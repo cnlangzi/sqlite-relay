@@ -159,6 +159,10 @@ The mode of the `HELLO` tells the source what the peer wants:
 The mode is covered by the message authentication code of the `HELLO`: a
 peer cannot claim a mode that it did not sign.
 
+The version of the protocol is 3: the hello of the peer carries the mode it
+joins in. The layout of the hello changed and a peer of the version 2 does
+not speak this version.
+
 A full peer receives the snapshot of the source and no segment of the chain.
 Its acknowledgement does not count: the source does not hold the chain back
 for it, and a source that serves full peers alone captures nothing.
