@@ -97,10 +97,10 @@ func TestTheFullPeerDoesNotStartTheCapture(t *testing.T) {
 	if !waitFor(t, func() bool { return sink.copies() > 0 }) {
 		t.Fatal("the peer did not take a copy of the database")
 	}
-	// The runtime stays idle: nobody consumes the chain.
+	// The runtime does not capture: nobody consumes the chain.
 	st := p.Stats()
-	if !st.Idle {
-		t.Error("the runtime does not wait for a peer")
+	if st.Capturing {
+		t.Error("the runtime captures for a full peer")
 	}
 	if st.CapturedSeq != 0 {
 		t.Errorf("the runtime captured %d transactions, want none", st.CapturedSeq)
@@ -140,8 +140,8 @@ func TestTheFullPeerIsNotWrittenIntoTheSpool(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 	again := reopenRuntime(t, cfg)
-	if !again.Stats().Idle {
-		t.Error("the runtime does not wait for a peer after the restart")
+	if again.Stats().Capturing {
+		t.Error("the runtime captures after the restart")
 	}
 }
 

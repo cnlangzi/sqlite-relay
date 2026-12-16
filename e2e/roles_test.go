@@ -24,6 +24,10 @@ func TestTheColdBackupProgramHoldsTheDataOfThePrimary(t *testing.T) {
 	r.entries(100)
 
 	r.startBackupProgram(backupPeerID)
+	// The backup takes the baseline of the chain: the transactions that
+	// follow it are applied.
+	r.waitBackupSnapshot()
+	r.insert(10)
 	r.waitProgramCatchUp(func() uint64 { return r.backupStatus().AppliedSeq })
 
 	// The status of the program holds the sequence number it applied.
@@ -56,6 +60,10 @@ func TestTheReplicaProgramHoldsTheDataOfThePrimary(t *testing.T) {
 	r.entries(100)
 
 	r.startReplicaProgram(replicaPeerID)
+	// The replica takes the baseline of the chain: the transactions that
+	// follow it are applied.
+	r.waitReplicaSnapshot()
+	r.insert(10)
 	r.waitProgramCatchUp(func() uint64 { return r.replicaStatus().AppliedSeq })
 
 	// The status of the program holds the sequence number it applied and
@@ -142,6 +150,10 @@ func TestTheReplicaContinuesAfterACrash(t *testing.T) {
 	r.createSchema()
 	r.insert(100)
 	r.startReplicaProgram(replicaPeerID)
+	// The replica takes the baseline of the chain: the transactions that
+	// follow it are applied.
+	r.waitReplicaSnapshot()
+	r.insert(10)
 	r.waitProgramCatchUp(func() uint64 { return r.replicaStatus().AppliedSeq })
 	applied := r.replicaStatus().AppliedSeq
 	epoch := r.replicaState().Epoch
@@ -178,6 +190,11 @@ func TestTheBackupAndTheReplicaShareTheChain(t *testing.T) {
 
 	r.startBackupProgram(backupPeerID)
 	r.startReplicaProgram(replicaPeerID)
+	// The peers take the baseline of the chain: the transactions that follow
+	// it are applied.
+	r.waitBackupSnapshot()
+	r.waitReplicaSnapshot()
+	r.insert(10)
 	r.waitProgramCatchUp(func() uint64 { return r.backupStatus().AppliedSeq })
 	r.waitProgramCatchUp(func() uint64 { return r.replicaStatus().AppliedSeq })
 

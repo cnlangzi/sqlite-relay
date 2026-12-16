@@ -317,7 +317,7 @@ func (r *relay) waitProgramCatchUp(applied func() uint64) {
 	seq := uint64(0)
 	if !waitFor(catchUpTimeout, func() bool {
 		src := r.sourceStats()
-		if src.Idle {
+		if !src.Capturing {
 			// The source waits for the backup: the capture did not start.
 			return false
 		}
@@ -340,6 +340,29 @@ func (r *relay) waitProgramCatchUp(applied func() uint64) {
 	}) {
 		r.t.Fatalf("the peer did not catch up: the source captured %d, the peer applied %d",
 			r.sourceStats().CapturedSeq, applied())
+	}
+}
+
+// waitBackupSnapshot waits until the cold backup took the baseline of the
+// chain.
+//
+// The transactions that are committed before the baseline are covered by it:
+// they are not part of the chain.
+func (r *relay) waitBackupSnapshot() {
+	r.t.Helper()
+	if !waitFor(catchUpTimeout, func() bool { return r.backupStatus().Snapshots > 0 }) {
+		r.t.Fatalf("the cold backup did not take the baseline: %+v", r.backupStatus())
+	}
+}
+
+// waitReplicaSnapshot waits until the replica took the baseline of the chain.
+//
+// The transactions that are committed before the baseline are covered by it:
+// they are not part of the chain.
+func (r *relay) waitReplicaSnapshot() {
+	r.t.Helper()
+	if !waitFor(catchUpTimeout, func() bool { return r.replicaStatus().Snapshots > 0 }) {
+		r.t.Fatalf("the replica did not take the baseline: %+v", r.replicaStatus())
 	}
 }
 

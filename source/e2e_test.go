@@ -171,7 +171,7 @@ func TestTheRelayGivesTheBaselineToTheBackupThatComesLate(t *testing.T) {
 
 	src, addr := startPeerAt(t, cfg)
 	// The runtime waits for a peer: the chain of the segments is empty.
-	if !waitFor(t, func() bool { return src.Stats().Idle }) {
+	if !waitFor(t, func() bool { return !src.Stats().Capturing }) {
 		t.Fatal("the runtime does not wait for a peer")
 	}
 
@@ -224,6 +224,48 @@ func TestTheRelayResyncsTheBackupAfterAChainReset(t *testing.T) {
 	}
 	if !waitFor(t, func() bool { return !src.Stats().SnapshotRequired }) {
 		t.Errorf("the runtime still asks for a new baseline: %s", src.Stats().SnapshotReason)
+	}
+}
+
+// TestTheRelayDoesNotRepeatTheTransactionsOfTheBaseline checks that the
+// backup does not apply the transactions that its baseline covers.
+//
+// The chain of the source breaks: the backup takes a new baseline and the
+// transactions that follow it enter the chain. The rows of the backup are the
+// rows of the primary database: no transaction is applied twice and none is
+// missing.
+func TestTheRelayDoesNotRepeatTheTransactionsOfTheBaseline(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	d, path := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+	insert(t, d, "a")
+
+	src, addr := startPeerAt(t, cfg)
+	backups := filepath.Join(dir, "backups")
+	bp := startBackup(t, backups, cfg, addr)
+	if !waitFor(t, func() bool { return bp.Stats().Snapshots > 0 }) {
+		t.Fatal("the backup did not take the snapshot of the source")
+	}
+
+	// The chain of the source breaks: the backup takes a new baseline.
+	if err := src.breakChain(context.Background(), driver.ErrSnapshotRequired); err != nil {
+		t.Fatalf("breakChain: %v", err)
+	}
+	if !waitFor(t, func() bool { return bp.Stats().Snapshots > 1 }) {
+		t.Fatalf("the backup installed %d snapshots, want 2", bp.Stats().Snapshots)
+	}
+
+	// The transactions that follow the baseline enter the chain.
+	insert(t, d, "b")
+	insert(t, d, "c")
+	if !waitFor(t, func() bool { return len(query(t, backupPath(backups))) == 3 }) {
+		t.Fatalf("the backup holds %v, want the rows of the primary database", query(t, backupPath(backups)))
+	}
+	want := rowCount(t, path)
+	if got := rowCount(t, backupPath(backups)); got != want {
+		t.Errorf("the backup holds %d rows, want %d", got, want)
 	}
 }
 
@@ -301,8 +343,8 @@ func TestTheRelayKeepsThePrimaryAliveWhileTheBackupIsPaused(t *testing.T) {
 
 	// The primary side keeps capturing while the backup is paused.
 	insert(t, d, "b")
-	if !waitFor(t, func() bool { return src.Stats().CapturedSeq >= 2 }) {
-		t.Fatalf("the runtime captured %d transactions, want 2", src.Stats().CapturedSeq)
+	if !waitFor(t, func() bool { return src.Stats().CapturedSeq >= 1 }) {
+		t.Fatalf("the runtime captured %d transactions, want 1", src.Stats().CapturedSeq)
 	}
 
 	// The backup catches up when it is resumed.

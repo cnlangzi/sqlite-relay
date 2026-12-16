@@ -105,15 +105,14 @@ func chainConfig(t *testing.T, dir string) Config {
 // startPeer opens the runtime, lets it serve the listener and connects a peer
 // that follows the chain.
 //
-// A runtime that never had a peer captures nothing: the peer starts the
-// capture. The activation of the capture raises the epoch of the chain, so
-// the peer belongs to the generation that follows it.
+// The peer takes the baseline of the chain: the capture starts and the writes
+// that follow are captured.
 func startPeer(t *testing.T, cfg Config) *Peer {
 	t.Helper()
 	p, addr := startPeerAt(t, cfg)
-	startTestPeer(t, cfg, "peer-1", &peerSink{limit: math.MaxUint64, epoch: chainEpoch(p)}, addr)
-	// The peer starts the capture: the writes that follow are captured.
-	if !waitFor(t, func() bool { return !p.Stats().Idle }) {
+	startBaselinePeer(t, cfg, "peer-1", &peerSink{limit: math.MaxUint64, epoch: chainEpoch(p)}, addr)
+	// The peer took the baseline: the capture runs.
+	if !waitFor(t, func() bool { return p.Stats().Capturing }) {
 		t.Fatal("the peer did not start the capture")
 	}
 	return p
@@ -121,7 +120,8 @@ func startPeer(t *testing.T, cfg Config) *Peer {
 
 // startRuntime opens the runtime and lets it serve the listener.
 //
-// The runtime stays idle: no peer connects and the runtime captures nothing.
+// The runtime captures nothing: no peer connects and the chain of the
+// segments has no baseline.
 func startRuntime(t *testing.T, cfg Config) *Peer {
 	t.Helper()
 	p, _ := startPeerAt(t, cfg)
@@ -130,15 +130,10 @@ func startRuntime(t *testing.T, cfg Config) *Peer {
 
 // chainEpoch returns the epoch of the chain a peer of the runtime belongs to.
 //
-// A runtime that never had a peer raises the epoch of the chain when the
-// first peer connects: the peer belongs to the generation that follows the
-// activation.
+// The runtime raises the epoch of the chain when it opens a chain that is not
+// alive: the peer belongs to the generation that is there.
 func chainEpoch(p *Peer) uint64 {
-	st := p.Stats()
-	if st.Idle {
-		return st.Spool.Epoch + 1
-	}
-	return st.Spool.Epoch
+	return p.Stats().Spool.Epoch
 }
 
 // startPeerAt opens the runtime, lets it serve the listener and returns the
