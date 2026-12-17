@@ -8,7 +8,7 @@ import (
 )
 
 // TestTheFullPeerOnlyGetsASnapshot checks that a full peer receives the
-// snapshot of the source and no segment of the chain.
+// snapshot of the source and no segment of the stream.
 func TestTheFullPeerOnlyGetsASnapshot(t *testing.T) {
 	cfg := testConfig(t)
 	src := &fakeSource{}
@@ -100,16 +100,16 @@ func TestThePeerRefusesAModeItDoesNotSpeak(t *testing.T) {
 	}
 }
 
-// TestTheFullPeerDoesNotHoldTheChainBack checks that the acknowledgements
-// of the full peers do not count when the source looks at the chain.
-func TestTheFullPeerDoesNotHoldTheChainBack(t *testing.T) {
+// TestTheFullPeerDoesNotHoldTheStreamBack checks that the acknowledgements
+// of the full peers do not count when the source looks at the stream.
+func TestTheFullPeerDoesNotHoldTheStreamBack(t *testing.T) {
 	cfg := testConfig(t)
 	src := &fakeSource{}
 	src.setEpoch(1)
 	provider := testProvider(cfg, 1, 0, []byte("the bytes of the snapshot"))
 	addr, source, _ := startSourceWithSnapshot(t, cfg, src, provider)
 
-	// The incremental peer applies the chain up to the sequence number 5.
+	// The incremental peer applies the stream up to the sequence number 5.
 	inc := dialClient(t, addr)
 	hello := testHello(t, cfg, testToken)
 	hello.PeerID = "peer-1"
@@ -133,7 +133,7 @@ func TestTheFullPeerDoesNotHoldTheChainBack(t *testing.T) {
 	full.write(Ack{AppliedSeq: 0, Epoch: 1})
 
 	// The source knows both peers and the incremental peer applied the
-	// chain up to the sequence number 5.
+	// stream up to the sequence number 5.
 	if !waitFor(t, 5*time.Second, func() bool {
 		return len(source.PeerAcks()) == 2 && source.PeerSeqs()["peer-1"] == 5
 	}) {

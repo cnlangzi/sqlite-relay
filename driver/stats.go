@@ -80,9 +80,16 @@ type Stats struct {
 	// the file is the high water mark of the log and the live bytes count
 	// the generation that is alive.
 	WALLiveBytes int64
+	// WALUnackedBytes is the number of bytes the log holds that the consumer
+	// did not acknowledge: the frames the driver holds back until the
+	// consumer takes them into its spool.
+	//
+	// An acknowledgement of another generation of the log counts as nothing:
+	// the whole log is unacknowledged then.
+	WALUnackedBytes int64
 	// WALMaxBytes is the size of the WAL above which the driver gives
-	// the WAL space back to SQLite without waiting for the capture position
-	// to be acknowledged.
+	// the WAL space back to SQLite. It waits for the capture position to be
+	// acknowledged while a consumer holds the frames of the log.
 	WALMaxBytes int64
 	// WALHighWater is the largest WAL file size the driver has seen.
 	WALHighWater int64

@@ -25,7 +25,7 @@ type Snapshot struct {
 	//
 	// The position is the zero position when the snapshot is not bound to
 	// a generation of the write-ahead log: the file of the database holds
-	// every committed change and the chain of the segments ends at the
+	// every committed change and the stream of the segments ends at the
 	// baseline of the snapshot.
 	Pos Position
 }
@@ -171,7 +171,7 @@ func (d *Driver) snapshotOnce(ctx context.Context, dst string) (*Snapshot, error
 //
 // The write-ahead log holds no frame: every committed change is in the
 // database file. The snapshot is not bound to a generation of the log: the
-// chain of the segments ends at the baseline of the snapshot.
+// stream of the segments ends at the baseline of the snapshot.
 //
 // The cursor stands at the boundary already: a log without a frame means
 // that every change the driver captured was written back into the file.

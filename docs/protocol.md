@@ -19,7 +19,7 @@ side receives the segments of a spool and pushes them.
 
 A peer that has no baseline asks for a snapshot in the hello of its
 connection. The source produces one and sends it, the peer installs it and
-the increments of the chain that follow the baseline of the snapshot bring
+the increments of the stream that follow the baseline of the snapshot bring
 the peer up to date.
 
 The transport is TCP. There is no TLS: the deployment is an internal network
@@ -89,7 +89,7 @@ sequence number it applied and persisted. The nonce and the message
 authentication code prove that the peer knows the token.
 
 The source answers with the `HELLO_ACK`. It names the protocol version, the
-epoch of the chain and the sequence number it continues after. Its nonce and
+epoch of the stream and the sequence number it continues after. Its nonce and
 its message authentication code prove that the source knows the token.
 
 The code of the `HELLO` is
@@ -123,9 +123,9 @@ The source checks the following, in this order:
 4. The identifier of the database and the number of the stream. A hello that
    names another database or another stream is answered with an error that
    carries the code `identity`.
-5. The epoch. A hello of another generation of the chain is answered with a
+5. The epoch. A hello of another generation of the stream is answered with a
    `RESYNC_REQUIRED` and not with an error, see below.
-6. The chain. A peer that needs a sequence number that is older than the
+6. The stream. A peer that needs a sequence number that is older than the
    oldest segment the source can still provide is answered with a
    `RESYNC_REQUIRED`.
 
@@ -134,13 +134,13 @@ a peer that did not prove itself.
 
 The epoch and the applied sequence of the peer come from its sink, not from
 the configuration of the protocol. The two belong together: they are the two
-halves of the position of the peer in the chain.
+halves of the position of the peer in the stream.
 
 A hello that asks for a snapshot skips the checks of the epoch and of the
-chain: the peer has no chain yet, there is nothing to compare its epoch and
-its applied sequence with. The snapshot carries the epoch of the chain it is
+stream: the peer has no stream yet, there is nothing to compare its epoch and
+its applied sequence with. The snapshot carries the epoch of the stream it is
 bound to and the peer adopts it. A full peer skips the two checks as well:
-it does not consume the increments of the chain.
+it does not consume the increments of the stream.
 
 The token is read from its file again for every handshake, so that a token
 that was rotated takes effect without a restart. There is no grace period
@@ -153,7 +153,7 @@ The mode of the `HELLO` tells the source what the peer wants:
 
 | Mode | Meaning |
 |---|---|
-| 0 | incremental: the peer consumes the increments of the chain |
+| 0 | incremental: the peer consumes the increments of the stream |
 | 1 | full: the peer wants a copy of the primary database |
 
 The mode is covered by the message authentication code of the `HELLO`: a
@@ -163,8 +163,8 @@ The version of the protocol is 3: the hello of the peer carries the mode it
 joins in. The layout of the hello changed and a peer of the version 2 does
 not speak this version.
 
-A full peer receives the snapshot of the source and no segment of the chain.
-Its acknowledgement does not count: the source does not hold the chain back
+A full peer receives the snapshot of the source and no segment of the stream.
+Its acknowledgement does not count: the source does not hold the stream back
 for it, and a source that serves full peers alone captures nothing.
 
 The peer in the full mode installs the copy and ends the session. It opens
@@ -198,21 +198,21 @@ acknowledged again.
 The acknowledgement of the peer means that the transactions up to the
 sequence number it names are applied and that the sequence number is
 persisted. The source remembers it per peer: `PeerSeqs` holds the sequence
-number of every peer and `AppliedSeq` holds the lowest of them. The chain is
+number of every peer and `AppliedSeq` holds the lowest of them. The stream is
 caught up when the slowest peer caught up.
 
 ## The snapshot
 
 A peer without a baseline asks for a snapshot in the hello of its
 connection. The source produces one and sends it: the `SNAPSHOT_META` names
-the database, the generation of the chain, the sequence number of the last
+the database, the generation of the stream, the sequence number of the last
 transaction the snapshot holds, the size of the pages, the size of the file
 and its SHA-256. The `SNAPSHOT_DATA` messages carry the bytes of the file,
 four megabytes at a time. There is no length prefix: the size of the
 payload of the frame is the size of the part.
 
 The bytes of the snapshot are not bound by the window of the peer. The
-window counts the segments of the chain that are in flight, a snapshot is a
+window counts the segments of the stream that are in flight, a snapshot is a
 file that is read once from the beginning to the end. The back pressure of
 the transport is enough.
 
@@ -220,8 +220,8 @@ The peer installs the snapshot and acknowledges the baseline sequence of
 the manifest. The source continues with the segments that hold the
 transactions after the baseline.
 
-The manifest is the link between the snapshot and the chain: the increments
-of the chain that follow the baseline bring the database up to date without a
+The manifest is the link between the snapshot and the stream: the increments
+of the stream that follow the baseline bring the database up to date without a
 gap and without a repeat. The peer checks the size and the checksum of the
 file against the manifest, the source checks the database and the epoch of
 the manifest against its own.
@@ -253,7 +253,7 @@ The source that cannot provide the sequence number the peer needs sends a
 transaction is after the sequence number it applied sends a `RESYNC_REQUIRED`,
 applies nothing and closes the connection. The same happens when the epoch
 of a segment is not the epoch of the connection and when a segment does not
-hold what it says: the chain of the segments is not continuous any more and
+hold what it says: the stream of the segments is not continuous any more and
 only a new snapshot brings the peer back.
 
 ## The flow control
@@ -311,15 +311,15 @@ connection.
 
 ## The epoch
 
-The epoch names the generation of the chain. It belongs to the durable
+The epoch names the generation of the stream. It belongs to the durable
 applied sequence of the peer: a peer that changes the epoch of its
 applied sequence needs a new snapshot, and a peer that keeps the epoch of a
-snapshot takes the increments of that chain again.
+snapshot takes the increments of that stream again.
 
 The peer sends the epoch of its applied sequence in the hello. The epoch
 comes from the sink of the peer, the configuration of the protocol does not
 hold it: the state of the peer is the only place that knows it. The source
-refuses a hello of another generation of the chain with a `RESYNC_REQUIRED`
+refuses a hello of another generation of the stream with a `RESYNC_REQUIRED`
 that names the epoch of the source. `Peer.Epoch` returns that epoch, so
 that the caller keeps it together with the applied sequence of the sink.
 
@@ -351,7 +351,7 @@ independent of each other:
   that is behind does not hold the other peers back: the source sends it the
   segments that follow its own position.
 - Every peer acknowledges on its own. The acknowledgement of a peer names
-  the sequence number that peer applied and the epoch of the chain it
+  the sequence number that peer applied and the epoch of the stream it
   belongs to.
 - Every peer has a connection of its own. A peer that does not move does not
   hold the other peers back.
@@ -477,7 +477,7 @@ move does not hold the other peers back.
 
 ### A spool that is broken
 
-A spool whose chain is broken ends the session of every connection: the
+A spool whose stream is broken ends the session of every connection: the
 segments of the spool cannot be read. The source keeps accepting and the
 peer asks for a snapshot when the spool is reset.
 

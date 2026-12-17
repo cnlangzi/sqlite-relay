@@ -69,7 +69,7 @@ func readPages(t *testing.T, path string) [][]byte {
 
 // transaction returns a transaction that holds the pages of a database.
 //
-// The transaction is the one the chain of the source would hold after the
+// The transaction is the one the stream of the source would hold after the
 // database was changed.
 func transaction(t *testing.T, path string, seq uint64) segment.Tx {
 	t.Helper()
@@ -189,7 +189,7 @@ func newTestApplier(t *testing.T, dir, databaseID string) *applier {
 	return app
 }
 
-// fakeSource provides the segments of the chain to the source of the
+// fakeSource provides the segments of the stream to the source of the
 // protocol.
 type fakeSource struct {
 	mu       sync.Mutex
@@ -207,7 +207,7 @@ func (f *fakeSource) callCount() int {
 	return f.calls
 }
 
-// Epoch returns the generation of the chain.
+// Epoch returns the generation of the stream.
 func (f *fakeSource) Epoch() uint64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()

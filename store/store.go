@@ -172,8 +172,10 @@ func WithReclaimBytes(n int64) Option {
 }
 
 // WithWALMaxBytes sets the size of the write-ahead log above which the
-// driver gives the WAL space back to SQLite without waiting for the capture
-// position to be acknowledged.
+// driver gives the WAL space back to SQLite.
+//
+// The driver waits for the capture position to be acknowledged while a
+// consumer holds the frames of the log.
 func WithWALMaxBytes(n int64) Option {
 	return func(c *config) {
 		c.driver = append(c.driver, driver.WithWALMaxBytes(n))

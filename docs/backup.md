@@ -2,16 +2,16 @@
 
 The backup is the backup end of a relay. It holds a copy of the primary
 database of the source: a plain SQLite file that the business may read while
-the relay catches up with the increments of the chain.
+the relay catches up with the increments of the stream.
 
 The backup owns the file. While it is in sync the relay writes the file to
-itself: it writes the pages of the transactions of the chain into it and it
+itself: it writes the pages of the transactions of the stream into it and it
 makes it durable at the boundary of a segment. The relay holds no connection
 to the file while it is in sync, it never opens it with SQLite and it leaves
 no `-wal` and no `-shm` file behind.
 
 The backup has no baseline when it starts: it asks the source for a snapshot
-of the primary database, it installs it and the increments of the chain that
+of the primary database, it installs it and the increments of the stream that
 follow the baseline of the snapshot bring it up to date.
 
 The primary side of a relay is described in [docs/source.md](source.md), the
@@ -30,12 +30,12 @@ sqlite-relay backup -root /var/lib/relay/backups -token /etc/relay/token \
 |---|---|
 | `-root` | the directory of the backup: the database, its state and the status of the program live below it |
 | `-token` | the path of the file that holds the shared token |
-| `-database` | the name of the database of the deployment, the identity of the chain |
+| `-database` | the name of the database of the deployment, the identity of the stream |
 | `-stream` | the number of the stream of the deployment |
 | `-peer-id` | the name of the peer: the source tells the peers of a deployment apart by it |
 | `-addr` | the address of the source, `host:port` |
 | `-verify` | check the integrity of the backup database before a snapshot is installed, off by default |
-| `-full` | take a full copy of the primary database instead of the increments of the chain, off by default |
+| `-full` | take a full copy of the primary database instead of the increments of the stream, off by default |
 | `-full-interval` | the time between two full copies of the database, a duration like `6h`, 24h by default |
 
 The program writes its status into `<root>/<database>/status.json` and its
@@ -99,12 +99,12 @@ peers:
 | `role` | the role of the peer: `backup` for the cold backup, `slave` for the replica |
 | `root` | the directory of the peer: the database, its state and the status of the peer live below it |
 | `token` | the path of the file that holds the shared token |
-| `database` | the name of the database of the deployment, the identity of the chain |
+| `database` | the name of the database of the deployment, the identity of the stream |
 | `stream` | the number of the stream of the deployment |
 | `peer-id` | the name of the peer: the source tells the peers of a deployment apart by it |
 | `addr` | the address of the source, `host:port` |
 | `verify` | check the integrity of the backup database before a snapshot is installed, off by default |
-| `full` | take a full copy of the primary database instead of the increments of the chain; it belongs to the cold backup alone and a replica may not hold it |
+| `full` | take a full copy of the primary database instead of the increments of the stream; it belongs to the cold backup alone and a replica may not hold it |
 | `full-interval` | the time between two full copies of the database, a duration like `6h`, 24h by default; it belongs to the cold backup alone and a replica may not hold it |
 | `checkpoint-bytes` | the size the log of the replica may grow to; it belongs to the replica alone and a cold backup may not hold it |
 
@@ -185,7 +185,7 @@ time of the write.
 | `phase` | `empty`, `installing` or `ready` |
 | `databaseID` | the name of the database the backup holds |
 | `streamID` | the number of the stream the backup belongs to |
-| `epoch` | the generation of the chain the backup is part of |
+| `epoch` | the generation of the stream the backup is part of |
 | `appliedSeq` | the sequence number the backup applied and persisted |
 | `pageSize` | the size of the pages of the database |
 | `dbPath` | the path of the file of the backup database |
@@ -194,9 +194,9 @@ time of the write.
 | `paused` | the backup does not touch its database |
 
 The epoch of the backup and the applied sequence belong together: they are
-the two halves of the position of the backup in the chain of the source. The
-source refuses a peer that belongs to another generation of the chain, and
-the backup asks for a new snapshot when the chain of the source is not
+the two halves of the position of the backup in the stream of the source. The
+source refuses a peer that belongs to another generation of the stream, and
+the backup asks for a new snapshot when the stream of the source is not
 continuous any more.
 
 The phase tells what the backup holds:
@@ -206,7 +206,7 @@ The phase tells what the backup holds:
 - `installing` means that a snapshot was on its way. The database of the
   backup is the old one until the installation is finished.
 - `ready` means that the backup has a baseline and that it applies the
-  increments of the chain to it.
+  increments of the stream to it.
 
 ## The snapshot and the baseline
 
@@ -244,12 +244,12 @@ check runs `PRAGMA integrity_check` on the temporary file. It is off by
 default.
 
 The baseline of the snapshot is the sequence number of the last transaction of
-the chain the snapshot holds. The increments that follow it are applied to
-the backup, so that the chain continues without a gap and without a repeat.
+the stream the snapshot holds. The increments that follow it are applied to
+the backup, so that the stream continues without a gap and without a repeat.
 
 ## The increments
 
-The backup applies the transactions of the chain while it is in sync. It does
+The backup applies the transactions of the stream while it is in sync. It does
 not open the backup database with SQLite, it writes the pages of the
 transactions into the file:
 
@@ -269,20 +269,20 @@ backup sees a database that does not exist.
 
 A transaction whose pages do not fit the page size of the backup is refused:
 the page size of the backup comes from the snapshot and from the header of
-the database, the segments of the chain have to agree with it.
+the database, the segments of the stream have to agree with it.
 
 ## The full mode
 
 A cold backup may take full copies of the primary database instead of the
-increments of the chain. The backup asks for a copy on every connection, it
+increments of the stream. The backup asks for a copy on every connection, it
 installs it and it comes back for the next one after the refresh interval of
 its configuration. The interval is a duration, `-full-interval 6h` or
 `full-interval: 6h`, and it is 24 hours by default. An interval that is not
 positive is the default one.
 
 The mode is the way the backup joins the source: the source serves it like
-every other peer and it pushes no segment of the chain to it. The backup
-applies no increment of the chain, it holds a copy of the primary database
+every other peer and it pushes no segment of the stream to it. The backup
+applies no increment of the stream, it holds a copy of the primary database
 and nothing else.
 
 The copy replaces the whole database: the file of the snapshot is renamed
@@ -296,9 +296,9 @@ writes the whole database into its snapshot directory and removes it again.
 The interval between two copies belongs to the client: the source does not
 decide how often a peer comes back.
 
-A source that serves full copies alone captures nothing: the chain of the
+A source that serves full copies alone captures nothing: the stream of the
 source stays empty and the write-ahead log of the primary database behaves
-like the log of a plain SQLite database. A full copy does not hold the chain
+like the log of a plain SQLite database. A full copy does not hold the stream
 back either: its acknowledgement does not count for the collection of the
 segments.
 
@@ -352,8 +352,8 @@ The rules of the service mode are:
 - **The backup database is read only.** The business reads it, it does not
   write it. A business that needs to write takes a copy of the file and works
   on the copy: a file that was written by the business may not be resumed
-  into the chain of the source, the pages of the backup and the pages of the
-  chain would not agree any more.
+  into the stream of the source, the pages of the backup and the pages of the
+  stream would not agree any more.
 
 A pause that the source does not answer still stops the backup: the backup
 does not write its database and the resume puts the source and the backup
@@ -401,11 +401,11 @@ is closed and the backup does not fall into a loop of reconnections.
 
 The resume clears the state that says that the backup is paused before it
 opens the backup database, so that a backup that is killed in between opens
-the database again after a restart. The resume checks the epoch of the chain
+the database again after a restart. The resume checks the epoch of the stream
 and the connections of the business the same way it does when the backup was
 not restarted.
 
-A backup whose chain was reset while it was paused has no baseline any more.
+A backup whose stream was reset while it was paused has no baseline any more.
 The pause ends and the resume reports it with `ErrSnapshotRequired`: the
 backup asks for a new baseline when it connects again.
 
@@ -418,14 +418,14 @@ The order of a restart that falls into the window of a pause:
 4. The backup connects and declares the pause again. The source stops pushing
    the increments and keeps them in its spool.
 5. The business closes its connections and the resume opens the database
-   again. The backup catches up with the chain from the sequence number it
+   again. The backup catches up with the stream from the sequence number it
    applied and persisted.
 
 The primary side of a relay is described in [docs/source.md](source.md).
 
-## The chain that breaks
+## The stream that breaks
 
-The chain of the source is not continuous any more when the source resets its
+The stream of the source is not continuous any more when the source resets its
 spool, when the source cannot provide the sequence number the backup needs
 or when a segment does not hold what it says. The source answers with a
 `ResyncRequired` and the session ends.
@@ -433,10 +433,10 @@ or when a segment does not hold what it says. The source answers with a
 The backup asks for a new snapshot in the hello of its next connection, the
 source produces one and the backup installs it over the old database. The
 backup adopts the epoch of the new snapshot. The old database is not kept:
-the backup holds the state of the chain it is part of.
+the backup holds the state of the stream it is part of.
 
 The backup does not wait for a human: the source is at the other end of the
-chain and a new baseline is one automatic step.
+stream and a new baseline is one automatic step.
 
 ## The statistics
 
@@ -447,7 +447,7 @@ chain and a new baseline is one automatic step.
 | `State` | the state of the backup: `syncing` or `paused` |
 | `Mode` | the mode of the backup: `incremental` or `full` |
 | `AppliedSeq` | the sequence number the backup applied and persisted |
-| `Epoch` | the generation of the chain the backup is part of |
+| `Epoch` | the generation of the stream the backup is part of |
 | `LastAck` | the time of the last acknowledgement the backup sent |
 | `Lag` | the time since the last acknowledgement |
 | `Connected` | the source is on the line |
@@ -469,7 +469,7 @@ every run.
 ### A business that writes the backup database
 
 The backup database is a copy of the primary database of the source. A write
-of the business is not part of the chain and it is lost with the next
+of the business is not part of the stream and it is lost with the next
 snapshot. A business that writes takes a copy of the file.
 
 ### A backup that serves while it is in sync

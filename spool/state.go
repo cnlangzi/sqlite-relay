@@ -15,7 +15,7 @@ import (
 
 // streamState is the content of state/stream.json.
 //
-// It holds the identity of the database, the generation of the chain and the
+// It holds the identity of the database, the generation of the stream and the
 // sequence number the next transaction gets. It is an accelerator, the
 // segments are the truth.
 type streamState struct {
@@ -254,7 +254,7 @@ func (s *Spool) peerAcksLocked() ([]PeerAck, error) {
 // peerAckSeqAllLocked returns the sequence number every peer acknowledged.
 //
 // The acknowledgement of a peer that belongs to another generation of the
-// chain counts as zero.
+// stream counts as zero.
 //
 // The caller holds the lock of the spool.
 func (s *Spool) peerAckSeqAllLocked() (uint64, error) {

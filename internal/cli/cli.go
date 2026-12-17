@@ -3,7 +3,7 @@
 // The programs of the relay are thin: they read the settings of the
 // deployment, they open the peer of their role and they run it. The flags
 // that name the deployment are bound here, so that the cold backup and the
-// replica name the source, the token and the chain in the same way.
+// replica name the source, the token and the stream in the same way.
 //
 // The status of a program is written into a file below the directory of its
 // role. It is a live snapshot: it shows the state of the role and it does
@@ -37,7 +37,7 @@ type Flags struct {
 	// Token is the path of the file that holds the shared token.
 	Token string
 	// Database is the name of the database of the deployment. It is the
-	// identity of the chain.
+	// identity of the stream.
 	Database string
 	// Stream is the number of the stream of the deployment.
 	Stream uint64

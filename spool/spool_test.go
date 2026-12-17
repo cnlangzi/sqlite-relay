@@ -495,7 +495,7 @@ func TestGarbageCollectionKeepsTheSegmentsThatAreTooYoung(t *testing.T) {
 }
 
 // TestTheCollectionRemovesEveryPublishedSegment checks that the collection
-// removes the published segments of a chain that no peer holds.
+// removes the published segments of a stream that no peer holds.
 //
 // The retention of the configuration does not hold the segments back: no peer
 // needs them.
@@ -593,7 +593,7 @@ func TestTheCollectionDropsTheSegmentsThatItRemoved(t *testing.T) {
 	}
 }
 
-// TestTheCollectionKeepsTheSequenceNumbers checks that the chain continues
+// TestTheCollectionKeepsTheSequenceNumbers checks that the stream continues
 // where it ended after the collection.
 //
 // The acknowledgements of the peers name the sequence numbers of the
@@ -625,7 +625,7 @@ func TestTheCollectionKeepsTheSequenceNumbers(t *testing.T) {
 		t.Fatalf("the spool holds %d segments, want 1", len(segs))
 	}
 	if segs[0].SeqStart != 4 {
-		t.Errorf("the segment of the chain starts at the sequence number %d, want 4", segs[0].SeqStart)
+		t.Errorf("the segment of the stream starts at the sequence number %d, want 4", segs[0].SeqStart)
 	}
 }
 
@@ -805,7 +805,7 @@ func TestStatsMatchTheDisk(t *testing.T) {
 		t.Errorf("the file system has %d bytes left", st.DiskFreeBytes)
 	}
 	if st.Broken {
-		t.Error("the spool reports a broken chain")
+		t.Error("the spool reports a broken stream")
 	}
 }
 
@@ -914,7 +914,7 @@ func TestTheSpoolDoesNotWriteOnItsOwn(t *testing.T) {
 	}
 }
 
-func TestAPublishThatFailsKeepsTheChainContinuous(t *testing.T) {
+func TestAPublishThatFailsKeepsTheStreamContinuous(t *testing.T) {
 	root := t.TempDir()
 	cfg := Config{Root: root, DatabaseID: "app.db", Mode: ModeFull}
 	s := newTestSpool(t, cfg)
@@ -955,7 +955,7 @@ func TestAPublishThatFailsKeepsTheChainContinuous(t *testing.T) {
 		t.Errorf("the durable sequence number is %d, want 2", ack.Seq)
 	}
 
-	// The chain of the segments has no hole.
+	// The stream of the segments has no hole.
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -976,11 +976,11 @@ func TestAPublishThatFailsKeepsTheChainContinuous(t *testing.T) {
 	}
 }
 
-func TestResetBringsABrokenChainBack(t *testing.T) {
+func TestResetBringsABrokenStreamBack(t *testing.T) {
 	root := t.TempDir()
 	cfg := Config{Root: root, DatabaseID: "app.db", Mode: ModeFull}
 	s := newTestSpool(t, cfg)
-	// The chain is at the epoch 1 after the first reset.
+	// The stream is at the epoch 1 after the first reset.
 	if err := s.Reset(context.Background()); err != nil {
 		t.Fatalf("Reset: %v", err)
 	}
@@ -995,8 +995,8 @@ func TestResetBringsABrokenChainBack(t *testing.T) {
 		t.Fatalf("remove the segment: %v", err)
 	}
 	broken, err := Open(context.Background(), cfg)
-	if !errors.Is(err, ErrChainBroken) {
-		t.Fatalf("Open returned %v, want ErrChainBroken", err)
+	if !errors.Is(err, ErrStreamBroken) {
+		t.Fatalf("Open returned %v, want ErrStreamBroken", err)
 	}
 	defer broken.Close()
 
@@ -1213,9 +1213,9 @@ func TestTheCollectionWaitsForEveryPeer(t *testing.T) {
 	}
 }
 
-// TestTheAcknowledgementsOfTheOldChainDoNotCount checks that the
-// acknowledgements of a chain that was reset do not count.
-func TestTheAcknowledgementsOfTheOldChainDoNotCount(t *testing.T) {
+// TestTheAcknowledgementsOfTheOldStreamDoNotCount checks that the
+// acknowledgements of a stream that was reset do not count.
+func TestTheAcknowledgementsOfTheOldStreamDoNotCount(t *testing.T) {
 	s := newTestSpool(t, Config{Mode: ModeFull})
 	for i := range 3 {
 		appendTx(t, s, testTx(uint64(i+1), 1))

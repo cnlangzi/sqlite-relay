@@ -19,11 +19,11 @@ func TestTheRelayWorksWithEveryPersistenceMode(t *testing.T) {
 		for _, sync := range synchronous {
 			t.Run(mode+"/"+sync, func(t *testing.T) {
 				r := newRelay(t)
-				// The segments of the chain are kept: the chain has to
+				// The segments of the stream are kept: the stream has to
 				// survive the restart of the primary.
 				r.writeSettings(settings{SpoolMode: mode, Synchronous: sync, Retention: 3600})
 				r.startPrimary()
-				// The backup holds the chain of the segments: the primary
+				// The backup holds the stream of the segments: the primary
 				// collects the segments of the spool when no peer ever
 				// connected.
 				r.startBackup()
@@ -32,7 +32,7 @@ func TestTheRelayWorksWithEveryPersistenceMode(t *testing.T) {
 				r.waitCatchUp()
 				r.compare()
 
-				// The primary is stopped and started again: the chain
+				// The primary is stopped and started again: the stream
 				// survives the restart with every barrier.
 				if err := r.primary.stop(); err != nil {
 					t.Fatalf("the primary did not stop cleanly: %v", err)

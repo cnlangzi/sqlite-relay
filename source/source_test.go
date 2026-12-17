@@ -196,7 +196,7 @@ func TestPeerIsTheCaptureOfTheSnapshots(t *testing.T) {
 // writes every committed transaction into the spool.
 func TestCaptureWritesTheTransactionsIntoTheSpool(t *testing.T) {
 	dir := t.TempDir()
-	cfg := chainConfig(t, dir)
+	cfg := streamConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
 
@@ -227,7 +227,7 @@ func TestCaptureWritesTheTransactionsIntoTheSpool(t *testing.T) {
 // transactions that the hint did not report.
 func TestCaptureSurvivesLostNotifications(t *testing.T) {
 	dir := t.TempDir()
-	cfg := chainConfig(t, dir)
+	cfg := streamConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
 
@@ -315,7 +315,7 @@ func TestCaptureHandsTheDurableAckToTheDriver(t *testing.T) {
 // did not fit into the segment is written into the next one.
 func TestCaptureContinuesAfterASegmentIsFull(t *testing.T) {
 	dir := t.TempDir()
-	cfg := chainConfig(t, dir)
+	cfg := streamConfig(t, dir)
 	// A segment holds a single transaction.
 	cfg.Spool.SegmentMaxBytes = 1
 	d, _ := newTestDriver(t, dir)
@@ -349,7 +349,7 @@ func TestCaptureContinuesAfterASegmentIsFull(t *testing.T) {
 // that never had a peer collects the segments and keeps capturing.
 func TestCaptureStandsStillWhenTheSpoolIsFull(t *testing.T) {
 	dir := t.TempDir()
-	cfg := chainConfig(t, dir)
+	cfg := streamConfig(t, dir)
 	// The spool holds a few transactions only.
 	cfg.Spool.MaxBytes = 64 << 10
 	d, _ := smallSpoolDriver(t, dir)
@@ -358,7 +358,7 @@ func TestCaptureStandsStillWhenTheSpoolIsFull(t *testing.T) {
 	p := startPeer(t, cfg)
 	createTable(t, d)
 	// The business writes until the spool is full: the log of the primary
-	// database may not grow past the limit of the driver, or the chain is
+	// database may not grow past the limit of the driver, or the stream is
 	// given up with the frames that the capture did not acknowledge.
 	for i := range 50 {
 		insert(t, d, string(rune('a'+i)))
@@ -375,9 +375,9 @@ func TestCaptureStandsStillWhenTheSpoolIsFull(t *testing.T) {
 		t.Error("the runtime did not report the failure of the last round")
 	}
 	// The spool is full: the transaction waits for the room to come back.
-	// The chain is not given up.
+	// The stream is not given up.
 	if st.Abandons != 0 {
-		t.Errorf("the runtime gave %d chains up, want none", st.Abandons)
+		t.Errorf("the runtime gave %d streams up, want none", st.Abandons)
 	}
 	// The acknowledgement of the driver does not move while the spool is
 	// full: the increments that did not fit are not durable.
@@ -406,7 +406,7 @@ func TestCaptureStandsStillWhenTheSpoolIsFull(t *testing.T) {
 // transactions that the spool holds already.
 func TestCaptureResumesAfterARestart(t *testing.T) {
 	dir := t.TempDir()
-	cfg := chainConfig(t, dir)
+	cfg := streamConfig(t, dir)
 	d, path := newTestDriver(t, dir)
 	cfg.Driver = d
 
@@ -463,11 +463,11 @@ func TestCaptureResumesAfterARestart(t *testing.T) {
 // runtime does not lose the increments when the write into the spool fails.
 //
 // The driver hands out the increments of a round only once. A transaction
-// that could not be written has to be kept, otherwise the chain continues
+// that could not be written has to be kept, otherwise the stream continues
 // without it and the peers diverge from the primary database.
 func TestCaptureKeepsTheTransactionsThatCouldNotBeWritten(t *testing.T) {
 	dir := t.TempDir()
-	cfg := chainConfig(t, dir)
+	cfg := streamConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
 
@@ -590,7 +590,7 @@ func TestStatsReportTheStateOfTheRuntime(t *testing.T) {
 		t.Fatalf("the runtime captured %d transactions, want 2", p.Stats().CapturedSeq)
 	}
 
-	// No peer holds the chain back: the threshold of the collection is the
+	// No peer holds the stream back: the threshold of the collection is the
 	// durable sequence number and the runtime lags nothing.
 	if !waitFor(t, func() bool {
 		st := p.Stats()
@@ -622,7 +622,7 @@ func TestTheStatsShowThePendingWorkOfTheSpool(t *testing.T) {
 	createTable(t, d)
 
 	// The segments cannot be published: the directory of the segments is
-	// read-only. The runtime serves the peer by now: the chain of the
+	// read-only. The runtime serves the peer by now: the stream of the
 	// segments starts over when the first peer connects and the spool has
 	// to be able to empty itself then.
 	segments := filepath.Join(cfg.Spool.Root, testDatabaseID, "segments")
@@ -650,10 +650,10 @@ func TestTheStatsShowThePendingWorkOfTheSpool(t *testing.T) {
 	}
 }
 
-// TestTheRuntimeRepairsABrokenChain checks that the runtime starts a new
-// chain when the driver could not capture the increments of a new generation
+// TestTheRuntimeRepairsABrokenStream checks that the runtime starts a new
+// stream when the driver could not capture the increments of a new generation
 // of the log.
-func TestTheRuntimeRepairsABrokenChain(t *testing.T) {
+func TestTheRuntimeRepairsABrokenStream(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
@@ -671,7 +671,7 @@ func TestTheRuntimeRepairsABrokenChain(t *testing.T) {
 		t.Fatalf("the runtime captured %d transactions, want 2", p.Stats().CapturedSeq)
 	}
 
-	// The chain of the segments is broken: the driver reports that a new
+	// The stream of the segments is broken: the driver reports that a new
 	// snapshot is needed.
 	p.handleRoundError(context.Background(), driver.ErrSnapshotRequired)
 
@@ -688,11 +688,11 @@ func TestTheRuntimeRepairsABrokenChain(t *testing.T) {
 	if st.Spool.Segments != 0 {
 		t.Errorf("the spool holds %d segments, want 0", st.Spool.Segments)
 	}
-	// The chain has no baseline: the capture is closed.
+	// The stream has no baseline: the capture is closed.
 	if st.Capturing {
 		t.Error("the runtime captures without a baseline")
 	}
-	// The chain does not grow while it has no baseline.
+	// The stream does not grow while it has no baseline.
 	insert(t, d, "c")
 	time.Sleep(200 * time.Millisecond)
 	if got := p.Stats().CapturedSeq; got != 0 {
@@ -785,7 +785,7 @@ func TestTheStatsReportTheConnectionOfThePeer(t *testing.T) {
 	t.Cleanup(cancel)
 	pcfg := cfg.Protocol
 	pcfg.PeerID = "peer-1"
-	b, err := protocol.NewPeer(pcfg, &testSink{epoch: chainEpoch(p)})
+	b, err := protocol.NewPeer(pcfg, &testSink{epoch: streamEpoch(p)})
 	if err != nil {
 		t.Fatalf("NewPeer: %v", err)
 	}
@@ -816,13 +816,13 @@ func TestTheStatsCountTheResyncsOfTheRuntime(t *testing.T) {
 
 	p, addr := startPeerAt(t, cfg)
 
-	// The peer belongs to another generation of the chain: the source
+	// The peer belongs to another generation of the stream: the source
 	// asks it for a new baseline.
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	pcfg := cfg.Protocol
 	pcfg.PeerID = "peer-1"
-	b, err := protocol.NewPeer(pcfg, &testSink{epoch: chainEpoch(p) + 1})
+	b, err := protocol.NewPeer(pcfg, &testSink{epoch: streamEpoch(p) + 1})
 	if err != nil {
 		t.Fatalf("NewPeer: %v", err)
 	}

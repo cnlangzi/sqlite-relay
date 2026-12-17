@@ -114,9 +114,9 @@ type settings struct {
 	// the default of the spool.
 	SpoolMaxBytes int64 `json:"spoolMaxBytes"`
 	// WALMaxBytes is the size of the write-ahead log of the primary
-	// database above which the driver reclaims the log without waiting for
-	// the acknowledgement of the consumer. Zero means the default of the
-	// driver.
+	// database above which the driver reclaims the log. The reclaim waits
+	// for the acknowledgement of the consumer while the consumer holds the
+	// frames of the log. Zero means the default of the driver.
 	WALMaxBytes int64 `json:"walMaxBytes"`
 	// SegmentMaxBytes is the size a segment of the spool may not grow
 	// beyond. Zero means the default of the spool.
@@ -367,7 +367,7 @@ func (r *relay) segmentFiles() []string {
 	return out
 }
 
-// segmentBytesAfter returns the size of the segments of the chain that hold
+// segmentBytesAfter returns the size of the segments of the stream that hold
 // a transaction after seq.
 //
 // The name of a segment holds the sequence numbers of its first and of its
@@ -757,7 +757,7 @@ func (p *primary) serve() {
 // close ends the primary side of the relay.
 //
 // The peer is closed before the driver: the peer writes the transactions
-// that are still pending into the spool and it marks the chain of the
+// that are still pending into the spool and it marks the stream of the
 // segments as complete.
 func (p *primary) close() {
 	if err := p.peer.Close(); err != nil {
@@ -1418,7 +1418,7 @@ func (r *relay) queryBackup(query string) rows {
 // the header of the first page.
 //
 // A mismatch reports the state of the relay: the sequence numbers of the two
-// sides and the epoch of the chain say where the chain stopped.
+// sides and the epoch of the stream say where the stream stopped.
 func (r *relay) compare() {
 	r.t.Helper()
 	for _, query := range []string{queryAccounts, queryEntries, querySchema} {
@@ -1487,7 +1487,7 @@ func (r *relay) insert(n int) {
 // fillTheSpool writes rows until the spool of the source is full.
 //
 // The rows are written in small bursts: the log of the primary database may
-// not grow past the limit of the spool, or the runtime gives the chain of the
+// not grow past the limit of the spool, or the runtime gives the stream of the
 // segments up.
 func (r *relay) fillTheSpool() {
 	r.t.Helper()

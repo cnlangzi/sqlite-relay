@@ -78,12 +78,12 @@ var (
 	//
 	// The transaction does not fit into the spool, not even when the spool
 	// is empty: the room the peers give back does not help. The caller has
-	// to give the chain of the segments up.
+	// to give the stream of the segments up.
 	ErrTxTooLarge = errors.New("spool: the transaction does not fit into the spool")
-	// ErrChainBroken reports that the chain of the segments has a hole or
+	// ErrStreamBroken reports that the stream of the segments has a hole or
 	// a segment that does not hold what it says. The data of the hole is
 	// gone, only a reset and a new snapshot bring the spool back.
-	ErrChainBroken = errors.New("spool: the chain of the segments is broken")
+	ErrStreamBroken = errors.New("spool: the stream of the segments is broken")
 	// ErrDatabaseMismatch reports that the directory belongs to another
 	// database.
 	ErrDatabaseMismatch = errors.New("spool: the directory belongs to another database")
@@ -184,15 +184,15 @@ type Tx struct {
 
 // PeerAck is the acknowledgement of a peer.
 //
-// The acknowledgement belongs to the generation of the chain it was made in.
-// It does not count when the chain of the spool moved on: the peer has to
-// acknowledge the new chain.
+// The acknowledgement belongs to the generation of the stream it was made in.
+// It does not count when the stream of the spool moved on: the peer has to
+// acknowledge the new stream.
 type PeerAck struct {
 	// ID is the name of the peer.
 	ID string
 	// Seq is the highest sequence number the peer applied and persisted.
 	Seq uint64
-	// Epoch is the generation of the chain the sequence number belongs to.
+	// Epoch is the generation of the stream the sequence number belongs to.
 	Epoch uint64
 	// UpdatedAt is the time the acknowledgement was written.
 	UpdatedAt time.Time
@@ -217,7 +217,7 @@ type SegmentRef struct {
 	// SeqEnd is the sequence number of the last transaction of the
 	// segment.
 	SeqEnd uint64
-	// Epoch is the generation of the chain the segment is part of.
+	// Epoch is the generation of the stream the segment is part of.
 	Epoch uint64
 	// Bytes is the size of the file of the segment.
 	Bytes int64
@@ -229,7 +229,7 @@ type SegmentRef struct {
 type Stats struct {
 	// Mode is the persistence barrier of the spool.
 	Mode Mode
-	// Epoch is the generation of the chain of the spool.
+	// Epoch is the generation of the stream of the spool.
 	Epoch uint64
 	// Segments is the number of the published segments.
 	Segments int
@@ -258,9 +258,9 @@ type Stats struct {
 	// DiskFreeBytes is the number of bytes that are left on the file
 	// system of the spool.
 	DiskFreeBytes int64
-	// Broken reports that the chain of the segments has a hole.
+	// Broken reports that the stream of the segments has a hole.
 	Broken bool
-	// BrokenReason explains why the chain is broken.
+	// BrokenReason explains why the stream is broken.
 	BrokenReason string
 }
 
@@ -357,7 +357,7 @@ type pendingSegment struct {
 // temporary file was never published and its data is captured from the
 // write-ahead log again.
 //
-// A chain that is broken is reported as an error. The spool that comes with
+// A stream that is broken is reported as an error. The spool that comes with
 // the error may be used to look at the state and to reset the spool, nothing
 // else.
 func Open(ctx context.Context, cfg Config) (*Spool, error) {
@@ -391,7 +391,7 @@ func Open(ctx context.Context, cfg Config) (*Spool, error) {
 		return nil, err
 	}
 	if err := s.recover(); err != nil {
-		if errors.Is(err, ErrChainBroken) {
+		if errors.Is(err, ErrStreamBroken) {
 			return s, err
 		}
 		return nil, err
@@ -444,7 +444,7 @@ func (s *Spool) Close() error {
 	return err
 }
 
-// Epoch returns the generation of the chain of the spool.
+// Epoch returns the generation of the stream of the spool.
 func (s *Spool) Epoch() uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -613,7 +613,7 @@ func (s *Spool) discardOpen() {
 // waits in the temporary directory until the barrier of Sync publishes it.
 //
 // A segment that could not be published stays in the queue: the sequence
-// numbers of the chain stay continuous and the next barrier tries it again.
+// numbers of the stream stay continuous and the next barrier tries it again.
 func (s *Spool) Flush(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -677,7 +677,7 @@ func (s *Spool) closeOpen() error {
 // succeeded.
 //
 // A segment that could not be published stays in the queue: the sequence
-// numbers of the chain stay continuous and the next barrier tries it again.
+// numbers of the stream stay continuous and the next barrier tries it again.
 func (s *Spool) publish() error {
 	if len(s.pending) == 0 && !s.barrierPending {
 		return nil
@@ -860,8 +860,8 @@ func (s *Spool) SetPeerAck(ctx context.Context, peerID string, seq uint64) error
 
 // PeerAckSeq returns the sequence number a peer acknowledged.
 //
-// The acknowledgement of a chain that was reset does not count, the peer
-// has to acknowledge the new chain.
+// The acknowledgement of a stream that was reset does not count, the peer
+// has to acknowledge the new stream.
 func (s *Spool) PeerAckSeq(peerID string) (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -927,7 +927,7 @@ func (s *Spool) GC(ctx context.Context, threshold uint64) (GCResult, error) {
 // Collect removes every published segment.
 //
 // The collection does not look at the threshold and it does not wait for the
-// retention of the configuration: it is the collection of a chain that no peer
+// retention of the configuration: it is the collection of a stream that no peer
 // holds. The temporary files stay: a segment that was not published holds no
 // increment that is durable.
 //
@@ -938,7 +938,7 @@ func (s *Spool) GC(ctx context.Context, threshold uint64) (GCResult, error) {
 //
 // The sequence numbers of the segments that are gone may not be used again:
 // the acknowledgements of the peers name them. The state of the stream holds
-// the number of the next transaction, so that the chain continues where it
+// the number of the next transaction, so that the stream continues where it
 // ended after a restart.
 func (s *Spool) Collect(ctx context.Context) (GCResult, error) {
 	if err := ctx.Err(); err != nil {
@@ -982,7 +982,7 @@ func (s *Spool) Collect(ctx context.Context) (GCResult, error) {
 // Reset empties the spool.
 //
 // The segments and the temporary files are removed, the epoch is raised, the
-// sequence numbers start over and the acknowledgements are cleared. The chain
+// sequence numbers start over and the acknowledgements are cleared. The stream
 // that was reset is gone, the peers need a new snapshot.
 func (s *Spool) Reset(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
@@ -1102,9 +1102,9 @@ func (s *Spool) totalBytes() int64 {
 	return total
 }
 
-// brokenError returns the error that describes the broken chain.
+// brokenError returns the error that describes the broken stream.
 func (s *Spool) brokenError() error {
-	return fmt.Errorf("%w: %s", ErrChainBroken, s.reason)
+	return fmt.Errorf("%w: %s", ErrStreamBroken, s.reason)
 }
 
 // setDurable records the durable capture acknowledgement.

@@ -264,7 +264,7 @@ over and they are not lost.
 
 The driver reports the loss once and it continues in the new generation: it
 captures the frames of the new generation from its first frame. The consumer
-rebuilds its chain and takes a new baseline, the frames of the new generation
+rebuilds its stream and takes a new baseline, the frames of the new generation
 follow that baseline.
 
 ### The change counter
@@ -353,9 +353,9 @@ scan hands out no increments and the checkpoints do not wait for the
 acknowledgement of the consumer. A reset of the log is absorbed silently.
 
 `StartCapture` opens the capture. The acknowledged position is forgotten: the
-chain has to be acknowledged again before the frames of the log are written
+stream has to be acknowledged again before the frames of the log are written
 back into the database file. The capture cursor stays where it is: the
-boundary of the baseline that established the chain is not given up.
+boundary of the baseline that established the stream is not given up.
 
 `Capturing` reports whether the driver captures.
 
@@ -369,17 +369,26 @@ driver runs with.
 The limit counts the live frames of the log: the frames of the generation of
 the log that is alive. The size of the WAL file is not the measure: the file is
 the high water mark of the log and it does not shrink when the frames are
-written back. `Stats.WALLiveBytes` reports the live frames.
+written back. `Stats.WALLiveBytes` reports the live frames and
+`Stats.WALUnackedBytes` reports the frames the consumer did not acknowledge.
 
-When the log grows over the limit, the driver gives the space back without
-waiting for the acknowledgement of the consumer: it takes the write lock and
-writes the whole log back. The frames that the consumer did not acknowledge
-are lost: the consumer needs a new baseline. The primary database comes
-first.
+When the log grows over the limit, the driver gives the space back while a
+consumer holds the frames of the log. The reclaim waits for the capture
+acknowledgement of the consumer and writes the frames back when the consumer
+has taken them. The frames the consumer did not acknowledge stay in the log:
+the consumer may need them. The log was not reset and the consumer keeps the
+increments it captured, so the stream of the segments continues.
 
-A driver that does not trust its increments still gives the space of the log
-back: the frames that cannot be trusted may not keep the database from taking
-them back.
+A consumer that does not catch up keeps the log big. The reclaim gives up
+when the acknowledgement does not come in time, the log grows and the driver
+reports the situation in `Stats.LastError`. The next attempt waits for the
+reclaim interval: the business writers are not blocked over and over again.
+The consumer decides what to do with a log that does not fit into its budget.
+
+A driver that nobody consumes writes the whole log back: the frames of the log
+are of no use to anybody. The same holds for a driver that does not trust its
+increments: the frames that cannot be trusted may not keep the database from
+taking them back.
 
 When a reader holds the log, SQLite does not let the driver write the frames
 back. The driver does not take the write lock over and over again: it waits
@@ -462,7 +471,8 @@ checkpoint, the reclaim and the failure of the driver.
 | `CommitFrames` | the number of frames of the current generation of the log that are committed: the boundary of the last complete transaction |
 | `WALFrames` | the number of frames SQLite reports for the log |
 | `WALLiveBytes` | the bytes the frames of the generation of the log that is alive hold |
-| `WALMaxBytes` | the size of the log above which the driver gives the space of the log back without waiting for the acknowledgement of the consumer |
+| `WALUnackedBytes` | the bytes the log holds that the consumer did not acknowledge |
+| `WALMaxBytes` | the size of the log above which the driver gives the space of the log back |
 
 The counters tell how the commits of the primary database reached the
 consumer. A notification that the full channel did not take costs a wake-up:

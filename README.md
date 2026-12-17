@@ -1,10 +1,14 @@
 # SQLite Relay
 
-SQLite Relay keeps a second copy of a live SQLite database in sync. The primary side reads the committed transactions out of the write-ahead log of the primary database, writes them into a durable spool as a chain of immutable segments and pushes the segments to the peers, which apply the pages of the increments into a plain SQLite file that is a copy of the primary database. The repository ships Go packages, the program `sqlite-relay` that runs a role of a relay and one example program, `examples/relay`, that runs both sides of a relay in one process. The releases of the repository carry the program as a prebuilt binary; an application that embeds the packages owns the process, the listener and the deployment.
+A committed transaction is never lost: it is either in the spool of the primary side or it is already checkpointed into the primary database. The space of the write-ahead log is reused only after the spool has taken the increments.
 
-The two sides share one chain of segments. The chain carries an **epoch** (its generation) and **sequence numbers** (the counter of the transactions of the chain). The driver turns the committed transactions of the log into **increments**, the **spool** stores them in **segments**, and the protocol server of the primary side pushes the segments to the peers.
+SQLite Relay keeps a second copy of a live SQLite database in sync. The primary side reads the committed transactions out of the write-ahead log of the primary database, writes them into a durable spool as a stream of immutable segments and pushes the segments to the peers, which apply the pages of the increments into a plain SQLite file that is a copy of the primary database. The repository ships Go packages, the program `sqlite-relay` that runs a role of a relay and one example program, `examples/relay`, that runs both sides of a relay in one process. The releases of the repository carry the program as a prebuilt binary; an application that embeds the packages owns the process, the listener and the deployment.
 
-A **peer** is a remote end that consumes the chain. It may be a cold backup or a read-only replica. The primary side serves every peer that connects, each peer has an acknowledgement of its own and a segment is collected when every peer acknowledged it. A primary side that never had a peer waits: it captures nothing and the write-ahead log of the primary database behaves like the log of a plain SQLite database.
+The two sides share one stream of segments. The stream carries an **epoch** (its generation) and **sequence numbers** (the counter of the transactions of the stream). The driver turns the committed transactions of the log into **increments**, the **spool** stores them in **segments**, and the protocol server of the primary side pushes the segments to the peers.
+
+A **peer** is a remote end that consumes the stream. It may be a cold backup or a read-only replica. The primary side serves every peer that connects, each peer has an acknowledgement of its own and a segment is collected when every peer acknowledged it. A primary side that never had a peer waits: it captures nothing and the write-ahead log of the primary database behaves like the log of a plain SQLite database.
+
+The relay speaks the language of replication: the spool is the binlog of the primary side, the capture acknowledgement is the write into the binlog, the acknowledgement of a peer is the executed position of a replica, the epoch is the generation of the stream and giving the stream up is a full resynchronization.
 
 ```mermaid
 flowchart LR
@@ -51,7 +55,7 @@ flowchart LR
   the increments in the write-ahead log next to its database.
 - **Not a point-in-time-recovery tool.** The backup keeps no history: a
   snapshot replaces the old backup database, so the backup holds the state
-  of the chain and not a series of points in time.
+  of the stream and not a series of points in time.
 
 ## Installation
 
@@ -105,7 +109,7 @@ committed transactions out of the write-ahead log through it. The hook exists
 only in the fork: upstream `mattn/go-sqlite3` v1.14.53 does not carry it, so
 the program does not compile without the `replace`.
 
-The toolchain is Go 1.27 or later, the version of the `go 1.27` directive of
+The build needs Go 1.27 or later, the version of the `go 1.27` directive of
 the `go.mod` of this repository.
 
 ## Quick start
@@ -156,11 +160,11 @@ return peer.Run(ctx, ln)
 
 The application closes the source runtime first and the store second. The
 runtime captures the transactions that are still pending, writes them into the
-spool and marks the chain of the segments as complete, and it can only do
+spool and marks the stream of the segments as complete, and it can only do
 that while the write-ahead log of the primary database is still there: the
 store removes the log when it closes its last connection. The application
 stops writing to the primary database before it closes the runtime, because a
-transaction that is committed afterwards is not in the chain.
+transaction that is committed afterwards is not in the stream.
 
 ### The business code
 
@@ -270,7 +274,7 @@ return peer.Run(ctx, "10.0.0.5:9000")
 ```
 
 The replica is a SQLite database in the write-ahead log mode. The relay
-writes the increments of the chain into the log next to it, so a reader that
+writes the increments of the stream into the log next to it, so a reader that
 opens the database sees the committed transactions and never half a
 transaction. The business opens the database read-only:
 
@@ -279,7 +283,7 @@ db, err := sql.Open("sqlite3", "file:/var/lib/relay/replicas/app.db/replica.db?m
 ```
 
 A connection that writes to the replica checkpoints the log when it closes
-and removes it: the increments of the chain would be lost. The relay notices
+and removes it: the increments of the stream would be lost. The relay notices
 that the database of the replica was written by another process and stops.
 
 The relay checkpoints the log when it grew past
@@ -312,7 +316,7 @@ write their status into `<root>/<database>/status.json` and their log into
 the standard error.
 
 The cold backup may take full copies of the primary database instead of the
-increments of the chain: the flag `-full` asks for it and the flag
+increments of the stream: the flag `-full` asks for it and the flag
 `-full-interval` sets the time between two copies, a duration like `6h`, 24
 hours by default. The copy replaces the whole database, so a business that
 reads the file at the moment of the replacement reads the old file and has to
@@ -358,12 +362,12 @@ peers:
 | `role` | the role of the peer: `backup` for the cold backup, `slave` for the replica |
 | `root` | the directory of the peer: the database, its state and the status of the peer live below it |
 | `token` | the path of the file that holds the shared token |
-| `database` | the name of the database of the deployment, the identity of the chain |
+| `database` | the name of the database of the deployment, the identity of the stream |
 | `stream` | the number of the stream of the deployment |
 | `peer-id` | the name of the peer: the source tells the peers of a deployment apart by it |
 | `addr` | the address of the source, `host:port` |
 | `verify` | check the integrity of the database before a snapshot is installed, off by default |
-| `full` | take a full copy of the primary database instead of the increments of the chain; it belongs to the cold backup alone |
+| `full` | take a full copy of the primary database instead of the increments of the stream; it belongs to the cold backup alone |
 | `full-interval` | the time between two full copies of the database, a duration like `6h`, 24h by default; it belongs to the cold backup alone |
 | `checkpoint-bytes` | the size the log of the replica may grow to, 4 MB by default; it belongs to the replica alone |
 
@@ -458,10 +462,11 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `source.Peer.Stats().Peers` (`source.PeerStat`) | `UnackedAge` | the age of the oldest of those segments |
 | `source.Peer.Stats()` | `Pending` | the work the spool holds: the segments that are not published yet, the bytes of the closed segments, the bytes of the segment that is open, the age of the oldest one and whether the spool should sync |
 | `source.Peer.Stats()` | `SpoolFull` | the spool reached its limit and the capture stands still |
+| `source.Peer.Stats().Driver` (`driver.Stats`) | `WALUnackedBytes` | the bytes the log holds that the consumer did not acknowledge |
 | `source.Peer.Stats()` | `Capturing` | the runtime captures the increments of the primary database |
-| `source.Peer.Stats()` | `SnapshotRequired` | the chain is broken and the peers need a new baseline |
-| `source.Peer.Stats()` | `SnapshotReason` | why the chain is broken |
-| `source.Peer.Stats()` | `Abandons` | the chains the runtime gave up |
+| `source.Peer.Stats()` | `SnapshotRequired` | the stream is broken and the peers need a new baseline |
+| `source.Peer.Stats()` | `SnapshotReason` | why the stream is broken |
+| `source.Peer.Stats()` | `Abandons` | the streams the runtime gave up |
 | `source.Peer.Stats()` | `Resyncs` | the resyncs the source asked the peers for |
 | `source.Peer.Stats()` | `Connected` | at least one peer is on the line |
 | `source.Peer.Stats()` | `LastError` | the description of the last failure |
@@ -485,8 +490,8 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `WarnBytes` | the size the spool warns about |
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `MaxBytes` | the size the spool may not grow beyond |
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `DiskFreeBytes` | the bytes left on the file system of the spool |
-| `source.Peer.Stats().Spool` (`spool.Stats`) | `Broken` | the chain of the segments has a hole |
-| `source.Peer.Stats().Spool` (`spool.Stats`) | `BrokenReason` | why the chain of the segments is broken |
+| `source.Peer.Stats().Spool` (`spool.Stats`) | `Broken` | the stream of the segments has a hole |
+| `source.Peer.Stats().Spool` (`spool.Stats`) | `BrokenReason` | why the stream of the segments is broken |
 | `store.Store.Stats()` | `Uptime` | the time since the store was opened |
 | `store.Store.Stats()` | `Transactions` | the write transactions the writer dispatched |
 | `store.Store.Stats()` | `TransactionRate` | the write transactions of the window per second |
@@ -516,7 +521,7 @@ The replica database of the replica side, below `slave.Config.Root`:
 The state of the program comes from two places. `store.Store.Stats()` reports
 the primary database: the throughput of the business, the latencies of the
 writes and of the reads, the slow statements and the state of the capture.
-`source.Peer.Stats()` reports the relay: the chain, the spool and the state of
+`source.Peer.Stats()` reports the relay: the stream, the spool and the state of
 every peer.
 
 The spool of the primary side grows while a peer is offline: the source
@@ -539,21 +544,24 @@ driver in the meantime, so the frames of the write-ahead log stay in the log.
 
 The write-ahead log of the primary database has a limit of its own:
 `driver.WithWALMaxBytes` and `store.WithWALMaxBytes` set it, 512 megabytes by
-default. The driver reclaims the log without waiting for the acknowledgement
-of the consumer when it grows over the limit: the frames that were not
-captured are lost and the peers take a new baseline. The primary database
-comes first.
+default. The driver reclaims the log over the limit while a consumer holds
+the frames of the log: it waits for the acknowledgement of the consumer and
+writes the frames back when the consumer has taken them. A consumer that does
+not catch up keeps the log big: the frames stay in the log, the log grows and
+the runtime reports it. A driver that nobody consumes writes the whole log
+back: the frames are of no use to anybody.
 
-The log of the primary database does not wait for a peer that is gone. The
-limit of that log is the limit of the driver: when the live frames of the log
-grow past it while the capture stands still, the runtime writes the log back
-into the primary database and gives the chain of the segments up. The limit of
-the spool has to be the bigger one: the spool and the log live on different
-disks and the runtime refuses a configuration whose limits contradict each
-other. A transaction that is bigger than the whole spool gives the chain up
-as well: it never fits into the spool. The peers need a new baseline then,
-they take a snapshot of the primary database when they come back.
-`source.Peer.Stats().Abandons` counts the chains that were given up.
+The runtime gives the stream of the segments up when the log holds more bytes
+that are not in the spool yet than the spool may hold. The log of the primary
+database does not wait for a peer that is gone: the runtime writes the log
+back into the primary database, raises the epoch and the peers take a new
+baseline. The limit of the spool is the budget of that decision: the spool and
+the log live on different disks and the runtime refuses a configuration whose
+limits contradict each other. A spool that holds nothing that is durable has
+no stream to give up. A transaction that is bigger than the whole spool gives
+the stream up as well: it never fits into the spool. The peers need a new
+baseline then, they take a snapshot of the primary database when they come
+back. `source.Peer.Stats().Abandons` counts the streams that were given up.
 
 SQLite has no slow query log. The store writes one when
 `store.WithSlowLog` is set: the threshold is the time a statement has to
@@ -597,15 +605,15 @@ slowest one took.
    WAL hook of that connection: the driver puts the hook back, but the frames
    that were written back in the meantime are gone from the log.
 2. **Do not write to the primary database while the source runtime is
-   closed.** The chain of the segments has to cover the primary database when
+   closed.** The stream of the segments has to cover the primary database when
    the runtime closes. A transaction that is committed afterwards is not in
-   the chain, the write-ahead log that holds it is reset when the driver
+   the stream, the write-ahead log that holds it is reset when the driver
    closes and the runtime cannot see it: the peers need a new baseline.
 3. **Pause the backup before another program reads the backup database.** The
    relay writes the file of the backup database while the backup is in sync,
    so a reader that opens it in that moment can see a torn page.
 4. **Do not write to the backup database.** A write of the business is not
-   part of the chain and it is lost with the next snapshot. A business that
+   part of the stream and it is lost with the next snapshot. A business that
    needs to write takes a copy of the file and works on the copy.
 5. **The backup keeps no history.** The backup does not keep the old
    versions of the backup database: a snapshot replaces it and the old one is
@@ -628,7 +636,7 @@ slowest one took.
   write-ahead log, the invariants of the managed connections, the store of
   the business and the statistics.
 - [docs/source.md](docs/source.md) — the primary side: the capture, the
-  acknowledgements, the restart and the continuity of the chain.
+  acknowledgements, the restart and the continuity of the stream.
 - [docs/backup.md](docs/backup.md) — the backup side: the installation of a
   snapshot, the pause and the resume, the state file.
 - [docs/slave.md](docs/slave.md) — the replica side: the log of the replica,

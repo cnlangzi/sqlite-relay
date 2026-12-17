@@ -3,11 +3,11 @@
 // The backup owns the backup database: a plain SQLite file that holds a copy
 // of the primary database of the source. While the backup is in sync the
 // relay holds the file to itself. It writes the pages of the transactions
-// of the chain into the file, it does not open the file with SQLite and it
+// of the stream into the file, it does not open the file with SQLite and it
 // leaves no -wal and no -shm file behind.
 //
 // The backup asks for a snapshot when it has no baseline. The source sends
-// the snapshot, the backup installs it and the increments of the chain that
+// the snapshot, the backup installs it and the increments of the stream that
 // follow the baseline of the snapshot bring the backup up to date.
 //
 // The backup can be paused. A paused backup does not touch its database any
@@ -38,7 +38,7 @@ const (
 // The states of a backup.
 const (
 	// StateSyncing means that the backup applies the increments of the
-	// chain.
+	// stream.
 	StateSyncing = "syncing"
 	// StatePaused means that the backup does not touch its database.
 	StatePaused = "paused"
@@ -64,11 +64,11 @@ type Stats struct {
 	State string
 	// Mode is the mode of the backup: incremental or full. A backup in the
 	// full mode holds a copy of the primary database and not the increments
-	// of the chain.
+	// of the stream.
 	Mode string
 	// AppliedSeq is the sequence number the backup applied and persisted.
 	AppliedSeq uint64
-	// Epoch is the generation of the chain the backup is part of.
+	// Epoch is the generation of the stream the backup is part of.
 	Epoch uint64
 	// LastAck is the time of the last acknowledgement the backup sent.
 	LastAck time.Time
@@ -104,7 +104,7 @@ type Stats struct {
 // Peer is the backup end of a relay.
 //
 // The peer owns the backup database, the state of the backup and the
-// connection to the source. It applies the increments of the chain, it
+// connection to the source. It applies the increments of the stream, it
 // installs the snapshot that establishes the baseline and it pauses the
 // backup so that a business program may read the backup database.
 type Peer struct {
@@ -202,12 +202,12 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 
 // Run dials the source and applies the increments it pushes.
 //
-// The run ends when the context is done. A chain that is not continuous any
+// The run ends when the context is done. A stream that is not continuous any
 // more does not end the run: the peer asks for a new snapshot and it opens
 // the connection again.
 //
 // A backup that was paused before it was started tells the source about the
-// pause again, so that the source does not push the increments of the chain
+// pause again, so that the source does not push the increments of the stream
 // into a database that the business owns.
 func (p *Peer) Run(ctx context.Context, addr string) error {
 	if p.isPaused() {
@@ -225,7 +225,7 @@ func (p *Peer) Run(ctx context.Context, addr string) error {
 
 // Pause stops the backup and hands the backup database to the business.
 //
-// The source stops pushing the increments of the chain, the applier stops at
+// The source stops pushing the increments of the stream, the applier stops at
 // the boundary of a segment, the applied sequence number is persisted and
 // the file of the backup database is closed. The backup database is not
 // touched any more when the call returns.
@@ -254,13 +254,13 @@ func (p *Peer) Pause(ctx context.Context) error {
 	return nil
 }
 
-// Resume takes the backup database back and continues the chain.
+// Resume takes the backup database back and continues the stream.
 //
 // The file of the backup database is opened again and the source continues
 // after the sequence number the backup applied and persisted. The business
 // has to close its connections to the backup database before the resume.
 //
-// A backup whose chain was reset while it was paused has no baseline any
+// A backup whose stream was reset while it was paused has no baseline any
 // more. The pause ends and the backup asks for a new baseline, the resume
 // reports it with ErrSnapshotRequired.
 //
@@ -348,7 +348,7 @@ func (p *Peer) Stats() Stats {
 
 // requireSnapshot tells the applier that its baseline is not valid any more.
 //
-// The chain of the source is not continuous any more, only a new snapshot
+// The stream of the source is not continuous any more, only a new snapshot
 // brings the backup back.
 func (p *Peer) requireSnapshot(err error) {
 	p.mu.Lock()

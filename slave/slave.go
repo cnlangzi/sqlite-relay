@@ -2,12 +2,12 @@
 //
 // The replica is a read-only copy of the primary database of the source. It
 // is a SQLite database in the write-ahead log mode: the applier writes the
-// transactions of the chain into the log next to it and the business reads
+// transactions of the stream into the log next to it and the business reads
 // the replica while the relay writes to it. SQLite reads a transaction of
 // the log as a whole, a reader never sees half a transaction.
 //
 // The replica asks for a snapshot when it has no baseline. The source sends
-// the snapshot, the replica installs it and the increments of the chain that
+// the snapshot, the replica installs it and the increments of the stream that
 // follow the baseline of the snapshot bring the replica up to date.
 //
 // A new baseline replaces the database of the replica and the log next to
@@ -15,7 +15,7 @@
 //
 // The business opens the replica read-only. A connection that writes to the
 // replica checkpoints the log when it closes and removes it: the increments
-// of the chain would be lost. The applier notices that the database of the
+// of the stream would be lost. The applier notices that the database of the
 // replica was written by another process and stops.
 package slave
 
@@ -65,7 +65,7 @@ type Config struct {
 type Stats struct {
 	// AppliedSeq is the sequence number the replica applied and persisted.
 	AppliedSeq uint64
-	// Epoch is the generation of the chain the replica is part of.
+	// Epoch is the generation of the stream the replica is part of.
 	Epoch uint64
 	// LastAck is the time of the last acknowledgement the replica sent.
 	LastAck time.Time
@@ -109,7 +109,7 @@ type Stats struct {
 //
 // The peer owns the replica database, the log next to it, the state of the
 // replica and the connection to the source. It applies the increments of the
-// chain, it installs the snapshot that establishes the baseline and it
+// stream, it installs the snapshot that establishes the baseline and it
 // checkpoints the log so that it does not grow for ever.
 type Peer struct {
 	cfg Config
@@ -144,7 +144,7 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 		return nil, errors.New("slave: the database ID is empty")
 	}
 	if cfg.Protocol.Mode == protocol.ModeFull {
-		return nil, errors.New("slave: the replica does not support the full mode, it serves the increments of the chain")
+		return nil, errors.New("slave: the replica does not support the full mode, it serves the increments of the stream")
 	}
 	dir := filepath.Join(cfg.Root, cfg.Protocol.DatabaseID)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -219,7 +219,7 @@ func openApplier(cfg Config, dir, dbPath, statePath string, st *state) (*applier
 
 // Run dials the source and applies the increments it pushes.
 //
-// The run ends when the context is done. A chain that is not continuous any
+// The run ends when the context is done. A stream that is not continuous any
 // more does not end the run: the replica asks for a new snapshot and it
 // opens the connection again.
 func (p *Peer) Run(ctx context.Context, addr string) error {
@@ -264,7 +264,7 @@ func (p *Peer) Stats() Stats {
 
 // requireSnapshot tells the applier that its baseline is not valid any more.
 //
-// The chain of the source is not continuous any more, only a new snapshot
+// The stream of the source is not continuous any more, only a new snapshot
 // brings the replica back.
 func (p *Peer) requireSnapshot(err error) {
 	p.mu.Lock()

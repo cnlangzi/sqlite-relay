@@ -35,7 +35,7 @@ func (p *Peer) gcLoop(ctx context.Context) {
 			p.setError(err)
 			continue
 		}
-		// The chain of the segments is given up when the log of the primary
+		// The stream of the segments is given up when the log of the primary
 		// database grew past its limit and the capture stands still.
 		if err := p.abandonIfTooLarge(ctx); err != nil {
 			if ctx.Err() != nil {
@@ -84,8 +84,8 @@ func (p *Peer) collect(ctx context.Context) error {
 		}
 		if !p.releaseLaggard() {
 			// The spool is too large and no peer is behind another one. A
-			// runtime with a single peer that does not apply the chain holds
-			// the chain back: the chain is of no use to it and the space is
+			// runtime with a single peer that does not apply the stream holds
+			// the stream back: the stream is of no use to it and the space is
 			// free again. The peer finds the gap when it comes back and it
 			// takes a new baseline.
 			if p.singlePeerStuck() {
@@ -107,13 +107,13 @@ func (p *Peer) collect(ctx context.Context) error {
 
 // neverHadPeer reports that no peer ever connected to the source.
 //
-// The peers of the spool are the ones that consumed the chain before the
+// The peers of the spool are the ones that consumed the stream before the
 // runtime started, the peers of the protocol are the ones that showed up
 // since. A source that never had a peer has no backup to keep: the segments
 // of the spool are of no use to anyone.
 //
-// A full peer does not consume the chain: it is not a peer that holds the
-// chain back.
+// A full peer does not consume the stream: it is not a peer that holds the
+// stream back.
 //
 // A peer that is on the line but that did not finish its handshake is not
 // known yet: the collection may take the segments it is about to ask for. It
@@ -123,7 +123,7 @@ func (p *Peer) neverHadPeer(acks []spool.PeerAck) bool {
 		return false
 	}
 	if p.drv.Capturing() {
-		// The runtime captures: the chain of the segments belongs to the
+		// The runtime captures: the stream of the segments belongs to the
 		// peers that take a baseline.
 		return false
 	}
@@ -161,11 +161,11 @@ func (p *Peer) collectFreely(ctx context.Context) error {
 // persisted the segments up to that sequence number.
 //
 // The acknowledgement of a peer that belongs to another generation of the
-// chain is not written: the number of the old chain says nothing about the
+// stream is not written: the number of the old stream says nothing about the
 // segments of the new one and it may not be used to collect them.
 //
 // The acknowledgement of a full peer is not written either: the peer does
-// not consume the chain and a runtime that only had full peers does not
+// not consume the stream and a runtime that only had full peers does not
 // capture when it starts again.
 func (p *Peer) storeAcks(ctx context.Context) error {
 	epoch := p.sp.Epoch()
@@ -195,13 +195,13 @@ func (p *Peer) storeAcks(ctx context.Context) error {
 // gcThreshold returns the sequence number every peer that is not released
 // acknowledged.
 //
-// A peer whose acknowledgement belongs to another generation of the chain
-// counts as zero: it has to acknowledge the chain of the source again.
+// A peer whose acknowledgement belongs to another generation of the stream
+// counts as zero: it has to acknowledge the stream of the source again.
 //
 // The threshold never names a sequence number that no peer acknowledged: the
-// segments at the end of the chain are needed by the peers that are on the
-// line. Every peer that is released is an exception: the chain belongs to
-// nobody then and the end of the chain may be collected.
+// segments at the end of the stream are needed by the peers that are on the
+// line. Every peer that is released is an exception: the stream belongs to
+// nobody then and the end of the stream may be collected.
 func (p *Peer) gcThreshold(acks []spool.PeerAck) uint64 {
 	epoch := p.sp.Epoch()
 	min := uint64(math.MaxUint64)
@@ -215,12 +215,12 @@ func (p *Peer) gcThreshold(acks []spool.PeerAck) uint64 {
 	}
 	if min == math.MaxUint64 {
 		if len(acks) == 0 {
-			// No peer acknowledged anything yet: the segments of the chain
+			// No peer acknowledged anything yet: the segments of the stream
 			// are the data the peers that connect need.
 			return 0
 		}
-		// Every peer was released: the threshold is the end of the chain.
-		// The segments of the chain are of no use to the peers any more,
+		// Every peer was released: the threshold is the end of the stream.
+		// The segments of the stream are of no use to the peers any more,
 		// a peer that comes back finds the gap and takes a new baseline.
 		end, err := p.durableSeq()
 		if err != nil {
@@ -244,7 +244,7 @@ func (p *Peer) durableSeq() (uint64, error) {
 // effectiveSeq returns the sequence number a peer acknowledged.
 //
 // The acknowledgement of a peer that belongs to another generation of the
-// chain counts as zero.
+// stream counts as zero.
 func effectiveSeq(ackEpoch, ackSeq, epoch uint64) uint64 {
 	if ackEpoch != epoch {
 		return 0
@@ -298,14 +298,14 @@ func (p *Peer) releaseLaggard() bool {
 }
 
 // stuckThreshold is the time the single peer of a runtime may not apply the
-// chain before the chain is of no use to it.
+// stream before the stream is of no use to it.
 const stuckThreshold = 5 * time.Second
 
 // singlePeerStuck reports that the runtime has a single peer that does not
-// apply the chain.
+// apply the stream.
 //
 // The peer has been on the line for a while and it did not acknowledge
-// anything: it is gone or it is stuck. The chain of the segments is of no use
+// anything: it is gone or it is stuck. The stream of the segments is of no use
 // to it and the space of the spool is free again.
 func (p *Peer) singlePeerStuck() bool {
 	acks, err := p.sp.PeerAcks()
@@ -314,7 +314,7 @@ func (p *Peer) singlePeerStuck() bool {
 	}
 	a := acks[0]
 	if a.Seq != 0 {
-		// The peer applies the chain.
+		// The peer applies the stream.
 		return false
 	}
 	return time.Since(a.UpdatedAt) > stuckThreshold
@@ -323,7 +323,7 @@ func (p *Peer) singlePeerStuck() bool {
 // rejoinCaughtUp releases the hold of the peers that caught up.
 //
 // A peer that was released and that acknowledged the sequence number of the
-// chain again holds the threshold back.
+// stream again holds the threshold back.
 func (p *Peer) rejoinCaughtUp() {
 	acks, err := p.sp.PeerAcks()
 	if err != nil {

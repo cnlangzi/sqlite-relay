@@ -7,16 +7,16 @@ import (
 	"testing"
 )
 
-// TestTheChainIsRebuiltWhenTheLogLostItsTail checks that the runtime starts
-// a new chain when the primary database lost the transactions the chain
+// TestTheStreamIsRebuiltWhenTheLogLostItsTail checks that the runtime starts
+// a new stream when the primary database lost the transactions the stream
 // holds.
 //
 // The tail of the write-ahead log is lost: the generation of the log did not
-// change and the log holds fewer frames than the chain. The marker of the
+// change and the log holds fewer frames than the stream. The marker of the
 // clean close does not help: the frames it names are gone.
-func TestTheChainIsRebuiltWhenTheLogLostItsTail(t *testing.T) {
+func TestTheStreamIsRebuiltWhenTheLogLostItsTail(t *testing.T) {
 	dir := t.TempDir()
-	cfg := chainConfig(t, dir)
+	cfg := streamConfig(t, dir)
 	d, path := newTestDriver(t, dir)
 	cfg.Driver = d
 
@@ -62,15 +62,15 @@ func TestTheChainIsRebuiltWhenTheLogLostItsTail(t *testing.T) {
 	}
 }
 
-// TestTheChainIsRebuiltWhenTheLogIsGone checks that the runtime starts a new
-// chain when the write-ahead log of the primary database is gone.
+// TestTheStreamIsRebuiltWhenTheLogIsGone checks that the runtime starts a new
+// stream when the write-ahead log of the primary database is gone.
 //
 // The log is gone: the primary database holds the state of the last checkpoint
-// and the generation of the log changed. The chain of the segments may have a
+// and the generation of the log changed. The stream of the segments may have a
 // hole: the peers need a new baseline.
-func TestTheChainIsRebuiltWhenTheLogIsGone(t *testing.T) {
+func TestTheStreamIsRebuiltWhenTheLogIsGone(t *testing.T) {
 	dir := t.TempDir()
-	cfg := chainConfig(t, dir)
+	cfg := streamConfig(t, dir)
 	d, path := newTestDriver(t, dir)
 	cfg.Driver = d
 
@@ -125,14 +125,14 @@ func TestTheChainIsRebuiltWhenTheLogIsGone(t *testing.T) {
 	}
 }
 
-// TestTheChainIsRebuiltWhenTheLogIsCorrupt checks that the runtime starts a
-// new chain when the write-ahead log of the primary database is corrupt.
+// TestTheStreamIsRebuiltWhenTheLogIsCorrupt checks that the runtime starts a
+// new stream when the write-ahead log of the primary database is corrupt.
 //
-// The frame of the last transaction of the chain is garbage: the log holds
-// fewer frames than the chain and the generation of the log did not change.
-func TestTheChainIsRebuiltWhenTheLogIsCorrupt(t *testing.T) {
+// The frame of the last transaction of the stream is garbage: the log holds
+// fewer frames than the stream and the generation of the log did not change.
+func TestTheStreamIsRebuiltWhenTheLogIsCorrupt(t *testing.T) {
 	dir := t.TempDir()
-	cfg := chainConfig(t, dir)
+	cfg := streamConfig(t, dir)
 	d, path := newTestDriver(t, dir)
 	cfg.Driver = d
 
@@ -161,7 +161,7 @@ func TestTheChainIsRebuiltWhenTheLogIsCorrupt(t *testing.T) {
 	checkpoint(t, keep)
 
 	// The database and its log are copied into another directory and the
-	// frame of the last transaction of the chain is garbage.
+	// frame of the last transaction of the stream is garbage.
 	broken := t.TempDir()
 	copyFile(t, path, filepath.Join(broken, testDatabaseID))
 	copyFile(t, path+"-wal", filepath.Join(broken, testDatabaseID+"-wal"))
@@ -188,7 +188,7 @@ func TestTheChainIsRebuiltWhenTheLogIsCorrupt(t *testing.T) {
 // the directory is writable again.
 func TestTheRuntimeReportsAReadOnlyDirectory(t *testing.T) {
 	dir := t.TempDir()
-	cfg := chainConfig(t, dir)
+	cfg := streamConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
 
@@ -238,20 +238,20 @@ func setReadOnly(t *testing.T, dir string, readOnly bool) {
 	}
 }
 
-// TestTheChainCounterOfTheEndOfTheChain checks the change counter of the end
-// of the chain.
+// TestTheStreamCounterOfTheEndOfTheStream checks the change counter of the end
+// of the stream.
 //
-// The counter is the one of the newest page 1 image the chain holds.
-func TestTheChainCounterOfTheEndOfTheChain(t *testing.T) {
+// The counter is the one of the newest page 1 image the stream holds.
+func TestTheStreamCounterOfTheEndOfTheStream(t *testing.T) {
 	dir := t.TempDir()
-	cfg := chainConfig(t, dir)
+	cfg := streamConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
 
 	p := startPeer(t, cfg)
-	// The chain is empty: the counter is unknown.
-	if c := chainChangeCounter(p.sp); c.known {
-		t.Errorf("the change counter of an empty chain is %d, want unknown", c.value)
+	// The stream is empty: the counter is unknown.
+	if c := streamChangeCounter(p.sp); c.known {
+		t.Errorf("the change counter of an empty stream is %d, want unknown", c.value)
 	}
 
 	// The transaction that created the table wrote page 1.
@@ -259,42 +259,42 @@ func TestTheChainCounterOfTheEndOfTheChain(t *testing.T) {
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq >= 1 }) {
 		t.Fatalf("the runtime captured %d transactions, want 1", p.Stats().CapturedSeq)
 	}
-	c := chainChangeCounter(p.sp)
+	c := streamChangeCounter(p.sp)
 	if !c.known {
-		t.Fatal("the change counter of the chain is unknown")
+		t.Fatal("the change counter of the stream is unknown")
 	}
 	primary, err := d.ChangeCounter()
 	if err != nil {
 		t.Fatalf("ChangeCounter: %v", err)
 	}
 	if c.value != primary {
-		t.Errorf("the change counter of the chain is %d, want %d", c.value, primary)
+		t.Errorf("the change counter of the stream is %d, want %d", c.value, primary)
 	}
 
 	// The transaction that follows did not write page 1: the counter of the
-	// chain does not move.
+	// stream does not move.
 	insert(t, d, "a")
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq >= 2 }) {
 		t.Fatalf("the runtime captured %d transactions, want 2", p.Stats().CapturedSeq)
 	}
-	c = chainChangeCounter(p.sp)
+	c = streamChangeCounter(p.sp)
 	if !c.known {
-		t.Fatal("the change counter of the chain is unknown")
+		t.Fatal("the change counter of the stream is unknown")
 	}
 	primary, err = d.ChangeCounter()
 	if err != nil {
 		t.Fatalf("ChangeCounter: %v", err)
 	}
 	if c.value != primary {
-		t.Errorf("the change counter of the chain is %d, want %d", c.value, primary)
+		t.Errorf("the change counter of the stream is %d, want %d", c.value, primary)
 	}
 }
 
-// TestTheChainCounterOfAnUnreadableSegment checks that the change counter of
-// the end of the chain is unknown when the segment cannot be read.
-func TestTheChainCounterOfAnUnreadableSegment(t *testing.T) {
+// TestTheStreamCounterOfAnUnreadableSegment checks that the change counter of
+// the end of the stream is unknown when the segment cannot be read.
+func TestTheStreamCounterOfAnUnreadableSegment(t *testing.T) {
 	dir := t.TempDir()
-	cfg := chainConfig(t, dir)
+	cfg := streamConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
 
@@ -313,7 +313,7 @@ func TestTheChainCounterOfAnUnreadableSegment(t *testing.T) {
 	if err := os.WriteFile(segs[0].Path, []byte("not a segment"), 0o644); err != nil {
 		t.Fatalf("write the segment: %v", err)
 	}
-	if c := chainChangeCounter(p.sp); c.known {
+	if c := streamChangeCounter(p.sp); c.known {
 		t.Errorf("the change counter of an unreadable segment is %d, want unknown", c.value)
 	}
 }

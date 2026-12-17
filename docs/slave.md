@@ -4,19 +4,19 @@ The slave is the replica end of a relay. It holds a copy of the primary
 database of the source: a SQLite database in the write-ahead log mode that
 the business reads while the relay writes to it.
 
-The relay writes the increments of the chain into the log next to the
+The relay writes the increments of the stream into the log next to the
 database. SQLite reads a transaction of the log as a whole, so a reader never
 sees half a transaction: it sees the database as it was after the last
 transaction that reached the replica.
 
 The replica is allowed to lag behind the primary. The business that reads it
-sees the data of the chain up to the sequence number the replica applied, not
+sees the data of the stream up to the sequence number the replica applied, not
 the data of the primary. A read of the replica does not see the writes of the
 process: the replica offers no read-your-writes.
 
 The relay is the only writer of the replica. A program that writes to the
 replica checkpoints the log when it closes and removes it: the increments of
-the chain would be lost. The relay notices that the database of the replica
+the stream would be lost. The relay notices that the database of the replica
 was written by another process and stops.
 
 The primary side of a relay is described in [docs/source.md](source.md), the
@@ -35,7 +35,7 @@ sqlite-relay slave -root /var/lib/relay/replicas -token /etc/relay/token \
 |---|---|
 | `-root` | the directory of the replica: the database, its state and the status of the program live below it |
 | `-token` | the path of the file that holds the shared token |
-| `-database` | the name of the database of the deployment, the identity of the chain |
+| `-database` | the name of the database of the deployment, the identity of the stream |
 | `-stream` | the number of the stream of the deployment |
 | `-peer-id` | the name of the peer: the source tells the peers of a deployment apart by it |
 | `-addr` | the address of the source, `host:port` |
@@ -98,7 +98,7 @@ peers:
 | `role` | the role of the peer: `backup` for the cold backup, `slave` for the replica |
 | `root` | the directory of the peer: the database, its state and the status of the peer live below it |
 | `token` | the path of the file that holds the shared token |
-| `database` | the name of the database of the deployment, the identity of the chain |
+| `database` | the name of the database of the deployment, the identity of the stream |
 | `stream` | the number of the stream of the deployment |
 | `peer-id` | the name of the peer: the source tells the peers of a deployment apart by it |
 | `addr` | the address of the source, `host:port` |
@@ -148,7 +148,7 @@ sixteen bytes of the SHA-256 of its name.
 `replica.db` is a SQLite database in the write-ahead log mode: the header of
 the database says so and the relay refuses a snapshot that does not.
 
-`replica.db-wal` holds the increments of the chain that the replica applied
+`replica.db-wal` holds the increments of the stream that the replica applied
 and that are not in the database file yet. `replica.db-shm` holds the index
 of the log: SQLite builds it and the relay invalidates it when it writes
 frames into the log, so that SQLite builds it again from the log.
@@ -184,7 +184,7 @@ it is renamed over the target and the directory is synced.
 | `phase` | `empty`, `installing` or `ready` |
 | `databaseID` | the name of the database the replica holds |
 | `streamID` | the number of the stream the replica belongs to |
-| `epoch` | the generation of the chain the replica is part of |
+| `epoch` | the generation of the stream the replica is part of |
 | `appliedSeq` | the sequence number the replica applied and persisted |
 | `pageSize` | the size of the pages of the database |
 | `dbPath` | the path of the file of the replica database |
@@ -204,7 +204,7 @@ The phase tells what the replica holds:
 - `installing` means that a snapshot was on its way. The database of the
   replica is the old one until the installation is finished.
 - `ready` means that the replica has a baseline and that it applies the
-  increments of the chain to it.
+  increments of the stream to it.
 
 ## The business reads the replica
 
@@ -218,10 +218,10 @@ The rules of the service mode are:
 
 - **The replica database is read only.** The relay is the only writer of the
   replica. A connection that writes to it checkpoints the log when it closes
-  and removes it: the increments of the chain are lost. The relay notices
+  and removes it: the increments of the stream are lost. The relay notices
   that the database was written by another process and stops with
   `ErrForeignWrite`.
-- **The business reads the data of the chain, not the data of the primary.**
+- **The business reads the data of the stream, not the data of the primary.**
   The replica lags behind the primary: a read does not hold the writes of the
   process and it may return the state of the database as it was a moment
   ago.
@@ -236,7 +236,7 @@ The rules of the service mode are:
 ## The lag of the replica
 
 The lag of the replica is the distance between the sequence number it
-applied and the end of the chain of the source. The replica knows the first
+applied and the end of the stream of the source. The replica knows the first
 half of it, the source knows the second one.
 
 The status of the replica holds the sequence number it applied and the age
@@ -256,11 +256,11 @@ side: `source.Stats().Peers` holds the sequence number every peer applied
 and the number of the sequence numbers it did not apply (`LagSeq`).
 
 A replica that is far behind still serves the data it has. It catches up
-when the source pushes the segments of the chain again.
+when the source pushes the segments of the stream again.
 
 ## The log and the checkpoint
 
-The relay writes the increments of the chain into the log of the replica and
+The relay writes the increments of the stream into the log of the replica and
 it does not open the database with SQLite while it writes. It opens a
 connection when it checkpoints the log: the connection builds the index of
 the log and it writes the frames of the log back into the database file.
@@ -279,17 +279,17 @@ the log of that generation.
 
 A copy of the replica is a copy of a database and of the log next to it: the
 copy is only complete when both of them are copied together. The relay
-writes the increments of the chain into the log and it writes them into the
+writes the increments of the stream into the log and it writes them into the
 database file when it checkpoints the log, so the database file alone does
 not hold the transactions that are still in the log.
 
 The relay checkpoints the log when it grew past its threshold. A copy that
-is taken while the log holds frames of the chain needs the log next to the
+is taken while the log holds frames of the stream needs the log next to the
 database.
 
-## The chain that breaks
+## The stream that breaks
 
-The chain of the source is not continuous any more when the source resets
+The stream of the source is not continuous any more when the source resets
 its spool, when the source cannot provide the sequence number the replica
 needs or when a segment does not hold what it says. The source answers with
 a `ResyncRequired` and the session ends.
@@ -297,7 +297,7 @@ a `ResyncRequired` and the session ends.
 The replica asks for a new snapshot in the hello of its next connection, the
 source produces one and the replica installs it over the old database. The
 replica adopts the epoch of the new snapshot. The old database is not kept:
-the replica holds the state of the chain it is part of.
+the replica holds the state of the stream it is part of.
 
 The installation of a snapshot replaces the database and removes the log and
 the shared memory of the generation that is replaced. The readers of the
@@ -306,7 +306,7 @@ holds the old file open reads a file that the relay does not write to any
 more.
 
 The replica does not wait for a human: the source is at the other end of the
-chain and a new baseline is one automatic step.
+stream and a new baseline is one automatic step.
 
 ## The durability
 
@@ -331,7 +331,7 @@ skipped.
 | Field | Meaning |
 |---|---|
 | `AppliedSeq` | the sequence number the replica applied and persisted |
-| `Epoch` | the generation of the chain the replica is part of |
+| `Epoch` | the generation of the stream the replica is part of |
 | `LastAck` | the time of the last acknowledgement the replica sent |
 | `Lag` | the time since the last acknowledgement |
 | `Connected` | the source is on the line |
@@ -356,7 +356,7 @@ every run.
 ### A business that writes the replica
 
 The relay is the only writer of the replica. A write of the business is not
-part of the chain and it is lost with the next snapshot. A business that
+part of the stream and it is lost with the next snapshot. A business that
 needs to write takes a copy of the replica and works on the copy.
 
 ### A replica that is promoted to a primary

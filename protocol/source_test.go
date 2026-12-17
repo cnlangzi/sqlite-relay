@@ -898,7 +898,7 @@ func TestTheSourceServesSeveralPeers(t *testing.T) {
 
 // TestTheSourceIgnoresTheAppliedSequenceOfAPeerThatAsksForASnapshot checks
 // that a peer that asks for a snapshot does not count the sequence number it
-// names: it belongs to the chain the peer came from.
+// names: it belongs to the stream the peer came from.
 func TestTheSourceIgnoresTheAppliedSequenceOfAPeerThatAsksForASnapshot(t *testing.T) {
 	cfg := testConfig(t)
 	src := &fakeSource{}
@@ -921,7 +921,7 @@ func TestTheSourceIgnoresTheAppliedSequenceOfAPeerThatAsksForASnapshot(t *testin
 // a peer whose name may not be used.
 //
 // The name of a peer is the name of the file that holds its acknowledgement:
-// a peer that does not name itself may not consume the chain.
+// a peer that does not name itself may not consume the stream.
 func TestTheSourceRejectsAPeerWithoutAUsableName(t *testing.T) {
 	for _, peerID := range []string{"", ".", "..", "a/b", `a\b`} {
 		t.Run(peerID, func(t *testing.T) {

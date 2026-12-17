@@ -18,7 +18,7 @@ import (
 // TestTheRuntimeCapturesNothingWhenNoPeerConnected checks that the runtime
 // captures nothing when no peer ever connected.
 //
-// The chain of the segments has no baseline: the runtime captures nothing and
+// The stream of the segments has no baseline: the runtime captures nothing and
 // the driver writes the frames of the log back on its own.
 func TestTheRuntimeCapturesNothingWhenNoPeerConnected(t *testing.T) {
 	dir := t.TempDir()
@@ -52,7 +52,7 @@ func TestTheRuntimeCapturesNothingWhenNoPeerConnected(t *testing.T) {
 // TestTheRuntimeCapturesWhenAPeerTakesItsBaseline checks that the capture
 // starts when the first peer takes its baseline.
 //
-// The chain of the segments starts over: the epoch is raised and a peer that
+// The stream of the segments starts over: the epoch is raised and a peer that
 // holds an old baseline has to take a new one.
 func TestTheRuntimeCapturesWhenAPeerTakesItsBaseline(t *testing.T) {
 	dir := t.TempDir()
@@ -71,23 +71,23 @@ func TestTheRuntimeCapturesWhenAPeerTakesItsBaseline(t *testing.T) {
 	if !waitFor(t, func() bool { return p.Stats().Capturing }) {
 		t.Fatalf("the runtime does not capture after the baseline: %+v", p.Stats())
 	}
-	// The transactions that follow the baseline enter the chain.
+	// The transactions that follow the baseline enter the stream.
 	insert(t, d, "a")
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq > 0 }) {
 		t.Fatalf("the runtime captured %d transactions, want more than 0", p.Stats().CapturedSeq)
 	}
-	// The peer belongs to the new chain: it did not need a resync.
+	// The peer belongs to the new stream: it did not need a resync.
 	if got := p.Stats().Resyncs; got != 0 {
 		t.Errorf("the runtime asked for %d resyncs, want none", got)
 	}
 
-	// A second peer joins the chain that is there: the epoch does not move.
+	// A second peer joins the stream that is there: the epoch does not move.
 	startTestPeer(t, cfg, "peer-2", &peerSink{epoch: epoch, limit: math.MaxUint64}, addr)
 	if !waitFor(t, func() bool { return len(p.Stats().Peers) == 2 }) {
 		t.Fatalf("the runtime knows %d peers, want 2", len(p.Stats().Peers))
 	}
 	if got := p.Stats().Spool.Epoch; got != epoch {
-		t.Errorf("the epoch of the chain is %d, want %d", got, epoch)
+		t.Errorf("the epoch of the stream is %d, want %d", got, epoch)
 	}
 }
 
@@ -125,12 +125,12 @@ func TestTheRuntimeKeepsCapturingAfterItsPeerWentAway(t *testing.T) {
 	}
 }
 
-// TestTheRuntimeResetsTheChainThatIsNotAlive checks that the runtime resets
-// the chain of the segments when it opens a chain that is not alive.
+// TestTheRuntimeResetsTheStreamThatIsNotAlive checks that the runtime resets
+// the stream of the segments when it opens a stream that is not alive.
 //
-// The epoch is raised: a peer that holds the baseline of the old chain gets a
+// The epoch is raised: a peer that holds the baseline of the old stream gets a
 // resync instead of waiting for increments that never come.
-func TestTheRuntimeResetsTheChainThatIsNotAlive(t *testing.T) {
+func TestTheRuntimeResetsTheStreamThatIsNotAlive(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
@@ -140,14 +140,14 @@ func TestTheRuntimeResetsTheChainThatIsNotAlive(t *testing.T) {
 	p := startRuntime(t, cfg)
 	epoch := p.Stats().Spool.Epoch
 
-	// The runtime starts again on the same spool: the chain is still not
+	// The runtime starts again on the same spool: the stream is still not
 	// alive and the epoch is raised once more.
 	if err := p.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	again := reopenRuntime(t, cfg)
 	if got := again.Stats().Spool.Epoch; got <= epoch {
-		t.Errorf("the epoch of the chain is %d, want more than %d", got, epoch)
+		t.Errorf("the epoch of the stream is %d, want more than %d", got, epoch)
 	}
 	if again.Stats().Capturing {
 		t.Error("the runtime captures without a baseline")
@@ -155,9 +155,9 @@ func TestTheRuntimeResetsTheChainThatIsNotAlive(t *testing.T) {
 }
 
 // TestThePeerThatHoldsAnOldBaselineGetsAResync checks that a peer that holds
-// the baseline of a chain that was reset gets a resync.
+// the baseline of a stream that was reset gets a resync.
 //
-// The peer waits for increments that never come otherwise: the chain of the
+// The peer waits for increments that never come otherwise: the stream of the
 // source starts over.
 func TestThePeerThatHoldsAnOldBaselineGetsAResync(t *testing.T) {
 	dir := t.TempDir()
@@ -169,15 +169,15 @@ func TestThePeerThatHoldsAnOldBaselineGetsAResync(t *testing.T) {
 	p, addr := startPeerAt(t, cfg)
 	epoch := p.Stats().Spool.Epoch
 
-	// The chain is reset: the epoch is raised.
-	if err := p.breakChain(context.Background(), errChainBroken); err != nil {
-		t.Fatalf("breakChain: %v", err)
+	// The stream is reset: the epoch is raised.
+	if err := p.breakStream(context.Background(), errStreamBroken); err != nil {
+		t.Fatalf("breakStream: %v", err)
 	}
 	if got := p.Stats().Spool.Epoch; got != epoch+1 {
-		t.Fatalf("the epoch of the chain is %d, want %d", got, epoch+1)
+		t.Fatalf("the epoch of the stream is %d, want %d", got, epoch+1)
 	}
 
-	// The peer that holds the baseline of the old chain is told that it needs
+	// The peer that holds the baseline of the old stream is told that it needs
 	// a new one.
 	_, errCh := startTestPeer(t, cfg, "peer-1", &peerSink{epoch: epoch, limit: math.MaxUint64, baselineTaken: true}, addr)
 	select {
@@ -190,14 +190,14 @@ func TestThePeerThatHoldsAnOldBaselineGetsAResync(t *testing.T) {
 	}
 }
 
-// TestTheRuntimeBreaksTheChainWithoutWritingABaseline checks that the runtime
-// does not write the file of a baseline when the chain of the segments
+// TestTheRuntimeBreaksTheStreamWithoutWritingABaseline checks that the runtime
+// does not write the file of a baseline when the stream of the segments
 // breaks.
 //
 // The peers ask for a baseline when they need one: the file is written then.
 // A directory of the snapshots that cannot be written does not stop the
-// runtime from breaking the chain.
-func TestTheRuntimeBreaksTheChainWithoutWritingABaseline(t *testing.T) {
+// runtime from breaking the stream.
+func TestTheRuntimeBreaksTheStreamWithoutWritingABaseline(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
@@ -215,7 +215,7 @@ func TestTheRuntimeBreaksTheChainWithoutWritingABaseline(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(cfg.SnapshotDir, 0o755) })
 
-	// The chain of the segments breaks.
+	// The stream of the segments breaks.
 	p.handleRoundError(context.Background(), driver.ErrSnapshotRequired)
 
 	st := p.Stats()
@@ -223,7 +223,7 @@ func TestTheRuntimeBreaksTheChainWithoutWritingABaseline(t *testing.T) {
 		t.Error("the runtime does not report that the peers need a new baseline")
 	}
 	if st.SnapshotReason == "" {
-		t.Error("the runtime does not explain why the chain is broken")
+		t.Error("the runtime does not explain why the stream is broken")
 	}
 	if st.LastError != "" {
 		t.Errorf("the runtime reports the failure %q, want none", st.LastError)
@@ -233,12 +233,12 @@ func TestTheRuntimeBreaksTheChainWithoutWritingABaseline(t *testing.T) {
 	}
 }
 
-// TestTheRuntimeWritesTheBaselineOfTheChain checks that the runtime writes
+// TestTheRuntimeWritesTheBaselineOfTheStream checks that the runtime writes
 // the file of a baseline when a peer asks for one.
 //
 // The file holds the state of the primary database: the peer installs it and
 // continues from there.
-func TestTheRuntimeWritesTheBaselineOfTheChain(t *testing.T) {
+func TestTheRuntimeWritesTheBaselineOfTheStream(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
 	d, path := newTestDriver(t, dir)
@@ -272,13 +272,13 @@ func TestTheRuntimeWritesTheBaselineOfTheChain(t *testing.T) {
 	}
 }
 
-// TestThePeerOfTheChainGetsAFreshBaseline checks that the peer of the chain
+// TestThePeerOfTheStreamGetsAFreshBaseline checks that the peer of the stream
 // does not get the copy of a full peer.
 //
 // A full peer wants the database as it is now: its copy is not the baseline
-// of the chain. The database may have changed since the copy was written and
-// the chain does not cover the changes in between.
-func TestThePeerOfTheChainGetsAFreshBaseline(t *testing.T) {
+// of the stream. The database may have changed since the copy was written and
+// the stream does not cover the changes in between.
+func TestThePeerOfTheStreamGetsAFreshBaseline(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
 	d, path := newTestDriver(t, dir)
@@ -294,8 +294,8 @@ func TestThePeerOfTheChainGetsAFreshBaseline(t *testing.T) {
 	// The database changed after the copy was taken.
 	insert(t, d, "b")
 
-	// The peer of the chain gets a baseline that holds the change.
-	sink := &peerSink{epoch: chainEpoch(src), limit: math.MaxUint64}
+	// The peer of the stream gets a baseline that holds the change.
+	sink := &peerSink{epoch: streamEpoch(src), limit: math.MaxUint64}
 	startTestPeer(t, cfg, "peer-1", sink, addr)
 	if !waitFor(t, sink.hasBaseline) {
 		t.Fatal("the peer did not take the baseline")
@@ -313,8 +313,8 @@ func TestThePeerOfTheChainGetsAFreshBaseline(t *testing.T) {
 // TestTheRuntimeCapturesWhileThePeerReadsTheBaseline checks that the capture
 // starts before the baseline reached the peer.
 //
-// The chain grows while the peer reads the file of the baseline: the
-// transactions that follow the baseline enter the chain.
+// The stream grows while the peer reads the file of the baseline: the
+// transactions that follow the baseline enter the stream.
 func TestTheRuntimeCapturesWhileThePeerReadsTheBaseline(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
@@ -339,12 +339,12 @@ func TestTheRuntimeCapturesWhileThePeerReadsTheBaseline(t *testing.T) {
 	sink.releaseBaseline()
 }
 
-// TestTheChainHoldsOneBaseline checks that the peers that ask for a baseline
+// TestTheStreamHoldsOneBaseline checks that the peers that ask for a baseline
 // share the file of it.
 //
-// The chain of the segments holds one baseline: the file of it is written
+// The stream of the segments holds one baseline: the file of it is written
 // once and it is removed when the last peer that reads it is done.
-func TestTheChainHoldsOneBaseline(t *testing.T) {
+func TestTheStreamHoldsOneBaseline(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
 	d, path := newTestDriver(t, dir)
@@ -369,7 +369,7 @@ func TestTheChainHoldsOneBaseline(t *testing.T) {
 	}
 	seen, max := stop()
 
-	// The chain holds one baseline: the directory never holds two files.
+	// The stream holds one baseline: the directory never holds two files.
 	if seen == 0 {
 		t.Error("the runtime wrote no file of the baseline")
 	}
@@ -469,7 +469,7 @@ func TestTheRuntimeRemovesTheFileOfTheBaselineWhenItCloses(t *testing.T) {
 	sink.releaseBaseline()
 }
 
-// baselineSink is a sink that takes the baseline of the chain and holds it
+// baselineSink is a sink that takes the baseline of the stream and holds it
 // back.
 //
 // The file of the baseline stays on the disk while the peer reads it: the

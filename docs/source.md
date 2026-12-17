@@ -11,7 +11,11 @@ increments are not lost and the business keeps writing.
 
 ## The two sides of a relay
 
-A relay has two sides that share one chain of segments.
+A committed transaction is never lost: it is either in the spool or it is
+already checkpointed into the primary database. The space of the write-ahead
+log is reused only after the spool has taken the increments.
+
+A relay has two sides that share one stream of segments.
 
 The **primary side** runs the driver, the spool and the source runtime. It
 holds the primary database and the spool of its increments. The driver reads
@@ -21,26 +25,32 @@ the peers.
 
 The **backup side** runs the backup runtime. It holds the backup database,
 a plain SQLite file that is a copy of the primary database. It applies the
-segments of the chain into that file and it acknowledges the sequence number
+segments of the stream into that file and it acknowledges the sequence number
 it applied. The backup side is described in [docs/backup.md](backup.md).
 
 The primary side serves every peer that connects. A cold backup and a
-read-only replica consume the same chain: each of them has its own
+read-only replica consume the same stream: each of them has its own
 acknowledgement and each of them resumes at the sequence number it applied.
 The replica is described in [docs/slave.md](slave.md).
 
-The two sides share the sequence number and the epoch of the chain.
+The two sides share the sequence number and the epoch of the stream.
 
 - The **sequence number** is a number the spool hands out. It counts the
-  transactions of the chain, it survives a restart of the source and it is
+  transactions of the stream, it survives a restart of the source and it is
   the unit of both acknowledgements. On the primary side the sequence number
   names a transaction of the spool, on the peer side it names a transaction
   that is applied and persisted in the database of the peer.
-- The **epoch** is the generation of the chain. The source raises it when the
-  chain is reset, and the peer adopts the epoch of the baseline it
+- The **epoch** is the generation of the stream. The source raises it when the
+  stream is reset, and the peer adopts the epoch of the baseline it
   installed. The two sides only compare sequence numbers of the same epoch:
-  the source refuses a peer that belongs to another generation of the chain
+  the source refuses a peer that belongs to another generation of the stream
   and it answers with a `ResyncRequired`.
+
+The relay speaks the language of replication: the spool is the binlog of the
+primary side, the capture acknowledgement is the write into the binlog, the
+acknowledgement of a peer is the executed position of a replica, the epoch is
+the generation of the stream and giving the stream up is a full
+resynchronization.
 
 A peer that is paused holds its database for the business. The
 source keeps capturing the increments of the primary database while the
@@ -98,13 +108,13 @@ if err := p.Run(ctx, ln); err != nil {
 
 ## The capture
 
-The runtime captures the increments of the primary database while the chain of
+The runtime captures the increments of the primary database while the stream of
 the segments has a baseline. A runtime that starts without one captures
 nothing: the primary database is on its own and the write-ahead log behaves
 like the log of a plain SQLite database. The capture starts when the first
-peer that consumes the chain takes its baseline and it never stops afterwards.
+peer that consumes the stream takes its baseline and it never stops afterwards.
 A peer that takes full copies of the primary database does not consume the
-chain: the capture does not start for it.
+stream: the capture does not start for it.
 
 The capture is woken by the notifications of the driver and by the periodic
 scan. Both are a hint that there is something to capture. The boundary of an
@@ -129,16 +139,16 @@ is not used: it does not survive a restart.
 
 ### The baseline and the capture
 
-The chain of the segments needs a baseline: the state of the primary database
+The stream of the segments needs a baseline: the state of the primary database
 that the peers start from. The baseline is a file of the primary database and
-a boundary on the chain. The runtime does not produce the file before a peer
+a boundary on the stream. The runtime does not produce the file before a peer
 asks for it.
 
 A peer that takes full copies of the primary database does not take a
 baseline: its copy is the database as it is now and not the anchor of the
-chain.
+stream.
 
-A runtime that opens a chain that is not alive resets it: the segments are
+A runtime that opens a stream that is not alive resets it: the segments are
 gone, the epoch is raised and the capture is closed. The decision is made
 from the state of the spool: the acknowledgements of the peers and the durable
 acknowledgement of the spool are on the disk, a restart does not forget that
@@ -150,20 +160,20 @@ the driver. The driver writes the frames of the log back on its own: the log
 of the primary database stays as small as the log of a database that nobody
 watches.
 
-The capture starts when a peer that consumes the chain takes its baseline:
+The capture starts when a peer that consumes the stream takes its baseline:
 
 1. The capture is suspended and the round that is running ends.
 2. The driver takes the snapshot of the primary database. It moves the capture
    cursor of the driver to the boundary of the snapshot.
-3. The chain is drained to the boundary of the snapshot: the transactions that
-   were committed after the chain ended enter it.
+3. The stream is drained to the boundary of the snapshot: the transactions that
+   were committed after the stream ended enter it.
 4. The capture continues after the boundary.
 5. The runtime reports that the peers do not need a new baseline any more.
 
-The epoch of the chain is raised when the chain is reset. A peer that holds
-the baseline of the old chain gets a resync and takes a new one.
+The epoch of the stream is raised when the stream is reset. A peer that holds
+the baseline of the old stream gets a resync and takes a new one.
 
-The chain holds one baseline: the peers that ask for one share the file of
+The stream holds one baseline: the peers that ask for one share the file of
 it. The file is removed when the last peer that reads it is done.
 
 `Stats` reports whether the runtime captures.
@@ -179,20 +189,22 @@ of the log stay in the log.
 
 A transaction that is bigger than the whole spool is refused in another way:
 it does not fit into the spool, not even when the spool is empty, so the
-room the peers give back does not help. The runtime gives the chain of the
+room the peers give back does not help. The runtime gives the stream of the
 segments up when the spool refuses a transaction this way, see
-[the chain that is given up](#the-chain-that-is-given-up).
+[the stream that is given up](#the-stream-that-is-given-up).
 
 The write-ahead log of the primary database has a limit of its own: the
-driver reclaims the log without waiting for the acknowledgement of the
-capture when it grows over it. The frames that were not captured are lost and
-the chain breaks: the peers take a new baseline.
+driver reclaims the log over it while the runtime holds the frames of the log.
+The reclaim waits for the capture acknowledgement of the runtime and gives up
+when the acknowledgement does not come in time. The frames the runtime did not
+acknowledge stay in the log and the log grows.
 
 The frames of the log stay in the log while the spool is full and the log
-grows. The runtime gives the chain of the segments up when the live frames of
-the log grow past the limit of the driver, see
-[the chain that is given up](#the-chain-that-is-given-up). The driver and the
-runtime count the same frames: the driver reaches its limit first.
+grows. The runtime gives the stream of the segments up when the log holds
+more bytes that are not in the spool yet than the spool may hold, see
+[the stream that is given up](#the-stream-that-is-given-up). The budget of
+that decision is the limit of the spool: the log may not hold more bytes
+outside of the spool than the spool may hold.
 
 The capacity and the age of the backlog are reported by the statistics of the
 runtime.
@@ -212,7 +224,9 @@ The **capture acknowledgement** says that the increments are in the local
 spool. It is handed to the driver as soon as the increments crossed the
 persistence barrier of the spool. It does not wait for the peers: the
 driver may write the frames of the log back into the primary database and the
-WAL does not grow while the peers are away.
+WAL does not grow while the peers are away. The frames of the log are only
+reused after the acknowledgement: a committed transaction is in the spool or
+it is already in the primary database, never in neither of them.
 
 The **peer acknowledgement** says that a peer applied the increments and
 persisted the sequence number. Every peer has an acknowledgement of its own.
@@ -227,12 +241,12 @@ spool holds more bytes than `WarnBytes`, the runtime lets the peer that is the
 most behind go: it does not hold the threshold back any more and the segments
 it did not apply are collected. The peer does not lose anything, it finds the
 gap when it comes back and it takes a new snapshot. When every peer is gone,
-the end of the chain is the threshold: the chain is of no use to the peers and
+the end of the stream is the threshold: the stream is of no use to the peers and
 the space is free again. The same holds for a runtime with a single peer that
-does not apply the chain: the chain is of no use to it.
+does not apply the stream: the stream is of no use to it.
 
 A runtime that has no baseline waits for a peer: it captures nothing and the
-segments of the spool stay empty. A peer that connects later has no chain to
+segments of the spool stay empty. A peer that connects later has no stream to
 catch up with: it asks for a baseline and the source sends it.
 
 ## The restart
@@ -259,51 +273,51 @@ from the log.
 
 ## The restart and the continuity
 
-The chain of the segments has to cover the primary database: a transaction
-that the chain does not hold is a transaction the peers do not get. The
+The stream of the segments has to cover the primary database: a transaction
+that the stream does not hold is a transaction the peers do not get. The
 write-ahead log is reset when the last connection of the primary database
 closes. A reset starts a new generation of the log: the frame numbers start
-over and the transactions that the chain does not hold are gone.
+over and the transactions that the stream does not hold are gone.
 
-The runtime decides once whether the chain survived the reset. The decision
+The runtime decides once whether the stream survived the reset. The decision
 waits for the generation of the log: a log that does not exist yet has none.
 
-- The durable acknowledgement of the spool is zero: the chain is empty, the
-  runtime starts a new chain.
+- The durable acknowledgement of the spool is zero: the stream is empty, the
+  runtime starts a new stream.
 - The change counter of the primary database is smaller than the change
-  counter of the end of the chain: the primary database is behind the chain,
-  it lost transactions that the chain holds. The runtime resets the chain, it
+  counter of the end of the stream: the primary database is behind the stream,
+  it lost transactions that the stream holds. The runtime resets the stream, it
   closes the capture and it tells the peers that they need a new baseline.
 - The generation of the durable acknowledgement is the generation of the log
-  and the log holds the frames of the chain: the log was not reset, the
-  runtime continues where the chain ended.
+  and the log holds the frames of the stream: the log was not reset, the
+  runtime continues where the stream ended.
 - The generation of the durable acknowledgement is the generation of the log
-  and the log holds fewer frames than the chain: the tail of the chain is gone,
-  the primary database lost the transactions of the chain. The runtime resets
-  the chain.
+  and the log holds fewer frames than the stream: the tail of the stream is gone,
+  the primary database lost the transactions of the stream. The runtime resets
+  the stream.
 - The generation of the log is another one and the marker of the last clean
-  close describes the end of the chain: the log was reset after the runtime
-  closed, the chain was complete then and the reset lost nothing. The chain
+  close describes the end of the stream: the log was reset after the runtime
+  closed, the stream was complete then and the reset lost nothing. The stream
   continues across the generation.
-- The generation of the log is another one and the chain was captured by this
+- The generation of the log is another one and the stream was captured by this
   run of the runtime: the log was reset while the runtime was running. The log
   is only reset when every frame of it is in the spool, so the reset lost
-  nothing. The chain continues across the generation.
+  nothing. The stream continues across the generation.
 - The generation of the log is another one and the marker describes another
-  chain or there is none: the chain may have a hole. The runtime resets the
-  chain, it closes the capture and it tells the peers that they need a new
+  stream or there is none: the stream may have a hole. The runtime resets the
+  stream, it closes the capture and it tells the peers that they need a new
   baseline.
 
 The marker is the file `<root of the spool>/<database id>/peer.json`. It
-holds the sequence number and the position of the end of the chain. The
-runtime writes it when it closes and the chain ends where the capture cursor
-of the driver ends: the chain covers the primary database then. A chain that
+holds the sequence number and the position of the end of the stream. The
+runtime writes it when it closes and the stream ends where the capture cursor
+of the driver ends: the stream covers the primary database then. A stream that
 ends somewhere else may have a hole and no marker is written. The marker is
-removed when the chain is reset and when the chain is not complete when the
-runtime closes. The runtime reports a chain that is not complete in its
+removed when the stream is reset and when the stream is not complete when the
+runtime closes. The runtime reports a stream that is not complete in its
 statistics.
 
-The order of the shutdown decides whether the chain survives the restart:
+The order of the shutdown decides whether the stream survives the restart:
 
 1. The business stops writing to the primary database.
 2. The runtime is closed. It writes the transactions that are still pending
@@ -311,11 +325,11 @@ The order of the shutdown decides whether the chain survives the restart:
    last round, it publishes the segments and it writes the marker.
 3. The driver is closed. The application closes it, the runtime does not.
 
-## The chain that breaks
+## The stream that breaks
 
-The chain is not continuous any more when the log was reset while the driver
+The stream is not continuous any more when the log was reset while the driver
 had not captured all of its frames. The driver reports that a new snapshot is
-needed and the runtime repairs the chain:
+needed and the runtime repairs the stream:
 
 1. The spool is reset. The segments are gone, the epoch is raised and the
    sequence numbers start over.
@@ -327,82 +341,84 @@ The file of the baseline is not written here: the peers ask for a baseline
 when they connect and the file is written then. The capture continues after
 the boundary of the baseline that the peer takes.
 
-The session of a peer ends with the reset: the segments of the old chain
-are gone and the sequence numbers of the new chain start over, a session that
-waited for the segments of the old chain would wait for ever. The peer
+The session of a peer ends with the reset: the segments of the old stream
+are gone and the sequence numbers of the new stream start over, a session that
+waited for the segments of the old stream would wait for ever. The peer
 connects again, the source tells it that a new baseline is needed and the
 peer asks for a snapshot in the hello of its next connection. The source
 produces one and the peer installs it over the old database.
 
 The log may also be reset while the driver captured all of its frames: the
-chain survives the reset and ends in the generation that is gone. The
-transactions of the new generation are appended to the chain when a peer asks
-for a baseline: the chain covers the database again and the baseline of the
-snapshot is the end of the chain.
+stream survives the reset and ends in the generation that is gone. The
+transactions of the new generation are appended to the stream when a peer asks
+for a baseline: the stream covers the database again and the baseline of the
+snapshot is the end of the stream.
 
-The acknowledgement of a peer belongs to the chain it was given in. The
-source does not report the sequence number of a chain that was reset: it
-would collect the segments of the new chain before the peers applied them.
+The acknowledgement of a peer belongs to the stream it was given in. The
+source does not report the sequence number of a stream that was reset: it
+would collect the segments of the new stream before the peers applied them.
 
-A log that was reset while the runtime was down breaks the chain as well: the
-runtime judges the chain when it starts, see
+A log that was reset while the runtime was down breaks the stream as well: the
+runtime judges the stream when it starts, see
 [the restart and the continuity](#the-restart-and-the-continuity).
 
-### The chain that is given up
+### The stream that is given up
 
-The runtime gives the chain of the segments up when the write-ahead log of the
-primary database grows past the limit of the driver while the capture stands
-still. The limit of the log is the limit of the driver: the log may not grow
-past the size the driver gives the space of the log back at. The runtime
-counts the live frames of the log: the frames of the generation of the log
-that is alive. The size of the file of the log is the high water mark of the
-log and it says nothing about the frames that are in it.
+The runtime gives the stream of the segments up when the write-ahead log of
+the primary database holds more bytes that are not in the spool yet than the
+spool may hold. The measure is the frames the runtime did not acknowledge:
+the frames that are in the log and not in the spool. The size of the file of
+the log is not the measure: it is the high water mark of the log and it does
+not shrink when the frames are written back.
 
 The capture stands still when the spool is full: the runtime does not hand a
 capture acknowledgement to the driver and the frames of the log stay in the
 log. A peer that went away holds the segments of the spool back and the log
 of the primary database grows without bound. The runtime writes the log back
-into the primary database and starts a new chain:
+into the primary database and starts a new stream:
 
 1. The driver writes the whole log back into the database file and shrinks
    the log. The driver forgets the acknowledged position, the capture
    continues in the new generation of the log.
 2. The spool is reset. The segments are gone, the epoch is raised and the
    sequence numbers start over.
-3. The capture is closed. The chain that follows needs a baseline.
+3. The capture is closed. The stream that follows needs a baseline.
 4. The runtime reports that the peers need a new baseline.
 
 The log is written back before the epoch is raised: the frames that were in
 the log are in the database file and in the baseline that the peers take
 later.
 
-Both conditions are needed: the capture has to stand still and the log has to
-be bigger than the limit. A capture that moves gives the space of the log back
-by itself. A log that is big while the capture stands still does not: the
-runtime does not wait for a peer that is gone.
+The runtime moves the capture before it gives the stream up: the
+transactions that wait for the spool are written into it when it has room
+again and the log gives the space back by itself. A spool that holds nothing
+that is durable has no stream to give up: the epoch is not raised for an
+empty stream.
 
-The runtime gives the chain up as well when a transaction does not fit into
-the spool. The transaction is dropped with the chain: it never fits into the
+The runtime gives the stream up as well when a transaction does not fit into
+the spool. The transaction is dropped with the stream: it never fits into the
 spool, so the runtime does not try it again.
 
-The peers need a new baseline when the chain is given up. The chain is shared
+The peers need a new baseline when the stream is given up. The stream is shared
 by all of them and the epoch is raised, so every peer asks for a baseline of
-the primary database again. A peer that is on the line when the chain is given
+the primary database again. A peer that is on the line when the stream is given
 up sees its session end and connects again.
 
-The two limits bound the volume the disks may hold: the limit of the spool
-holds the increments the peers did not acknowledge and the limit of the log
-holds the frames the capture did not acknowledge. The limit of the spool has
-to be the bigger one: the log lives on the disk of the business and the spool
-on the disk of the relay. The looser the limit, the rarer the chain is given
-up and the longer the peers wait for their baseline.
+The limit of the spool bounds the volume the disks may hold: it holds the
+increments the peers did not acknowledge and it is the budget of the frames
+the capture did not acknowledge. The limit of the log is the brake of the
+driver: it gives the space of the log back when nobody consumes it. The limit
+of the spool has to be the bigger one: the log lives on the disk of the
+business and the spool on the disk of the relay. The looser the limit, the
+rarer the stream is given up and the longer the peers wait for their
+baseline.
 
 ## Persistence and the fault models
 
-The chain of the segments lives in the spool. The segments are the truth of
-the chain: the state file of the spool is an accelerator and the marker of
-the clean close is a record of the past. The runtime judges the chain once,
-when it starts, and it repairs the chain when the judge finds that the chain
+The stream of the segments lives in the spool. The segments are the truth of
+the stream: the state file of the spool is an accelerator and the marker of
+the clean close is a record of the past. The runtime judges the stream once,
+when it starts, and it repairs the stream when the judge finds that the stream
 does not cover the primary database.
 
 Four faults reach the relay. They lose different things and they are covered
@@ -410,10 +426,10 @@ by different layers.
 
 | Fault | What is lost | What covers it |
 |---|---|---|
-| The process of the source is killed | nothing: the kernel keeps the pages of the log and of the segments | the chain continues: the log keeps its generation and the segments of the spool are the truth |
+| The process of the source is killed | nothing: the kernel keeps the pages of the log and of the segments | the stream continues: the log keeps its generation and the segments of the spool are the truth |
 | The operating system crashes | the pages of the log and of the segments that the kernel did not write back | the barrier of the spool: the durable acknowledgement only names the segments that passed it |
-| The machine loses power | the same as the operating system crashes and the pages of the log that SQLite did not sync | the barrier of the spool, the synchronous pragma of the primary database and the judge of the chain |
-| The disk is damaged | the pages that the damage reached | the checksum of the segments and the judge of the chain: the chain is rebuilt |
+| The machine loses power | the same as the operating system crashes and the pages of the log that SQLite did not sync | the barrier of the spool, the synchronous pragma of the primary database and the judge of the stream |
+| The disk is damaged | the pages that the damage reached | the checksum of the segments and the judge of the stream: the stream is rebuilt |
 
 The end-to-end tests kill the process of the primary. The tests of the source
 package inject the other faults into the files: they truncate the write-ahead
@@ -431,22 +447,22 @@ images of one generation of the log carry the same counter, because the pager
 writes the counter of the database file plus one. The counter moves when the
 database file holds a newer page 1.
 
-The counter of the end of the chain and the counter of the primary database
-count the same writes of page 1: the primary database is behind the chain when
+The counter of the end of the stream and the counter of the primary database
+count the same writes of page 1: the primary database is behind the stream when
 its counter is the smaller one. The counter does not depend on the generation
 of the log, so it also finds the transactions that the primary database lost
 when the log was reset.
 
-The transactions of the chain that do not write page 1 do not move the
-counter: the position of the chain in the log tells in that case whether the
-log still holds the transactions of the chain.
+The transactions of the stream that do not write page 1 do not move the
+counter: the position of the stream in the log tells in that case whether the
+log still holds the transactions of the stream.
 
 The counter is 32 bits wide and it wraps around. A counter that wrapped is
-smaller than the counter it follows: the decision rebuilds the chain once more
-than it has to. The direction is the safe one, a chain that is rebuilt too
-often costs a snapshot and a chain that is not rebuilt when it has to be costs
+smaller than the counter it follows: the decision rebuilds the stream once more
+than it has to. The direction is the safe one, a stream that is rebuilt too
+often costs a snapshot and a stream that is not rebuilt when it has to be costs
 the data of the primary database. The decision misses a loss that does not
-span a write of page 1: the position of the chain in the log covers the
+span a write of page 1: the position of the stream in the log covers the
 losses within one generation of the log.
 
 ## The statistics
@@ -455,7 +471,7 @@ losses within one generation of the log.
 
 | Field | Meaning |
 |---|---|
-| `Driver` | the state of the driver: the generation of the log, the capture cursor, the acknowledged position, the checkpoint and the reclaim |
+| `Driver` | the state of the driver: the generation of the log, the capture cursor, the acknowledged position, the bytes of the log that the consumer did not acknowledge, the checkpoint and the reclaim |
 | `Spool` | the state of the spool: the segments, the bytes, the durable sequence, the acknowledged sequence, the age of the backlog and the warnings |
 | `Pending` | the work the spool holds: the segments that are not published yet, the bytes of the closed segments, the bytes of the segment that is open, the age of the oldest one and whether the thresholds say that the spool should sync |
 | `CapturedSeq` | the highest sequence number that is durable in the spool |
@@ -468,17 +484,17 @@ losses within one generation of the log.
 | `Sessions` | the number of the sessions the source accepted since it started |
 | `Resyncs` | the number of the resyncs the source asked the peers for since it started |
 | `SpoolFull` | the spool reached its limit and the capture stands still |
-| `TxTooLargeBytes` | the size of the transaction that did not fit into the spool, the chain was given up because of it |
+| `TxTooLargeBytes` | the size of the transaction that did not fit into the spool, the stream was given up because of it |
 | `Capturing` | the runtime captures the increments of the primary database |
-| `SnapshotRequired` | the chain is broken and the peers need a new baseline |
-| `SnapshotReason` | why the chain is broken |
-| `Abandons` | the number of the chains the runtime gave up |
+| `SnapshotRequired` | the stream is broken and the peers need a new baseline |
+| `SnapshotReason` | why the stream is broken |
+| `Abandons` | the number of the streams the runtime gave up |
 | `LastError` | the description of the last failure |
 
 Every entry of `Peers` is a `PeerStat`. `PeerStat.Mode` tells the mode the
-peer joined in: `incremental` for a peer that applies the chain and `full`
+peer joined in: `incremental` for a peer that applies the stream and `full`
 for a peer that takes full copies of the primary database. A full peer does
-not consume the chain: its sequence number says nothing about the increments
+not consume the stream: its sequence number says nothing about the increments
 and it does not hold the threshold of the collection back.
 `PeerStat.Connected` tells that the peer is on the line: it has a session
 that ran the handshake. A peer that went away keeps its entry and the
@@ -511,7 +527,7 @@ SQLITE_RELAY_E2E_ROOT=$PWD/.e2e-root go test -bench . -benchmem -run '^$' -tags 
 
 The three configurations are the primary database alone, the primary database
 with the source runtime and the primary database with the source runtime and
-a backup that applies the increments of the chain.
+a backup that applies the increments of the stream.
 
 | Benchmark | Load | Configuration |
 |---|---|---|
@@ -549,7 +565,7 @@ network.
 
 The backup adds two microseconds to the median and it moves the tail of the
 distribution: the ninety-ninth percentile of the commits with a backup is
-six times their median. The backup applies the increments of the chain in
+six times their median. The backup applies the increments of the stream in
 the same process and the pages it writes compete with the writes of the
 business for the disk.
 
@@ -574,29 +590,29 @@ pages and the capture of the source reads them all.
 
 ### The transfer of the segments
 
-The source pushes the segments of the chain to the backup over TCP. The
+The source pushes the segments of the stream to the backup over TCP. The
 backup is paused while the primary writes the backlog of 2000 transactions,
 the source keeps the increments in its spool and it pushes them as fast as it
 can after the resume.
 
 | Metric | Value |
 |---|---|
-| bandwidth of the chain | 145312 B/s |
+| bandwidth of the stream | 145312 B/s |
 | average size of a segment | 22877 B |
 | segments of the backlog | 366 |
 
-The bandwidth is the number of the bytes of the chain per second, from the
+The bandwidth is the number of the bytes of the stream per second, from the
 resume until the backup holds every increment. The segments are small: a
 capture round closes a segment and a segment holds the transactions of one
 round.
 
 The source publishes a segment and the backup makes the transactions of a
-segment durable before it acknowledges them: the bandwidth of the chain is
+segment durable before it acknowledges them: the bandwidth of the stream is
 the bandwidth of the syncs of the file system of the machine.
 
 ### The apply of the segments
 
-The backup applies the increments of the chain one by one. The load is the
+The backup applies the increments of the stream one by one. The load is the
 same backlog of 2000 transactions.
 
 | Metric | Value |
@@ -618,7 +634,7 @@ backup is started again and ends when it holds every increment.
 |---|---|
 | time of the catch-up | 47.94 s |
 | transactions applied per second | 42 |
-| bandwidth of the chain | 174594 B/s |
+| bandwidth of the stream | 174594 B/s |
 
 ### The resources during the pause of the backup
 
@@ -716,9 +732,9 @@ fatal: the captured increments cannot be trusted any more.
 
 ### Writing to the primary database while the runtime is closed
 
-The chain of the segments has to cover the primary database when the runtime
+The stream of the segments has to cover the primary database when the runtime
 closes. A transaction that is committed after the runtime closed is not in
-the chain and the write-ahead log that holds it is reset when the driver
+the stream and the write-ahead log that holds it is reset when the driver
 closes. The runtime cannot see it: the peers need a new baseline.
 
 ### An encrypted connection

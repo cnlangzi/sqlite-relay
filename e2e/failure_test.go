@@ -9,20 +9,20 @@ import (
 )
 
 // TestTheRelayContinuesAfterACleanRestartOfThePrimary checks that the
-// chain of the segments survives a clean restart of the primary.
+// stream of the segments survives a clean restart of the primary.
 //
 // The primary stops writing, it closes the peer and it closes the driver.
 // The write-ahead log of the primary database is deleted when the last
 // connection to it closes: the log starts a new generation. The marker of
-// the clean close proves that the chain covers the primary database: the
+// the clean close proves that the stream covers the primary database: the
 // backup keeps its baseline.
 func TestTheRelayContinuesAfterACleanRestartOfThePrimary(t *testing.T) {
 	r := newRelay(t)
-	// The segments of the chain are kept: the chain has to survive the
+	// The segments of the stream are kept: the stream has to survive the
 	// restart of the primary.
 	r.writeSettings(settings{Retention: 3600})
 	r.startPrimary()
-	// The backup holds the chain of the segments: the primary collects the
+	// The backup holds the stream of the segments: the primary collects the
 	// segments of the spool when no peer ever connected.
 	r.startBackup()
 	r.createSchema()
@@ -44,24 +44,24 @@ func TestTheRelayContinuesAfterACleanRestartOfThePrimary(t *testing.T) {
 	r.waitCatchUp()
 
 	if st := r.backupStats(); st.Snapshots != 1 {
-		t.Errorf("the backup installed %d snapshots, want 1: the chain did not survive the restart", st.Snapshots)
+		t.Errorf("the backup installed %d snapshots, want 1: the stream did not survive the restart", st.Snapshots)
 	}
 	r.compare()
 }
 
-// TestTheRelayRebuildsTheChainWhenTheSegmentsAreBroken checks that the
-// relay rebuilds the chain when a segment of the spool is gone.
+// TestTheRelayRebuildsTheStreamWhenTheSegmentsAreBroken checks that the
+// relay rebuilds the stream when a segment of the spool is gone.
 //
-// The chain has a hole: the transactions of the hole are gone. The spool
-// starts a new chain, the epoch is raised and the backup gets a new
+// The stream has a hole: the transactions of the hole are gone. The spool
+// starts a new stream, the epoch is raised and the backup gets a new
 // baseline.
-func TestTheRelayRebuildsTheChainWhenTheSegmentsAreBroken(t *testing.T) {
+func TestTheRelayRebuildsTheStreamWhenTheSegmentsAreBroken(t *testing.T) {
 	r := newRelay(t)
 	// The segments are kept after the backup acknowledged them: the test
-	// needs a chain of more than one segment.
+	// needs a stream of more than one segment.
 	r.writeSettings(settings{SegmentMaxBytes: 64 << 10, Retention: 3600})
 	r.startPrimary()
-	// The backup holds the chain of the segments: the primary collects the
+	// The backup holds the stream of the segments: the primary collects the
 	// segments of the spool when no peer ever connected.
 	r.startBackup()
 	r.createSchema()
@@ -74,9 +74,9 @@ func TestTheRelayRebuildsTheChainWhenTheSegmentsAreBroken(t *testing.T) {
 	}
 	files := r.segmentFiles()
 	if len(files) < 3 {
-		t.Fatalf("the spool holds %d segments, want at least 3 to break the chain", len(files))
+		t.Fatalf("the spool holds %d segments, want at least 3 to break the stream", len(files))
 	}
-	// The first segment of the chain is not broken: the chain would start
+	// The first segment of the stream is not broken: the stream would start
 	// behind it. A segment in the middle leaves a hole.
 	if err := os.Remove(files[1]); err != nil {
 		t.Fatalf("remove the segment: %v", err)
@@ -84,10 +84,10 @@ func TestTheRelayRebuildsTheChainWhenTheSegmentsAreBroken(t *testing.T) {
 
 	r.startPrimary()
 	if !waitFor(catchUpTimeout, func() bool { return r.sourceStats().Spool.Epoch > epoch }) {
-		t.Errorf("the epoch of the chain did not change: %d", r.sourceStats().Spool.Epoch)
+		t.Errorf("the epoch of the stream did not change: %d", r.sourceStats().Spool.Epoch)
 	}
 
-	// The backup sees the new generation of the chain and asks for a new
+	// The backup sees the new generation of the stream and asks for a new
 	// baseline.
 	if !waitFor(catchUpTimeout, func() bool { return r.backupStats().Snapshots == 2 }) {
 		t.Errorf("the backup installed %d snapshots, want 2", r.backupStats().Snapshots)
@@ -101,15 +101,15 @@ func TestTheRelayRebuildsTheChainWhenTheSegmentsAreBroken(t *testing.T) {
 // continues after the primary died.
 //
 // The write-ahead log of the primary database survives the crash: the log
-// keeps its generation and the chain continues where it ended. The backup
+// keeps its generation and the stream continues where it ended. The backup
 // keeps its baseline.
 func TestTheRelayResumesAfterACrashOfThePrimary(t *testing.T) {
 	r := newRelay(t)
-	// The segments of the chain are kept: the chain has to survive the
+	// The segments of the stream are kept: the stream has to survive the
 	// crash of the primary.
 	r.writeSettings(settings{Retention: 3600})
 	r.startPrimary()
-	// The backup holds the chain of the segments: the primary collects the
+	// The backup holds the stream of the segments: the primary collects the
 	// segments of the spool when no peer ever connected.
 	r.startBackup()
 	r.createSchema()
@@ -132,25 +132,25 @@ func TestTheRelayResumesAfterACrashOfThePrimary(t *testing.T) {
 	r.waitCatchUp()
 
 	if st := r.backupStats(); st.Snapshots != 1 {
-		t.Errorf("the backup installed %d snapshots, want 1: the chain did not survive the crash", st.Snapshots)
+		t.Errorf("the backup installed %d snapshots, want 1: the stream did not survive the crash", st.Snapshots)
 	}
 	r.compare()
 }
 
-// TestTheRelayRebuildsTheChainWhenThePrimaryLostTransactions checks that the
-// relay rebuilds the chain when the primary database lost the transactions
-// the chain holds.
+// TestTheRelayRebuildsTheStreamWhenThePrimaryLostTransactions checks that the
+// relay rebuilds the stream when the primary database lost the transactions
+// the stream holds.
 //
 // The primary is killed and the tail of its write-ahead log is lost. The
-// generation of the log did not change: the chain does not cover the primary
-// database any more. The spool starts a new chain, the epoch is raised and
+// generation of the log did not change: the stream does not cover the primary
+// database any more. The spool starts a new stream, the epoch is raised and
 // the backup gets a new baseline.
-func TestTheRelayRebuildsTheChainWhenThePrimaryLostTransactions(t *testing.T) {
+func TestTheRelayRebuildsTheStreamWhenThePrimaryLostTransactions(t *testing.T) {
 	r := newRelay(t)
 	// The log of the primary keeps its frames: the test truncates them.
 	r.writeSettings(settings{Retention: 3600, ReclaimInterval: 3600})
 	r.startPrimary()
-	// The backup holds the chain of the segments: the primary collects the
+	// The backup holds the stream of the segments: the primary collects the
 	// segments of the spool when no peer ever connected.
 	r.startBackup()
 	r.createSchema()
@@ -172,9 +172,9 @@ func TestTheRelayRebuildsTheChainWhenThePrimaryLostTransactions(t *testing.T) {
 
 	r.startPrimary()
 	if !waitFor(catchUpTimeout, func() bool { return r.sourceStats().Spool.Epoch > epoch }) {
-		t.Errorf("the epoch of the chain did not change: %+v", r.sourceStats().Spool)
+		t.Errorf("the epoch of the stream did not change: %+v", r.sourceStats().Spool)
 	}
-	// The backup sees the new generation of the chain and asks for a new
+	// The backup sees the new generation of the stream and asks for a new
 	// baseline.
 	if !waitFor(catchUpTimeout, func() bool { return r.backupStats().Snapshots > snapshots }) {
 		t.Errorf("the backup did not install a new baseline: %+v", r.backupStats())
@@ -219,19 +219,19 @@ func TestTheRelayRecoversFromACrashOfTheBackup(t *testing.T) {
 // TestTheBackupAsksForANewBaselineWhenTheHistoryIsGone checks that the
 // backup gets a new baseline when the history it needs to continue is gone.
 //
-// The backup is away while the source collects the history of the chain.
-// The chain of the source does not hold the transactions the backup applied
+// The backup is away while the source collects the history of the stream.
+// The stream of the source does not hold the transactions the backup applied
 // any more: the source tells the backup that it needs a new baseline instead
 // of skipping the increments silently.
 func TestTheBackupAsksForANewBaselineWhenTheHistoryIsGone(t *testing.T) {
 	r := newRelay(t)
-	// The segments are small: the chain of the source holds more than one
+	// The segments are small: the stream of the source holds more than one
 	// segment whatever the rounds of the capture are.
 	r.writeSettings(settings{SegmentMaxBytes: 64 << 10})
 	r.startPrimary()
 
 	// The backup takes its baseline before the primary writes: the history
-	// it holds ends where the chain of the source begins.
+	// it holds ends where the stream of the source begins.
 	r.startBackup()
 	if !waitFor(catchUpTimeout, func() bool { return r.backupStats().Snapshots > 0 }) {
 		t.Fatalf("the backup did not take the snapshot of the source: %+v", r.backupStats())
@@ -248,13 +248,13 @@ func TestTheBackupAsksForANewBaselineWhenTheHistoryIsGone(t *testing.T) {
 		t.Fatalf("the spool holds %d segments, want more than one", len(r.segmentFiles()))
 	}
 
-	// The primary dies: the write-ahead log survives and the chain keeps
+	// The primary dies: the write-ahead log survives and the stream keeps
 	// its generation.
 	if err := r.primary.crash(); err == nil {
 		t.Fatal("the primary was killed, want the error of the wait")
 	}
 
-	// The history of the chain is gone: the first segment of the spool is
+	// The history of the stream is gone: the first segment of the spool is
 	// not there any more.
 	files := r.segmentFiles()
 	if len(files) == 0 {

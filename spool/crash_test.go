@@ -168,7 +168,7 @@ func TestCrashDuringTheGarbageCollectionRemovesTheOldestSegments(t *testing.T) {
 	}
 	defer s2.Close()
 	if s2.Stats().Broken {
-		t.Error("the spool reports a broken chain")
+		t.Error("the spool reports a broken stream")
 	}
 	ack, err := s2.Durable()
 	if err != nil {

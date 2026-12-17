@@ -16,11 +16,11 @@ import (
 
 // scanResult is what the scan of the segments directory found.
 type scanResult struct {
-	// segs holds the segments of the chain, ordered by the sequence number
+	// segs holds the segments of the stream, ordered by the sequence number
 	// of their first transaction.
 	segs []SegmentRef
 	// pos is the position in the write-ahead log of the last transaction
-	// of the chain.
+	// of the stream.
 	pos Pos
 	// pageSize is the size of the pages of the database.
 	pageSize uint32
@@ -59,8 +59,8 @@ func (s *Spool) recover() error {
 	s.segs = result.segs
 	s.pageSize = result.pageSize
 
-	// The epoch of the chain comes from the segments, or from the state
-	// file when the chain holds none. It is known even when the chain is
+	// The epoch of the stream comes from the segments, or from the state
+	// file when the stream holds none. It is known even when the stream is
 	// broken: a reset has to raise it.
 	switch {
 	case len(s.segs) > 0:
@@ -71,7 +71,7 @@ func (s *Spool) recover() error {
 	if reason != "" {
 		s.broken = true
 		s.reason = reason
-		return fmt.Errorf("%w: %s", ErrChainBroken, reason)
+		return fmt.Errorf("%w: %s", ErrStreamBroken, reason)
 	}
 
 	if len(s.segs) > 0 {
@@ -101,11 +101,11 @@ func (s *Spool) recover() error {
 
 // scanSegments reads the segments of the spool.
 //
-// The chain of the segments has to be continuous: the first transaction of a
+// The stream of the segments has to be continuous: the first transaction of a
 // segment has to follow the last one of its predecessor. A segment that does
-// not hold what it says is dropped when it is the last one of the chain,
+// not hold what it says is dropped when it is the last one of the stream,
 // the data of it is captured from the write-ahead log again. A hole in the
-// chain is reported: the data of it was durable once and may be gone.
+// stream is reported: the data of it was durable once and may be gone.
 func (s *Spool) scanSegments() (scanResult, string, error) {
 	entries, err := os.ReadDir(s.segDir)
 	if err != nil {
@@ -142,7 +142,7 @@ func (s *Spool) scanSegments() (scanResult, string, error) {
 		seg, err := segment.ReadFile(f.path)
 		if err != nil {
 			if i == len(files)-1 {
-				// The last segment of the chain is broken. The data of
+				// The last segment of the stream is broken. The data of
 				// it is captured from the write-ahead log again.
 				_ = os.Remove(f.path)
 				continue
@@ -158,7 +158,7 @@ func (s *Spool) scanSegments() (scanResult, string, error) {
 		if len(result.segs) > 0 {
 			prev := result.segs[len(result.segs)-1]
 			if seg.Header.Epoch != prev.Epoch {
-				return result, fmt.Sprintf("the segment %s belongs to another generation of the chain", filepath.Base(f.path)), nil
+				return result, fmt.Sprintf("the segment %s belongs to another generation of the stream", filepath.Base(f.path)), nil
 			}
 			if seg.Header.SeqStart != prev.SeqEnd+1 {
 				return result, fmt.Sprintf("the segment %s starts at the sequence number %d, the segment before it ends at %d", filepath.Base(f.path), seg.Header.SeqStart, prev.SeqEnd), nil

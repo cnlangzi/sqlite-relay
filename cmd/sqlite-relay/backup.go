@@ -31,14 +31,14 @@ type fullMode struct {
 // bindFullMode binds the settings of the full mode to the flag set.
 func bindFullMode(fs *flag.FlagSet) *fullMode {
 	m := &fullMode{}
-	fs.BoolVar(&m.full, "full", false, "take a full copy of the database instead of the increments of the chain, off by default")
+	fs.BoolVar(&m.full, "full", false, "take a full copy of the database instead of the increments of the stream, off by default")
 	fs.DurationVar(&m.interval, "full-interval", defaultFullInterval, "the time between two full copies")
 	return m
 }
 
 // config returns the settings of the connection of a cold backup.
 //
-// A cold backup that takes the increments of the chain keeps the settings of
+// A cold backup that takes the increments of the stream keeps the settings of
 // the incremental mode: the source captures for it as usual.
 //
 // An interval that is not positive is the default of the program: the

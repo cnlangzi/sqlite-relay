@@ -2,7 +2,7 @@
 //
 // The source of a relay sends a snapshot to a backup that has no baseline.
 // The snapshot is a consistent copy of the primary database and it is bound
-// to the sequence number of the last transaction of the chain it holds.
+// to the sequence number of the last transaction of the stream it holds.
 //
 // The bootstrap of a snapshot suspends the capture of the primary database:
 // the snapshot and the drain that follows it have to see the same
@@ -41,12 +41,12 @@ const (
 // errRetry reports that the snapshot has to be taken again.
 var errRetry = errors.New("snapshot: the snapshot has to be taken again")
 
-// errChainReset reports that the chain of the segments was reset while the
+// errStreamReset reports that the stream of the segments was reset while the
 // snapshot was taken.
 //
-// The snapshot belongs to the chain that is gone: the database it holds is
-// not covered by the chain any more.
-var errChainReset = fmt.Errorf("%w: the chain of the segments was reset while the snapshot was taken", errRetry)
+// The snapshot belongs to the stream that is gone: the database it holds is
+// not covered by the stream any more.
+var errStreamReset = fmt.Errorf("%w: the stream of the segments was reset while the snapshot was taken", errRetry)
 
 // Config configures a producer.
 type Config struct {
@@ -70,8 +70,8 @@ type Capture interface {
 
 // Producer produces the snapshots of a primary database.
 //
-// The producer keeps one baseline of the chain of the spool: the peers that
-// ask for a baseline share the file of it. The file is removed when the chain
+// The producer keeps one baseline of the stream of the spool: the peers that
+// ask for a baseline share the file of it. The file is removed when the stream
 // moves on or when the producer is released; the readers that hold it open
 // keep reading it.
 type Producer struct {
@@ -83,16 +83,16 @@ type Producer struct {
 	// mu serializes the snapshots: the capture is suspended while a
 	// snapshot is taken.
 	mu sync.Mutex
-	// baseline is the baseline of the chain of the spool.
+	// baseline is the baseline of the stream of the spool.
 	baseline *baseline
 }
 
-// baseline is the file of a baseline of the chain of the spool.
+// baseline is the file of a baseline of the stream of the spool.
 //
-// The baseline belongs to the chain it was produced in: it is of no use any
-// more when the chain is reset.
+// The baseline belongs to the stream it was produced in: it is of no use any
+// more when the stream is reset.
 type baseline struct {
-	// epoch is the generation of the chain the baseline belongs to.
+	// epoch is the generation of the stream the baseline belongs to.
 	epoch uint64
 	// path is the file of the baseline.
 	path string
@@ -128,19 +128,19 @@ func New(cfg Config, d *driver.Driver, sp *spool.Spool, cap Capture) (*Producer,
 // Snapshot writes a consistent snapshot of the primary database.
 //
 // The snapshot is the state of the database at the boundary it is bound to.
-// The chain of the spool is drained to that boundary, so that the increments
+// The stream of the spool is drained to that boundary, so that the increments
 // that follow the baseline of the snapshot bring the database up to date
 // without a gap and without a repeat.
 //
-// The chain of the spool holds one baseline: the peers that ask for one
-// share the file of it. The file is removed when the chain moves on, when the
+// The stream of the spool holds one baseline: the peers that ask for one
+// share the file of it. The file is removed when the stream moves on, when the
 // producer is released or when the last reader of it is closed.
 func (p *Producer) Snapshot(ctx context.Context) (protocol.SnapshotMeta, io.ReadCloser, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	if p.baseline != nil && p.baseline.epoch != p.sp.Epoch() {
-		// The chain was reset: the baseline does not belong to it any more.
+		// The stream was reset: the baseline does not belong to it any more.
 		p.discardBaseline()
 	}
 	if p.baseline == nil {
@@ -161,7 +161,7 @@ func (p *Producer) Snapshot(ctx context.Context) (protocol.SnapshotMeta, io.Read
 	return b.meta, &snapshotFile{producer: p, baseline: b, file: file}, nil
 }
 
-// Release removes the baseline of the chain of the spool.
+// Release removes the baseline of the stream of the spool.
 //
 // The readers that hold the file of the baseline open keep reading it: the
 // file is removed from the disk, the open file stays valid.
@@ -171,7 +171,7 @@ func (p *Producer) Release() {
 	p.discardBaseline()
 }
 
-// discardBaseline removes the file of the baseline of the chain.
+// discardBaseline removes the file of the baseline of the stream.
 //
 // The caller holds the lock of the producer.
 func (p *Producer) discardBaseline() {
@@ -185,7 +185,7 @@ func (p *Producer) discardBaseline() {
 // releaseBaseline gives the file of the baseline back.
 //
 // The file is removed when the last reader of it is closed. The baseline of
-// the reader is the one it opened: the chain may have moved on and the
+// the reader is the one it opened: the stream may have moved on and the
 // producer may hold another baseline now.
 func (p *Producer) releaseBaseline(b *baseline) {
 	p.mu.Lock()
@@ -200,11 +200,11 @@ func (p *Producer) releaseBaseline(b *baseline) {
 	}
 }
 
-// produce takes a snapshot of the primary database and drains the chain of
+// produce takes a snapshot of the primary database and drains the stream of
 // the spool to its boundary.
 //
 // The file of the snapshot is left on the disk: the producer keeps it as the
-// baseline of the chain.
+// baseline of the stream.
 func (p *Producer) produce(ctx context.Context) (protocol.SnapshotMeta, string, error) {
 	var err error
 	for attempt := 0; attempt < snapshotAttempts; attempt++ {
@@ -224,14 +224,14 @@ func (p *Producer) produce(ctx context.Context) (protocol.SnapshotMeta, string, 
 	return protocol.SnapshotMeta{}, "", fmt.Errorf("snapshot: the snapshot failed after %d attempts: %w", snapshotAttempts, err)
 }
 
-// snapshotOnce takes a snapshot and drains the chain to its boundary.
+// snapshotOnce takes a snapshot and drains the stream to its boundary.
 //
 // The path of the file of the snapshot is returned when the file was written:
 // the caller removes it when the snapshot did not succeed.
 func (p *Producer) snapshotOnce(ctx context.Context) (protocol.SnapshotMeta, string, error) {
-	// The snapshot belongs to the chain of this epoch. The chain may not be
+	// The snapshot belongs to the stream of this epoch. The stream may not be
 	// reset while the snapshot is taken: the snapshot would be the state of
-	// a database that the chain does not cover any more.
+	// a database that the stream does not cover any more.
 	epoch := p.sp.Epoch()
 
 	resume, err := p.cap.Suspend(ctx)
@@ -240,7 +240,7 @@ func (p *Producer) snapshotOnce(ctx context.Context) (protocol.SnapshotMeta, str
 	}
 	defer resume()
 
-	// The chain holds every transaction that was captured.
+	// The stream holds every transaction that was captured.
 	if err := p.sp.Flush(ctx); err != nil {
 		return protocol.SnapshotMeta{}, "", fmt.Errorf("snapshot: flush the spool: %w", err)
 	}
@@ -263,16 +263,16 @@ func (p *Producer) snapshotOnce(ctx context.Context) (protocol.SnapshotMeta, str
 	}
 	boundary := snap.Pos
 
-	// The chain was reset while the snapshot was taken: the snapshot does
-	// not belong to the chain of this epoch and the drain would write the
-	// increments of the old chain into the new one.
+	// The stream was reset while the snapshot was taken: the snapshot does
+	// not belong to the stream of this epoch and the drain would write the
+	// increments of the old stream into the new one.
 	if p.sp.Epoch() != epoch {
-		return protocol.SnapshotMeta{}, path, errChainReset
+		return protocol.SnapshotMeta{}, path, errStreamReset
 	}
 
 	// The transactions that were committed while the snapshot was taken
-	// are not in the chain yet. They are drained into the spool, so that
-	// the chain ends at the boundary of the snapshot.
+	// are not in the stream yet. They are drained into the spool, so that
+	// the stream ends at the boundary of the snapshot.
 	if ack.Seq > 0 {
 		if err := p.drain(ctx, ack, boundary); err != nil {
 			return protocol.SnapshotMeta{}, path, err
@@ -281,9 +281,9 @@ func (p *Producer) snapshotOnce(ctx context.Context) (protocol.SnapshotMeta, str
 		if err != nil {
 			return protocol.SnapshotMeta{}, path, fmt.Errorf("snapshot: the durable acknowledgement of the spool: %w", err)
 		}
-		// The chain was reset while it was drained.
+		// The stream was reset while it was drained.
 		if p.sp.Epoch() != epoch {
-			return protocol.SnapshotMeta{}, path, errChainReset
+			return protocol.SnapshotMeta{}, path, errStreamReset
 		}
 	}
 
@@ -308,27 +308,27 @@ func (p *Producer) snapshotPath() (string, error) {
 	return path, nil
 }
 
-// drain appends the transactions between the chain and the boundary of the
+// drain appends the transactions between the stream and the boundary of the
 // snapshot to the spool.
 //
 // The log was reset before the snapshot was taken: the frames of the old
-// generation are gone and the chain ends in a generation that is not the one
+// generation are gone and the stream ends in a generation that is not the one
 // of the log. The transactions of the new generation are read from its first
-// frame: the chain covers the database again and the baseline of the snapshot
-// is the end of the chain.
+// frame: the stream covers the database again and the baseline of the snapshot
+// is the end of the stream.
 //
 // The log was reset while the snapshot was taken: the transactions between
-// the chain and the boundary are gone. The snapshot is taken again.
+// the stream and the boundary are gone. The snapshot is taken again.
 func (p *Producer) drain(ctx context.Context, ack spool.Ack, boundary driver.Position) error {
 	if ack.Seq == 0 {
-		// The chain is empty, the snapshot is the baseline of the chain
+		// The stream is empty, the snapshot is the baseline of the stream
 		// that follows it.
 		return nil
 	}
 	if boundary.Salt1 == 0 && boundary.Salt2 == 0 {
 		// The snapshot is not bound to a generation of the write-ahead log:
 		// the file of the database holds every change that was committed
-		// and the chain ends at the baseline of the snapshot.
+		// and the stream ends at the baseline of the snapshot.
 		return nil
 	}
 	from := driver.Position{
@@ -338,13 +338,13 @@ func (p *Producer) drain(ctx context.Context, ack spool.Ack, boundary driver.Pos
 		WALOffset: ack.Pos.WALOffset,
 	}
 	if ack.Pos.Salt1 != boundary.Salt1 || ack.Pos.Salt2 != boundary.Salt2 {
-		// The log was reset after the chain ended: the frames of the old
+		// The log was reset after the stream ended: the frames of the old
 		// generation are gone. The transactions of the new generation are
 		// read from its first frame.
 		from = driver.Position{Salt1: boundary.Salt1, Salt2: boundary.Salt2}
 	}
 	if boundary.Frame <= from.Frame {
-		// The chain already ends at the boundary of the snapshot.
+		// The stream already ends at the boundary of the snapshot.
 		return nil
 	}
 	batch, err := p.drv.ReadChanges(ctx, from)
@@ -354,7 +354,7 @@ func (p *Producer) drain(ctx context.Context, ack spool.Ack, boundary driver.Pos
 	for _, change := range batch.Changes {
 		if change.Pos.Frame > boundary.Frame {
 			// The transaction was committed after the boundary of the
-			// snapshot, it belongs to the chain that follows it.
+			// snapshot, it belongs to the stream that follows it.
 			break
 		}
 		tx := spool.Tx{
@@ -385,9 +385,9 @@ func (p *Producer) drain(ctx context.Context, ack spool.Ack, boundary driver.Pos
 // meta returns the manifest of the snapshot at path.
 //
 // The baseline of the snapshot is the sequence number of the last
-// transaction the chain holds. The epoch is the one the snapshot was taken
-// in: the chain may have been reset since, the snapshot does not belong to
-// the new chain.
+// transaction the stream holds. The epoch is the one the snapshot was taken
+// in: the stream may have been reset since, the snapshot does not belong to
+// the new stream.
 func (p *Producer) meta(ctx context.Context, path string, ack spool.Ack, epoch uint64) (protocol.SnapshotMeta, error) {
 	info, err := os.Stat(path)
 	if err != nil {

@@ -323,7 +323,9 @@ type reclaimResult struct {
 //
 // A forced reclaim does not wait for the acknowledgement of the consumer: it
 // skips the waits of step 1 and step 4. The frames that the consumer did
-// not acknowledge are lost and the consumer needs a new baseline.
+// not acknowledge are lost and the consumer needs a new baseline. Only a
+// driver that nobody consumes writes them back: the frames of the log are of
+// use to a consumer that takes them from the driver.
 //
 // The business is held for the time of the reclaim. The wait for the readers
 // that are in flight is bounded by the stall budget: a reclaim that cannot
@@ -438,12 +440,12 @@ func (d *Driver) reclaim(ctx context.Context, force bool) (reclaimResult, error)
 // Abandon writes the whole write-ahead log back into the database file.
 //
 // The consumer gave up on the increments of the log: they are in the database
-// file now and the chain of the segments starts over. The driver forgets the
+// file now and the stream of the segments starts over. The driver forgets the
 // acknowledged position.
 //
 // The frames of the log are written back without an acknowledgement: the
 // consumer is the one that gives them up. The driver does not report them as
-// lost, the consumer knows that the chain of the segments is gone.
+// lost, the consumer knows that the stream of the segments is gone.
 //
 // The log is shrunk as well. A reader that holds the log keeps the file: the
 // frames are in the database file and the space of the log is reused. The
@@ -656,6 +658,25 @@ func (d *Driver) ackFrames() uint64 {
 		return 0
 	}
 	return d.ack.Frame
+}
+
+// unackedFrames returns the number of frames the log holds that the consumer
+// did not acknowledge.
+//
+// An acknowledgement of an older generation says nothing about the frames of
+// the current one, so it counts as nothing: the whole log is unacknowledged
+// then.
+//
+// The caller holds the lock of the driver.
+func (d *Driver) unackedFrames(log int) int {
+	acked := uint64(0)
+	if d.ack.sameGeneration(d.cursor) {
+		acked = d.ack.Frame
+	}
+	if log <= 0 || uint64(log) <= acked {
+		return 0
+	}
+	return log - int(acked)
 }
 
 // checkpointStats returns the statistics of the last checkpoint.

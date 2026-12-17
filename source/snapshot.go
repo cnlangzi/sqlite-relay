@@ -19,17 +19,17 @@ type snapshotProvider struct {
 
 // Snapshot writes a snapshot of the primary database.
 //
-// The baseline is the anchor of the chain: the capture continues after the
-// boundary of the baseline and the increments that follow it enter the chain.
+// The baseline is the anchor of the stream: the capture continues after the
+// boundary of the baseline and the increments that follow it enter the stream.
 //
-// A full peer does not consume the chain: it takes a copy of the primary
+// A full peer does not consume the stream: it takes a copy of the primary
 // database and it comes back for the next one. Its copy is not the baseline
-// of the chain and the capture does not start for it.
+// of the stream and the capture does not start for it.
 func (s *snapshotProvider) Snapshot(ctx context.Context) (protocol.SnapshotMeta, io.ReadCloser, error) {
-	// The file of the cached baseline is of no use when the chain of the
+	// The file of the cached baseline is of no use when the stream of the
 	// segments has no anchor: the database may have changed since it was
-	// written and the chain does not cover the changes in between. A full
-	// peer wants the database as it is now: the baseline of the chain is
+	// written and the stream does not cover the changes in between. A full
+	// peer wants the database as it is now: the baseline of the stream is
 	// not a copy of it.
 	if !s.p.drv.Capturing() || s.p.fullPeerConnected() {
 		s.p.prod.Release()
@@ -39,7 +39,7 @@ func (s *snapshotProvider) Snapshot(ctx context.Context) (protocol.SnapshotMeta,
 		s.p.setError(err)
 		return meta, r, err
 	}
-	if s.p.consumesChain() {
+	if s.p.consumesStream() {
 		s.p.drv.StartCapture()
 		s.p.clearSnapshotRequired()
 	}

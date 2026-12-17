@@ -26,7 +26,7 @@ type benchConfig struct {
 	name string
 	// relay reports that the source runtime runs with the primary.
 	relay bool
-	// backup reports that a backup applies the increments of the chain.
+	// backup reports that a backup applies the increments of the stream.
 	backup bool
 }
 
@@ -55,7 +55,7 @@ type benchPrimary struct {
 // newBenchPrimary opens the primary database of a benchmark.
 //
 // The relay is the source runtime and the backup that applies the increments
-// of the chain. The driver belongs to the business: the benchmark writes with
+// of the stream. The driver belongs to the business: the benchmark writes with
 // its connection.
 func newBenchPrimary(b *testing.B, cfg benchConfig) *benchPrimary {
 	b.Helper()

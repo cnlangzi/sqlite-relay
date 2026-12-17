@@ -152,9 +152,9 @@ func TestTheDriverForgetsTheCursorWhenTheCaptureStops(t *testing.T) {
 }
 
 // TestTheDriverKeepsTheCursorOfTheBaseline checks that the capture continues
-// where the baseline of the chain ended.
+// where the baseline of the stream ended.
 //
-// The boundary of the baseline is the anchor of the chain: it may not be
+// The boundary of the baseline is the anchor of the stream: it may not be
 // given up when the capture starts.
 func TestTheDriverKeepsTheCursorOfTheBaseline(t *testing.T) {
 	d, db, _ := newTestDriver(t, WithScanInterval(20*time.Millisecond))
@@ -197,11 +197,10 @@ func TestTheDefaultWALMaxIsHalfAGigabyte(t *testing.T) {
 }
 
 // TestTheDriverReclaimsTheLogThatGrewOverItsLimit checks that the driver
-// gives the space of the log back without waiting for the acknowledgement of
-// the consumer.
+// gives the space of the log back when nobody consumes it.
 //
-// The consumer does not acknowledge the capture: the log grows until it is
-// over its limit. The primary database comes first.
+// No consumer takes the increments of the log: the frames of the log are of
+// no use to anybody and the driver writes them back into the database file.
 func TestTheDriverReclaimsTheLogThatGrewOverItsLimit(t *testing.T) {
 	d, db, _ := newTestDriver(t,
 		WithScanInterval(20*time.Millisecond),
@@ -306,38 +305,144 @@ func TestTheDriverReportsTheLogThatItCannotReclaim(t *testing.T) {
 	t.Errorf("the driver did not report the log it cannot reclaim: %+v", d.Stats())
 }
 
-// TestTheDriverReportsTheLostFramesAfterAForcedReclaim checks that the
-// driver reports the frames it did not capture when the log is reclaimed
-// without waiting for the acknowledgement of the consumer.
+// TestTheDriverKeepsTheFramesThatTheConsumerDidNotAcknowledge checks that
+// the driver does not write back the frames of the log that a consumer did
+// not acknowledge.
 //
-// The frames that the consumer did not acknowledge are lost: the consumer
-// needs a new baseline.
-func TestTheDriverReportsTheLostFramesAfterAForcedReclaim(t *testing.T) {
+// The consumer takes the increments of the log and never acknowledges them:
+// the log grows over its limit. The reclaim waits for the acknowledgement and
+// gives up: the frames stay in the log, the consumer keeps them and the log
+// does not break the stream of the segments.
+func TestTheDriverKeepsTheFramesThatTheConsumerDidNotAcknowledge(t *testing.T) {
 	d, db, _ := newTestDriver(t,
 		WithScanInterval(20*time.Millisecond),
 		WithWALMaxBytes(4*testPageSize),
+		WithReclaimTimeout(time.Second),
 	)
 	createTable(t, db)
-	// The driver captures the first transactions: the generation of the log
-	// is known and the frames that are lost are reported.
+	// The consumer takes the increments of the log: the frames of the log are
+	// of use to it.
 	scanAll(t, d)
+	generation := d.Stats().Generation
 
-	// The business keeps writing: the log grows over its limit and the
-	// driver reclaims it without waiting for the acknowledgement of the
-	// consumer.
+	// The business keeps writing: the log grows over its limit.
 	for range 50 {
 		insert(t, db, "a")
 		time.Sleep(5 * time.Millisecond)
 	}
-	if !d.Stats().Reclaim.Done {
-		t.Errorf("the driver did not reclaim the log: %+v", d.Stats().Reclaim)
+	// The reclaim waits for the acknowledgement of the consumer and gives
+	// up: the driver reports that it did not free the space.
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) && d.Stats().LastError == "" {
+		time.Sleep(10 * time.Millisecond)
 	}
-	// The next write starts a new generation of the log.
+	st := d.Stats()
+	if st.Reclaim.Done {
+		t.Fatalf("the driver wrote the frames of the log back: %+v", st.Reclaim)
+	}
+	if st.Reclaim.Frames != 0 {
+		t.Errorf("the driver wrote %d frames back, want none", st.Reclaim.Frames)
+	}
+	if !strings.Contains(st.Reclaim.Reason, "the consumer acknowledged") {
+		t.Errorf("the reason %q does not name the acknowledgement of the consumer", st.Reclaim.Reason)
+	}
+	if !strings.Contains(st.LastError, "the reclaim did not free the space") {
+		t.Errorf("the driver reports %q, want the reclaim that did not free the space", st.LastError)
+	}
+	// The log was not reset: the frames of the log are still there.
+	if st.Generation != generation {
+		t.Errorf("the generation of the log is %v, want %v", st.Generation, generation)
+	}
+	// The next attempt waits for the reclaim interval: the business writers
+	// are not blocked over and over again.
+	d.mu.Lock()
+	next := d.nextForce
+	d.mu.Unlock()
+	if !next.After(time.Now()) {
+		t.Errorf("the next reclaim runs at %v, want a moment in the future", next)
+	}
+	// The frames of the log are still in the log: the scan does not report a
+	// gap.
+	if _, err := d.Scan(context.Background()); err != nil {
+		t.Errorf("Scan: %v: %+v", err, d.Stats())
+	}
+}
+
+// TestTheUnackedBytesOfTheLog checks that the driver reports the bytes of
+// the log that the consumer did not acknowledge.
+//
+// The frames the consumer acknowledged are in its spool: the driver may write
+// them back into the database file.
+func TestTheUnackedBytesOfTheLog(t *testing.T) {
+	d, db, _ := newTestDriver(t)
+	createTable(t, db)
 	insert(t, db, "a")
 
-	// The frames that the driver did not capture are gone: the consumer
-	// needs a new baseline.
-	if _, err := d.Scan(context.Background()); !errors.Is(err, ErrSnapshotRequired) {
-		t.Errorf("Scan: %v, want %v: %+v", err, ErrSnapshotRequired, d.Stats())
+	// The consumer takes the increments and acknowledges them.
+	changes := scanAll(t, d)
+	if len(changes) == 0 {
+		t.Fatal("the driver captured no changes")
+	}
+	if err := d.CaptureAck(context.Background(), changes[len(changes)-1].Pos); err != nil {
+		t.Fatalf("CaptureAck: %v", err)
+	}
+	st := d.Stats()
+	if st.WALUnackedBytes != 0 {
+		t.Errorf("the driver reports %d unacknowledged bytes, want none", st.WALUnackedBytes)
+	}
+
+	// The frames that are committed after the acknowledgement are not in the
+	// spool yet.
+	insert(t, db, "b")
+	scanAll(t, d)
+	st = d.Stats()
+	if st.WALUnackedBytes <= 0 {
+		t.Errorf("the driver reports %d unacknowledged bytes, want some", st.WALUnackedBytes)
+	}
+	if want := int64(st.WALFrames)*int64(d.pageSize) - int64(st.AckPosition.Frame)*int64(d.pageSize); st.WALUnackedBytes != want {
+		t.Errorf("the driver reports %d unacknowledged bytes, want %d", st.WALUnackedBytes, want)
+	}
+}
+
+// TestTheUnackedBytesOfTheLogWithAnAcknowledgementOfAnotherGeneration checks
+// that the driver counts the whole log as unacknowledged when the
+// acknowledgement belongs to another generation of the log.
+//
+// The frames of a new generation start over: the number of the old
+// generation says nothing about them.
+func TestTheUnackedBytesOfTheLogWithAnAcknowledgementOfAnotherGeneration(t *testing.T) {
+	d, db, _ := newTestDriver(t)
+	createTable(t, db)
+	insert(t, db, "a")
+
+	// The consumer acknowledges a generation of the log that is not the one
+	// the driver reads.
+	foreign := d.Stats().Generation
+	foreign.Salt1++
+	if err := d.CaptureAck(context.Background(), foreign); err != nil {
+		t.Fatalf("CaptureAck: %v", err)
+	}
+	st := d.Stats()
+	if want := int64(st.WALFrames) * int64(d.pageSize); st.WALUnackedBytes != want {
+		t.Errorf("the driver reports %d unacknowledged bytes, want %d", st.WALUnackedBytes, want)
+	}
+}
+
+// TestTheUnackedBytesOfTheLogIsZeroWhenTheAcknowledgementCoversTheLog checks
+// that the driver reports no unacknowledged bytes when the consumer
+// acknowledged every frame of the log.
+func TestTheUnackedBytesOfTheLogIsZeroWhenTheAcknowledgementCoversTheLog(t *testing.T) {
+	d, db, _ := newTestDriver(t)
+	createTable(t, db)
+	insert(t, db, "a")
+
+	// The consumer acknowledges more frames than the log holds.
+	pos := d.Stats().Generation
+	pos.Frame = uint64(d.Stats().WALFrames) + 100
+	if err := d.CaptureAck(context.Background(), pos); err != nil {
+		t.Fatalf("CaptureAck: %v", err)
+	}
+	if got := d.Stats().WALUnackedBytes; got != 0 {
+		t.Errorf("the driver reports %d unacknowledged bytes, want none", got)
 	}
 }

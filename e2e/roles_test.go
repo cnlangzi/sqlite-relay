@@ -25,7 +25,7 @@ func TestTheColdBackupProgramHoldsTheDataOfThePrimary(t *testing.T) {
 	r.entries(100)
 
 	r.startBackupProgram(backupPeerID)
-	// The backup takes the baseline of the chain: the transactions that
+	// The backup takes the baseline of the stream: the transactions that
 	// follow it are applied.
 	r.waitBackupSnapshot()
 	r.insert(10)
@@ -57,7 +57,7 @@ func TestTheColdBackupProgramHoldsTheDataOfThePrimary(t *testing.T) {
 // program takes full copies of the primary database when it is asked to.
 //
 // The program asks for the copies with the flag of the full mode: it does
-// not consume the increments of the chain and the source captures nothing
+// not consume the increments of the stream and the source captures nothing
 // for it.
 func TestTheColdBackupProgramTakesFullCopies(t *testing.T) {
 	r := newRelay(t)
@@ -95,7 +95,7 @@ func TestTheReplicaProgramHoldsTheDataOfThePrimary(t *testing.T) {
 	r.entries(100)
 
 	r.startReplicaProgram(replicaPeerID)
-	// The replica takes the baseline of the chain: the transactions that
+	// The replica takes the baseline of the stream: the transactions that
 	// follow it are applied.
 	r.waitReplicaSnapshot()
 	r.insert(10)
@@ -120,7 +120,7 @@ func TestTheReplicaProgramHoldsTheDataOfThePrimary(t *testing.T) {
 // TestTheReplicaIsReadWhileThePrimaryWrites checks that the business reads
 // the replica while the primary writes.
 //
-// The replica holds the transactions of the chain as a whole: the reader
+// The replica holds the transactions of the stream as a whole: the reader
 // never sees half a transaction.
 func TestTheReplicaIsReadWhileThePrimaryWrites(t *testing.T) {
 	r := newRelay(t)
@@ -177,7 +177,7 @@ func TestTheReplicaIsReadWhileThePrimaryWrites(t *testing.T) {
 // continues after it died.
 //
 // The replica persists the sequence number it applied: it continues where it
-// stopped and it asks for a new baseline only when the chain of the source
+// stopped and it asks for a new baseline only when the stream of the source
 // does not cover it any more.
 func TestTheReplicaContinuesAfterACrash(t *testing.T) {
 	r := newRelay(t)
@@ -185,7 +185,7 @@ func TestTheReplicaContinuesAfterACrash(t *testing.T) {
 	r.createSchema()
 	r.insert(100)
 	r.startReplicaProgram(replicaPeerID)
-	// The replica takes the baseline of the chain: the transactions that
+	// The replica takes the baseline of the stream: the transactions that
 	// follow it are applied.
 	r.waitReplicaSnapshot()
 	r.insert(10)
@@ -206,18 +206,18 @@ func TestTheReplicaContinuesAfterACrash(t *testing.T) {
 	r.startReplicaProgram(replicaPeerID)
 	r.waitProgramCatchUp(func() uint64 { return r.replicaStatus().AppliedSeq })
 	if got := r.replicaState().Epoch; got != epoch {
-		t.Errorf("the replica is part of the chain of the generation %d, want the generation %d: the chain did not survive the crash",
+		t.Errorf("the replica is part of the stream of the generation %d, want the generation %d: the stream did not survive the crash",
 			got, epoch)
 	}
 	r.compareReplica()
 }
 
-// TestTheBackupAndTheReplicaShareTheChain checks that the cold backup and
-// the replica consume the same chain of the source.
+// TestTheBackupAndTheReplicaShareTheStream checks that the cold backup and
+// the replica consume the same stream of the source.
 //
-// The source tells the peers apart: it collects the segments of the chain
+// The source tells the peers apart: it collects the segments of the stream
 // when every peer acknowledged them.
-func TestTheBackupAndTheReplicaShareTheChain(t *testing.T) {
+func TestTheBackupAndTheReplicaShareTheStream(t *testing.T) {
 	r := newRelay(t)
 	r.startPrimary()
 	r.createSchema()
@@ -225,7 +225,7 @@ func TestTheBackupAndTheReplicaShareTheChain(t *testing.T) {
 
 	r.startBackupProgram(backupPeerID)
 	r.startReplicaProgram(replicaPeerID)
-	// The peers take the baseline of the chain: the transactions that follow
+	// The peers take the baseline of the stream: the transactions that follow
 	// it are applied.
 	r.waitBackupSnapshot()
 	r.waitReplicaSnapshot()
@@ -244,7 +244,7 @@ func TestTheBackupAndTheReplicaShareTheChain(t *testing.T) {
 		}
 	}
 
-	// The replica is away: it stops acknowledging the chain.
+	// The replica is away: it stops acknowledging the stream.
 	applied := r.replicaStatus().AppliedSeq
 	if err := r.replica.crash(); err == nil {
 		t.Fatal("the replica was killed, want the error of the wait")
