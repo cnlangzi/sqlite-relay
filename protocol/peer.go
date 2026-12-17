@@ -51,7 +51,7 @@ type Peer struct {
 	// said.
 	corruptSegments uint64
 
-	// sourceEpoch is the generation of the chain the source is part of.
+	// sourceEpoch is the generation of the stream the source is part of.
 	sourceEpoch uint64
 
 	// lastAck is the time of the last acknowledgement the peer sent.
@@ -162,7 +162,7 @@ func (b *Peer) setLastError(err error) {
 	b.lastErr = err
 }
 
-// Epoch returns the generation of the chain the source is part of.
+// Epoch returns the generation of the stream the source is part of.
 //
 // It is zero when the source did not tell the epoch yet. The peer belongs
 // to the epoch of the applied sequence of its sink, the caller keeps both
@@ -173,7 +173,7 @@ func (b *Peer) Epoch() uint64 {
 	return b.sourceEpoch
 }
 
-// setSourceEpoch records the generation of the chain the source is part of.
+// setSourceEpoch records the generation of the stream the source is part of.
 func (b *Peer) setSourceEpoch(epoch uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -206,7 +206,7 @@ func (b *Peer) LastAck() time.Time {
 // Connected reports whether the peer is on the line with the source.
 //
 // The peer is connected while its session runs: the handshake is over and
-// the source pushes the segments of the chain.
+// the source pushes the segments of the stream.
 func (b *Peer) Connected() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -226,7 +226,7 @@ func (b *Peer) Attempts() uint64 {
 // CorruptSegments returns the number of the segments that did not hold what
 // they said.
 //
-// A segment that does not hold its content ends the session: the chain of
+// A segment that does not hold its content ends the session: the stream of
 // the segments is not continuous any more and the peer needs a new
 // baseline.
 func (b *Peer) CorruptSegments() uint64 {
@@ -259,7 +259,7 @@ func (b *Peer) isPaused() bool {
 // needsSnapshot reports whether the peer asks for a snapshot.
 //
 // A peer without a baseline asks for one, the source sends it instead of
-// the segments of the chain. A full peer asks for a copy of the database on
+// the segments of the stream. A full peer asks for a copy of the database on
 // every connection: the sink decides when it is ready for it.
 func (b *Peer) needsSnapshot() bool {
 	return b.snapSink != nil && b.snapSink.NeedsSnapshot()
@@ -777,7 +777,7 @@ func (sess *peerSession) appliedLocked() uint64 {
 	return sess.applied
 }
 
-// epochLocked returns the generation of the chain the peer is part of.
+// epochLocked returns the generation of the stream the peer is part of.
 func (sess *peerSession) epochLocked() uint64 {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()

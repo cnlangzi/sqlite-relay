@@ -34,7 +34,7 @@ type peerSink struct {
 	// limit is the highest sequence number the sink applies. A limit of
 	// zero fails every transaction.
 	limit uint64
-	// baselineTaken reports that the sink holds the baseline of the chain.
+	// baselineTaken reports that the sink holds the baseline of the stream.
 	baselineTaken bool
 	// meta is the manifest of the baseline the sink took.
 	meta protocol.SnapshotMeta
@@ -42,7 +42,7 @@ type peerSink struct {
 	data bytes.Buffer
 }
 
-// Apply applies a transaction of the chain.
+// Apply applies a transaction of the stream.
 func (s *peerSink) Apply(ctx context.Context, tx segment.Tx) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -60,7 +60,7 @@ func (s *peerSink) AppliedSeq(ctx context.Context) (uint64, error) {
 	return s.applied, nil
 }
 
-// Epoch returns the generation of the chain the sink is part of.
+// Epoch returns the generation of the stream the sink is part of.
 func (s *peerSink) Epoch() uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -100,7 +100,7 @@ func (s *peerSink) baseline() []byte {
 	return append([]byte(nil), s.data.Bytes()...)
 }
 
-// hasBaseline reports whether the sink holds the baseline of the chain.
+// hasBaseline reports whether the sink holds the baseline of the stream.
 func (s *peerSink) hasBaseline() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -126,10 +126,10 @@ func startTestPeer(t *testing.T, cfg Config, peerID string, sink protocol.Segmen
 	return func() { cancel() }, errCh
 }
 
-// startBaselinePeer opens a peer that takes the baseline of the chain.
+// startBaselinePeer opens a peer that takes the baseline of the stream.
 //
 // The test waits until the peer holds the baseline: the transactions that are
-// committed after it enter the chain.
+// committed after it enter the stream.
 func startBaselinePeer(t *testing.T, cfg Config, peerID string, sink *peerSink, addr string) (func(), <-chan error) {
 	t.Helper()
 	stop, errCh := startTestPeer(t, cfg, peerID, sink, addr)
@@ -159,7 +159,7 @@ func TestTheRuntimeServesSeveralPeers(t *testing.T) {
 	cfg.Driver = d
 
 	src, addr := startPeerAt(t, cfg)
-	epoch := chainEpoch(src)
+	epoch := streamEpoch(src)
 	first := &peerSink{epoch: epoch, limit: math.MaxUint64}
 	second := &peerSink{epoch: epoch, limit: math.MaxUint64}
 	startBaselinePeer(t, cfg, "peer-1", first, addr)
@@ -168,7 +168,7 @@ func TestTheRuntimeServesSeveralPeers(t *testing.T) {
 	insert(t, d, "a")
 	insert(t, d, "b")
 
-	// The peers applied the increments of the chain.
+	// The peers applied the increments of the stream.
 	if !waitFor(t, func() bool {
 		st := src.Stats()
 		return len(st.Peers) == 2 && st.PeerSeq == st.CapturedSeq && st.CapturedSeq > 0
@@ -198,7 +198,7 @@ func TestTheStatsShowThePeers(t *testing.T) {
 	cfg.Driver = d
 
 	src, addr := startPeerAt(t, cfg)
-	epoch := chainEpoch(src)
+	epoch := streamEpoch(src)
 	first := &peerSink{epoch: epoch, limit: math.MaxUint64}
 	second := &peerSink{epoch: epoch, limit: 1}
 	startBaselinePeer(t, cfg, "peer-1", first, addr)
@@ -220,7 +220,7 @@ func TestTheStatsShowThePeers(t *testing.T) {
 	if len(st.Peers) != 2 {
 		t.Fatalf("the statistics name %d peers, want 2", len(st.Peers))
 	}
-	// The peer that applies everything is at the end of the chain, the
+	// The peer that applies everything is at the end of the stream, the
 	// other one is behind.
 	one, _ := peerOf(st, "peer-1")
 	two, _ := peerOf(st, "peer-2")
@@ -253,8 +253,8 @@ func TestTheStatsShowTheUnacknowledgedVolumeOfThePeers(t *testing.T) {
 	cfg.Driver = d
 
 	src, addr := startPeerAt(t, cfg)
-	epoch := chainEpoch(src)
-	// The first peer applies the whole chain, the second one stops after
+	epoch := streamEpoch(src)
+	// The first peer applies the whole stream, the second one stops after
 	// the first transaction.
 	startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: epoch, limit: math.MaxUint64}, addr)
 	startBaselinePeer(t, cfg, "peer-2", &peerSink{epoch: epoch, limit: 1}, addr)
@@ -263,7 +263,7 @@ func TestTheStatsShowTheUnacknowledgedVolumeOfThePeers(t *testing.T) {
 	insert(t, d, "b")
 
 	// The spool keeps the segments that the second peer did not apply: the
-	// volume of the chain is the volume of that peer.
+	// volume of the stream is the volume of that peer.
 	if !waitFor(t, func() bool {
 		st := src.Stats()
 		one, ok1 := peerOf(st, "peer-1")
@@ -279,7 +279,7 @@ func TestTheStatsShowTheUnacknowledgedVolumeOfThePeers(t *testing.T) {
 	st := src.Stats()
 	one, _ := peerOf(st, "peer-1")
 	two, _ := peerOf(st, "peer-2")
-	// The peer that applied the whole chain has nothing left to collect.
+	// The peer that applied the whole stream has nothing left to collect.
 	if one.UnackedSegments != 0 || one.UnackedBytes != 0 || one.UnackedAge != 0 {
 		t.Errorf("the peer that kept up holds %d segments, %d bytes and an age of %v, want nothing",
 			one.UnackedSegments, one.UnackedBytes, one.UnackedAge)
@@ -307,7 +307,7 @@ func TestTheStatsCountTheVolumeOfTheReleasedPeerAsALowerBound(t *testing.T) {
 	cfg.Driver = d
 
 	src, addr := startPeerAt(t, cfg)
-	epoch := chainEpoch(src)
+	epoch := streamEpoch(src)
 	// The first peer keeps up, the second one applies nothing.
 	startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: epoch, limit: math.MaxUint64}, addr)
 	startBaselinePeer(t, cfg, "peer-2", &peerSink{epoch: epoch}, addr)
@@ -317,7 +317,7 @@ func TestTheStatsCountTheVolumeOfTheReleasedPeerAsALowerBound(t *testing.T) {
 	}
 
 	// The peer that is behind is released and the segments it missed are
-	// collected: they do not hold the chain back any more.
+	// collected: they do not hold the stream back any more.
 	if !waitFor(t, func() bool {
 		peer, ok := peerOf(src.Stats(), "peer-2")
 		return ok && peer.Released && peer.UnackedSegments == 0
@@ -327,7 +327,7 @@ func TestTheStatsCountTheVolumeOfTheReleasedPeerAsALowerBound(t *testing.T) {
 	st := src.Stats()
 	peer, _ := peerOf(st, "peer-2")
 	// The events the peer missed are still counted: they are gone from the
-	// disk, they are not gone from the chain.
+	// disk, they are not gone from the stream.
 	if peer.LagSeq != st.CapturedSeq-peer.AppliedSeq || peer.LagSeq == 0 {
 		t.Errorf("the peer that was released lags %d transactions, want the %d it missed",
 			peer.LagSeq, st.CapturedSeq-peer.AppliedSeq)
@@ -352,7 +352,7 @@ func TestTheRuntimeReleasesThePeerThatIsBehind(t *testing.T) {
 	cfg.Driver = d
 
 	src, addr := startPeerAt(t, cfg)
-	epoch := chainEpoch(src)
+	epoch := streamEpoch(src)
 	// The first peer applies the first segment and fails on the next one.
 	first := &peerSink{epoch: epoch, limit: 1}
 	// The second peer applies nothing.
@@ -377,7 +377,7 @@ func TestTheRuntimeReleasesThePeerThatIsBehind(t *testing.T) {
 		t.Errorf("the runtime released the peer that kept up: %+v", peer)
 	}
 
-	// The peer that was released missed the segments of the chain: it gets
+	// The peer that was released missed the segments of the stream: it gets
 	// a new baseline when it comes back.
 	select {
 	case err := <-errCh:
@@ -399,12 +399,12 @@ func TestTheRuntimeKeepsTheAcknowledgementsOfThePeersAfterARestart(t *testing.T)
 	cfg.Driver = d
 
 	src, addr := startPeerAt(t, cfg)
-	epoch := chainEpoch(src)
+	epoch := streamEpoch(src)
 	startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: epoch, limit: math.MaxUint64}, addr)
 	createTable(t, d)
 	insert(t, d, "a")
 	if !waitFor(t, func() bool { return src.Stats().PeerSeq > 0 }) {
-		t.Fatalf("the peer did not acknowledge the chain: %+v", src.Stats().Peers)
+		t.Fatalf("the peer did not acknowledge the stream: %+v", src.Stats().Peers)
 	}
 	// The runtime stops: the acknowledgement of the peer is on the disk and
 	// nothing writes it any more.
@@ -464,12 +464,12 @@ func TestTheStatsTellThePeersThatAreOnTheLine(t *testing.T) {
 	cfg.Driver = d
 
 	src, addr := startPeerAt(t, cfg)
-	epoch := chainEpoch(src)
+	epoch := streamEpoch(src)
 	stop, _ := startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: epoch, limit: math.MaxUint64}, addr)
 	createTable(t, d)
 	insert(t, d, "a")
 
-	// The peer applied the chain and it is on the line.
+	// The peer applied the stream and it is on the line.
 	if !waitFor(t, func() bool {
 		st := src.Stats()
 		peer, ok := peerOf(st, "peer-1")
@@ -513,9 +513,9 @@ func TestTheStatsShowThePeerThatDidNotAcknowledgeYet(t *testing.T) {
 	cfg.Driver = d
 
 	src, addr := startPeerAt(t, cfg)
-	epoch := chainEpoch(src)
+	epoch := streamEpoch(src)
 	// The peer tells the source that it applied the first transactions of
-	// the chain. It has none to apply: it does not acknowledge anything.
+	// the stream. It has none to apply: it does not acknowledge anything.
 	startTestPeer(t, cfg, "peer-1", &peerSink{epoch: epoch, applied: 7, limit: math.MaxUint64, baselineTaken: true}, addr)
 
 	if !waitFor(t, func() bool {
@@ -530,41 +530,41 @@ func TestTheStatsShowThePeerThatDidNotAcknowledgeYet(t *testing.T) {
 	}
 }
 
-// TestTheRuntimeDoesNotCollectTheChainOfTheOldAcknowledgements checks that
-// the acknowledgements of the peers of a chain that was reset say nothing
-// about the segments of the new chain.
+// TestTheRuntimeDoesNotCollectTheStreamOfTheOldAcknowledgements checks that
+// the acknowledgements of the peers of a stream that was reset say nothing
+// about the segments of the new stream.
 //
 // The source keeps the acknowledgement of a peer that went away. The number
-// of the old chain may not be used to collect the segments of the new one.
-func TestTheRuntimeDoesNotCollectTheChainOfTheOldAcknowledgements(t *testing.T) {
+// of the old stream may not be used to collect the segments of the new one.
+func TestTheRuntimeDoesNotCollectTheStreamOfTheOldAcknowledgements(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
 
 	src, addr := startPeerAt(t, cfg)
-	epoch := chainEpoch(src)
+	epoch := streamEpoch(src)
 	stop, _ := startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: epoch, limit: math.MaxUint64}, addr)
 	createTable(t, d)
 	insert(t, d, "a")
 	insert(t, d, "b")
 	if !waitFor(t, func() bool { return src.Stats().PeerSeq > 0 }) {
-		t.Fatalf("the peer did not acknowledge the chain: %+v", src.Stats().Peers)
+		t.Fatalf("the peer did not acknowledge the stream: %+v", src.Stats().Peers)
 	}
 	// The peer goes away: the source keeps its acknowledgement.
 	stop()
 	time.Sleep(100 * time.Millisecond)
 
-	// The chain of the spool is reset.
-	if err := src.breakChain(context.Background(), driver.ErrSnapshotRequired); err != nil {
-		t.Fatalf("breakChain: %v", err)
+	// The stream of the spool is reset.
+	if err := src.breakStream(context.Background(), driver.ErrSnapshotRequired); err != nil {
+		t.Fatalf("breakStream: %v", err)
 	}
 	if !waitFor(t, func() bool {
 		acks, err := src.sp.PeerAcks()
 		return err == nil && len(acks) == 0
 	}) {
 		acks, _ := src.sp.PeerAcks()
-		t.Fatalf("the spool holds the acknowledgements %+v of the old chain", acks)
+		t.Fatalf("the spool holds the acknowledgements %+v of the old stream", acks)
 	}
 	if got := src.Stats().PeerSeq; got != 0 {
 		t.Errorf("the threshold is %d after the reset, want 0", got)

@@ -47,7 +47,7 @@ func TestTheFullBackupTakesACopyOnEveryConnection(t *testing.T) {
 }
 
 // TestTheFullBackupRefusesTheIncrements checks that a backup in the full
-// mode does not apply the increments of the chain.
+// mode does not apply the increments of the stream.
 func TestTheFullBackupRefusesTheIncrements(t *testing.T) {
 	dir := t.TempDir()
 	primary := newTestDatabase(t, dir, "primary.db", false)
@@ -58,7 +58,7 @@ func TestTheFullBackupRefusesTheIncrements(t *testing.T) {
 	before := mustRead(t, filepath.Join(dir, dbName))
 	tx := transaction(t, primary, 1)
 	if err := app.Apply(context.Background(), tx); err == nil {
-		t.Fatal("the applier applied a transaction of the chain")
+		t.Fatal("the applier applied a transaction of the stream")
 	}
 	after := mustRead(t, filepath.Join(dir, dbName))
 	if string(before) != string(after) {

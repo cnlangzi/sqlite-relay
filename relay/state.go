@@ -15,14 +15,14 @@ type Phase string
 
 const (
 	// PhaseEmpty means that the relay has no baseline yet. It holds no
-	// database and it cannot apply the increments of the chain.
+	// database and it cannot apply the increments of the stream.
 	PhaseEmpty Phase = "empty"
 	// PhaseInstalling means that a snapshot is on its way to the relay. The
 	// database of the relay is the old one until the installation is
 	// finished.
 	PhaseInstalling Phase = "installing"
 	// PhaseReady means that the relay has a baseline and that it applies
-	// the increments of the chain to it.
+	// the increments of the stream to it.
 	PhaseReady Phase = "ready"
 )
 
@@ -39,7 +39,7 @@ type Common struct {
 	DatabaseID string `json:"databaseID"`
 	// StreamID is the number of the stream the relay belongs to.
 	StreamID uint64 `json:"streamID"`
-	// Epoch is the generation of the chain the relay is part of.
+	// Epoch is the generation of the stream the relay is part of.
 	Epoch uint64 `json:"epoch"`
 	// AppliedSeq is the sequence number the relay applied and persisted.
 	AppliedSeq uint64 `json:"appliedSeq"`
@@ -61,7 +61,7 @@ func (c *Common) Shared() *Common {
 // State is the state file of a role of a relay.
 //
 // The state file is the memory of the relay: it names the database the
-// relay holds, the generation of the chain it is part of and the sequence
+// relay holds, the generation of the stream it is part of and the sequence
 // number it applied and persisted.
 type State interface {
 	// Shared returns the fields that every role of a relay shares.

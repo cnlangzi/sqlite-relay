@@ -34,10 +34,10 @@ var (
 	ErrForeignLog = errors.New("slave: the log of the replica was written by another process")
 )
 
-// applier applies the increments of the chain to the replica database.
+// applier applies the increments of the stream to the replica database.
 //
 // The replica is a SQLite database in the write-ahead log mode. The applier
-// writes the pages of the transactions of the chain into the log next to
+// writes the pages of the transactions of the stream into the log next to
 // it. The business reads the replica while the applier writes to it: SQLite
 // reads a transaction of the log as a whole, a reader never sees half a
 // transaction.
@@ -104,7 +104,7 @@ type applier struct {
 	checkpointBusy uint64
 }
 
-// Apply applies a transaction of the chain.
+// Apply applies a transaction of the stream.
 //
 // The pages of the transaction are written into the log of the replica. The
 // last frame of the transaction is the commit frame: it names the number of
@@ -222,7 +222,7 @@ func (a *applier) AppliedSeq(ctx context.Context) (uint64, error) {
 	return a.applied, nil
 }
 
-// Epoch returns the generation of the chain the replica is part of.
+// Epoch returns the generation of the stream the replica is part of.
 func (a *applier) Epoch() uint64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -238,7 +238,7 @@ func (a *applier) NeedsSnapshot() bool {
 
 // requireSnapshot tells the applier that its baseline is not valid any more.
 //
-// The chain of the source is not continuous any more, only a new snapshot
+// The stream of the source is not continuous any more, only a new snapshot
 // brings the replica back.
 func (a *applier) requireSnapshot() {
 	a.mu.Lock()

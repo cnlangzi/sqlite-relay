@@ -55,7 +55,7 @@ func TestTheRuntimeKeepsTheSegmentsWhenAPeerConnected(t *testing.T) {
 	cfg.Driver = d
 
 	src, addr := startPeerAt(t, cfg)
-	epoch := chainEpoch(src)
+	epoch := streamEpoch(src)
 	// The peer applies nothing: it holds the segments of the spool.
 	startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: epoch}, addr)
 	if !waitFor(t, func() bool { return len(src.Stats().Peers) == 1 }) {
@@ -77,7 +77,7 @@ func TestTheRuntimeKeepsTheSegmentsWhenAPeerConnected(t *testing.T) {
 // TestTheRuntimeFreesTheSpoolWhenTheOnlyPeerIsStuck checks that the runtime
 // frees the space of the spool when the only peer of the runtime is stuck.
 //
-// The peer does not acknowledge the chain: it holds the segments of the spool
+// The peer does not acknowledge the stream: it holds the segments of the spool
 // back. The runtime lets it go when the spool grows over its limit and the
 // segments are collected.
 func TestTheRuntimeFreesTheSpoolWhenTheOnlyPeerIsStuck(t *testing.T) {
@@ -92,7 +92,7 @@ func TestTheRuntimeFreesTheSpoolWhenTheOnlyPeerIsStuck(t *testing.T) {
 	createTable(t, d)
 
 	src, addr := startPeerAt(t, cfg)
-	epoch := chainEpoch(src)
+	epoch := streamEpoch(src)
 	// The peer applies nothing: it holds the segments of the spool.
 	startTestPeer(t, cfg, "peer-1", &peerSink{epoch: epoch}, addr)
 	if !waitFor(t, func() bool { return len(src.Stats().Peers) == 1 }) {
@@ -109,13 +109,13 @@ func TestTheRuntimeFreesTheSpoolWhenTheOnlyPeerIsStuck(t *testing.T) {
 	}
 }
 
-// TestTheRuntimeKeepsTheChainOfThePeersThatCatchUp checks that the runtime
-// does not take the chain of the segments away from a peer that is on its
+// TestTheRuntimeKeepsTheStreamOfThePeersThatCatchUp checks that the runtime
+// does not take the stream of the segments away from a peer that is on its
 // way through it.
 //
-// The peer that is gone does not hold the chain back: it is released and the
-// space is free again. The peer that is still working on the chain keeps it.
-func TestTheRuntimeKeepsTheChainOfThePeersThatCatchUp(t *testing.T) {
+// The peer that is gone does not hold the stream back: it is released and the
+// space is free again. The peer that is still working on the stream keeps it.
+func TestTheRuntimeKeepsTheStreamOfThePeersThatCatchUp(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
 	// The spool warns about every byte it holds.
@@ -127,10 +127,10 @@ func TestTheRuntimeKeepsTheChainOfThePeersThatCatchUp(t *testing.T) {
 	createTable(t, d)
 
 	src, addr := startPeerAt(t, cfg)
-	epoch := chainEpoch(src)
+	epoch := streamEpoch(src)
 	// The first peer applies the first transaction only, the second one
-	// applies nothing. The peers take the baseline of the chain: the
-	// transactions that follow it enter the chain.
+	// applies nothing. The peers take the baseline of the stream: the
+	// transactions that follow it enter the stream.
 	startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: epoch, limit: 1}, addr)
 	startBaselinePeer(t, cfg, "peer-2", &peerSink{epoch: epoch}, addr)
 	if !waitFor(t, func() bool { return len(src.Stats().Peers) == 2 }) {
@@ -148,13 +148,13 @@ func TestTheRuntimeKeepsTheChainOfThePeersThatCatchUp(t *testing.T) {
 	}) {
 		t.Fatalf("the runtime did not release the peer that is behind: %+v", src.Stats().Peers)
 	}
-	// The peer that is on its way through the chain keeps the segments it
+	// The peer that is on its way through the stream keeps the segments it
 	// did not apply yet.
 	peer, ok := peerOf(src.Stats(), "peer-1")
 	if !ok {
 		t.Fatalf("the runtime does not know the peer: %+v", src.Stats().Peers)
 	}
 	if peer.UnackedSegments == 0 {
-		t.Errorf("the runtime took the chain of the segments away from the peer that is catching up")
+		t.Errorf("the runtime took the stream of the segments away from the peer that is catching up")
 	}
 }

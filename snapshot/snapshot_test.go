@@ -125,7 +125,7 @@ func (c *capture) loop() {
 				}
 			}
 			if len(batch.Changes) > 0 {
-				// The segment is published, the chain holds the
+				// The segment is published, the stream holds the
 				// transactions.
 				if err := c.sp.Flush(context.Background()); err != nil {
 					return
@@ -162,8 +162,8 @@ func (c *capture) Suspend(ctx context.Context) (func(), error) {
 
 // idleCapture is a capture that does not capture anything.
 //
-// The chain of the spool stays empty, the snapshot is the baseline of the
-// chain that follows it.
+// The stream of the spool stays empty, the snapshot is the baseline of the
+// stream that follows it.
 type idleCapture struct{}
 
 // Suspend stops the capture.
@@ -251,9 +251,9 @@ func waitFor(t *testing.T, cond func() bool) bool {
 // takes a snapshot when the write-ahead log of the primary database is gone.
 //
 // SQLite deletes the log when the last connection to the database closes.
-// The chain of the spool holds the transactions that were captured before
+// The stream of the spool holds the transactions that were captured before
 // the close: the file of the database holds them as well and the snapshot is
-// the baseline of the chain that follows them.
+// the baseline of the stream that follows them.
 func TestTheSnapshotOfADatabaseWithoutAWriteAheadLog(t *testing.T) {
 	d, path := newTestDriver(t)
 	sp := newTestSpool(t, t.TempDir())
@@ -261,13 +261,13 @@ func TestTheSnapshotOfADatabaseWithoutAWriteAheadLog(t *testing.T) {
 	createTable(t, d)
 	insert(t, d, "first")
 
-	// The chain holds the transaction of the insert.
+	// The stream holds the transaction of the insert.
 	if !waitFor(t, func() bool {
 		ack, err := sp.Durable()
 		return err == nil && ack.Seq >= 2
 	}) {
 		ack, _ := sp.Durable()
-		t.Fatalf("the chain holds the sequence number %d, want at least 2", ack.Seq)
+		t.Fatalf("the stream holds the sequence number %d, want at least 2", ack.Seq)
 	}
 
 	// The capture ends before the driver closes: a scan that runs while the
@@ -307,7 +307,7 @@ func TestTheSnapshotOfADatabaseWithoutAWriteAheadLog(t *testing.T) {
 	}
 }
 
-func TestSnapshotIsBoundToTheLastTransactionOfTheChain(t *testing.T) {
+func TestSnapshotIsBoundToTheLastTransactionOfTheStream(t *testing.T) {
 	d, _ := newTestDriver(t)
 	sp := newTestSpool(t, t.TempDir())
 	cap := newCapture(t, d, sp)
@@ -319,13 +319,13 @@ func TestSnapshotIsBoundToTheLastTransactionOfTheChain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	// The chain holds the transaction of the insert.
+	// The stream holds the transaction of the insert.
 	if !waitFor(t, func() bool {
 		ack, err := sp.Durable()
 		return err == nil && ack.Seq >= 2
 	}) {
 		ack, _ := sp.Durable()
-		t.Fatalf("the chain holds the sequence number %d, want at least 2", ack.Seq)
+		t.Fatalf("the stream holds the sequence number %d, want at least 2", ack.Seq)
 	}
 
 	meta, r, err := p.Snapshot(context.Background())
@@ -352,14 +352,14 @@ func TestSnapshotIsBoundToTheLastTransactionOfTheChain(t *testing.T) {
 		t.Errorf("the snapshot holds %v, want the rows of the primary", got)
 	}
 
-	// The chain continues after the baseline of the snapshot.
+	// The stream continues after the baseline of the snapshot.
 	insert(t, d, "second")
 	if !waitFor(t, func() bool {
 		ack, err := sp.Durable()
 		return err == nil && ack.Seq > meta.BaselineSeq
 	}) {
 		ack, _ := sp.Durable()
-		t.Fatalf("the chain holds the sequence number %d, want more than the baseline %d", ack.Seq, meta.BaselineSeq)
+		t.Fatalf("the stream holds the sequence number %d, want more than the baseline %d", ack.Seq, meta.BaselineSeq)
 	}
 }
 
@@ -378,7 +378,7 @@ func TestSnapshotDrainsTheTransactionsOfTheBoundary(t *testing.T) {
 		ack, err := sp.Durable()
 		return err == nil && ack.Seq >= 2
 	}) {
-		t.Fatal("the chain did not hold the transactions")
+		t.Fatal("the stream did not hold the transactions")
 	}
 
 	meta, r, err := p.Snapshot(context.Background())
@@ -387,7 +387,7 @@ func TestSnapshotDrainsTheTransactionsOfTheBoundary(t *testing.T) {
 	}
 	r.Close()
 
-	// The chain of the spool ends at the baseline of the snapshot: the
+	// The stream of the spool ends at the baseline of the snapshot: the
 	// transactions that follow it are the ones the backup applies.
 	refs, err := sp.Segments()
 	if err != nil {
@@ -398,17 +398,17 @@ func TestSnapshotDrainsTheTransactionsOfTheBoundary(t *testing.T) {
 		last = ref.SeqEnd
 	}
 	if last != meta.BaselineSeq {
-		t.Errorf("the chain ends at the sequence number %d, want the baseline %d", last, meta.BaselineSeq)
+		t.Errorf("the stream ends at the sequence number %d, want the baseline %d", last, meta.BaselineSeq)
 	}
 }
 
-// TestTheSnapshotIsTakenAgainWhenTheChainIsReset checks that the producer
-// does not hand out a snapshot that belongs to a chain that is gone.
+// TestTheSnapshotIsTakenAgainWhenTheStreamIsReset checks that the producer
+// does not hand out a snapshot that belongs to a stream that is gone.
 //
-// The chain of the segments is reset while the snapshot is taken: the
-// snapshot belongs to the chain that was reset and the producer takes it
+// The stream of the segments is reset while the snapshot is taken: the
+// snapshot belongs to the stream that was reset and the producer takes it
 // again.
-func TestTheSnapshotIsTakenAgainWhenTheChainIsReset(t *testing.T) {
+func TestTheSnapshotIsTakenAgainWhenTheStreamIsReset(t *testing.T) {
 	d, _ := newTestDriver(t)
 	sp := newTestSpool(t, t.TempDir())
 	cap := newCapture(t, d, sp)
@@ -420,13 +420,13 @@ func TestTheSnapshotIsTakenAgainWhenTheChainIsReset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	// The chain holds the transaction of the insert.
+	// The stream holds the transaction of the insert.
 	if !waitFor(t, func() bool {
 		ack, err := sp.Durable()
 		return err == nil && ack.Seq >= 2
 	}) {
 		ack, _ := sp.Durable()
-		t.Fatalf("the chain holds the sequence number %d, want at least 2", ack.Seq)
+		t.Fatalf("the stream holds the sequence number %d, want at least 2", ack.Seq)
 	}
 
 	meta, r, err := p.Snapshot(context.Background())
@@ -434,18 +434,18 @@ func TestTheSnapshotIsTakenAgainWhenTheChainIsReset(t *testing.T) {
 		t.Fatalf("Snapshot: %v", err)
 	}
 	defer r.Close()
-	// The snapshot was taken again: the chain was reset while the first
+	// The snapshot was taken again: the stream was reset while the first
 	// attempt was taken.
 	if got := reset.count(); got < 2 {
 		t.Errorf("the capture was suspended %d times, want the snapshot to be taken again", got)
 	}
-	// The snapshot belongs to the chain that is there now.
+	// The snapshot belongs to the stream that is there now.
 	if meta.Epoch != sp.Epoch() {
-		t.Errorf("the snapshot names the epoch %d, want the epoch %d of the chain", meta.Epoch, sp.Epoch())
+		t.Errorf("the snapshot names the epoch %d, want the epoch %d of the stream", meta.Epoch, sp.Epoch())
 	}
 }
 
-// resetCapture resets the chain of the segments the first time the capture
+// resetCapture resets the stream of the segments the first time the capture
 // is suspended.
 type resetCapture struct {
 	Capture
@@ -456,7 +456,7 @@ type resetCapture struct {
 	reset    bool
 }
 
-// Suspend stops the capture and resets the chain the first time.
+// Suspend stops the capture and resets the stream the first time.
 func (c *resetCapture) Suspend(ctx context.Context) (func(), error) {
 	c.mu.Lock()
 	c.suspends++
@@ -485,10 +485,10 @@ func (c *resetCapture) count() int {
 
 // TestTheSnapshotOfADatabaseWhoseLogWasReset checks that the producer takes a
 // snapshot when the write-ahead log of the primary database was reset after
-// the chain ended.
+// the stream ended.
 //
-// The chain of the spool ends in the generation of the log that is gone. The
-// snapshot reads the transactions of the new generation and the chain covers
+// The stream of the spool ends in the generation of the log that is gone. The
+// snapshot reads the transactions of the new generation and the stream covers
 // the database again.
 func TestTheSnapshotOfADatabaseWhoseLogWasReset(t *testing.T) {
 	d, path := newTestDriver(t)
@@ -497,13 +497,13 @@ func TestTheSnapshotOfADatabaseWhoseLogWasReset(t *testing.T) {
 	createTable(t, d)
 	insert(t, d, "first")
 
-	// The chain holds the transaction of the insert.
+	// The stream holds the transaction of the insert.
 	if !waitFor(t, func() bool {
 		ack, err := sp.Durable()
 		return err == nil && ack.Seq >= 2
 	}) {
 		ack, _ := sp.Durable()
-		t.Fatalf("the chain holds the sequence number %d, want at least 2", ack.Seq)
+		t.Fatalf("the stream holds the sequence number %d, want at least 2", ack.Seq)
 	}
 
 	// The capture ends before the driver closes: a scan that runs while the
@@ -536,7 +536,7 @@ func TestTheSnapshotOfADatabaseWhoseLogWasReset(t *testing.T) {
 	}
 	defer r.Close()
 
-	// The chain covers the database again: it ends at the baseline of the
+	// The stream covers the database again: it ends at the baseline of the
 	// snapshot.
 	refs, err := sp.Segments()
 	if err != nil {
@@ -547,7 +547,7 @@ func TestTheSnapshotOfADatabaseWhoseLogWasReset(t *testing.T) {
 		last = ref.SeqEnd
 	}
 	if last != meta.BaselineSeq {
-		t.Errorf("the chain ends at the sequence number %d, want the baseline %d", last, meta.BaselineSeq)
+		t.Errorf("the stream ends at the sequence number %d, want the baseline %d", last, meta.BaselineSeq)
 	}
 	// The snapshot holds the state of the primary database.
 	if got := rows(t, theSnapshotFile(t, dir)); len(got) != 2 || got[1] != "second" {
@@ -555,7 +555,7 @@ func TestTheSnapshotOfADatabaseWhoseLogWasReset(t *testing.T) {
 	}
 }
 
-func TestSnapshotOfADatabaseWithoutAChain(t *testing.T) {
+func TestSnapshotOfADatabaseWithoutAStream(t *testing.T) {
 	d, _ := newTestDriver(t)
 	sp := newTestSpool(t, t.TempDir())
 	createTable(t, d)
@@ -565,8 +565,8 @@ func TestSnapshotOfADatabaseWithoutAChain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	// The capture did not append anything yet, the chain is empty and the
-	// snapshot is the baseline of the chain that follows it.
+	// The capture did not append anything yet, the stream is empty and the
+	// snapshot is the baseline of the stream that follows it.
 	meta, r, err := p.Snapshot(context.Background())
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
@@ -611,12 +611,12 @@ func TestTheFileOfTheSnapshotIsRemovedWhenItIsClosed(t *testing.T) {
 	}
 }
 
-// TestTheReadersOfTheChainShareTheBaseline checks that the peers that ask
+// TestTheReadersOfTheStreamShareTheBaseline checks that the peers that ask
 // for a baseline share the file of it.
 //
-// The chain of the spool holds one baseline: the file of it is written once
+// The stream of the spool holds one baseline: the file of it is written once
 // and it is removed when the last reader of it is closed.
-func TestTheReadersOfTheChainShareTheBaseline(t *testing.T) {
+func TestTheReadersOfTheStreamShareTheBaseline(t *testing.T) {
 	d, _ := newTestDriver(t)
 	sp := newTestSpool(t, t.TempDir())
 	createTable(t, d)
@@ -663,7 +663,7 @@ func TestTheReadersOfTheChainShareTheBaseline(t *testing.T) {
 // TestTheSnapshotOfAMissingFileIsAnError checks that the producer reports
 // the file of a baseline that is gone instead of failing.
 //
-// The file of the baseline may be removed while the chain holds it: the
+// The file of the baseline may be removed while the stream holds it: the
 // producer has to report the failure.
 func TestTheSnapshotOfAMissingFileIsAnError(t *testing.T) {
 	d, _ := newTestDriver(t)
@@ -691,9 +691,9 @@ func TestTheSnapshotOfAMissingFileIsAnError(t *testing.T) {
 }
 
 // TestTheReaderOfTheOldBaselineDoesNotRemoveTheNewOne checks that the reader
-// of a baseline that is gone does not remove the baseline of the chain.
+// of a baseline that is gone does not remove the baseline of the stream.
 //
-// The chain was reset while the peer read the old baseline: the reader of the
+// The stream was reset while the peer read the old baseline: the reader of the
 // old baseline gives it back when it is done.
 func TestTheReaderOfTheOldBaselineDoesNotRemoveTheNewOne(t *testing.T) {
 	d, _ := newTestDriver(t)
@@ -711,7 +711,7 @@ func TestTheReaderOfTheOldBaselineDoesNotRemoveTheNewOne(t *testing.T) {
 	}
 	defer old.Close()
 
-	// The chain is reset: the baseline of the old chain is of no use.
+	// The stream is reset: the baseline of the old stream is of no use.
 	if err := sp.Reset(context.Background()); err != nil {
 		t.Fatalf("Reset: %v", err)
 	}
@@ -721,7 +721,7 @@ func TestTheReaderOfTheOldBaselineDoesNotRemoveTheNewOne(t *testing.T) {
 	}
 	defer r.Close()
 
-	// The reader of the old baseline is done: the baseline of the chain
+	// The reader of the old baseline is done: the baseline of the stream
 	// stays.
 	if err := old.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -735,12 +735,12 @@ func TestTheReaderOfTheOldBaselineDoesNotRemoveTheNewOne(t *testing.T) {
 	}
 }
 
-// TestTheBaselineOfTheChainThatIsGoneIsDiscarded checks that the producer
-// does not hand out the baseline of a chain that was reset.
+// TestTheBaselineOfTheStreamThatIsGoneIsDiscarded checks that the producer
+// does not hand out the baseline of a stream that was reset.
 //
-// The baseline belongs to the chain it was produced in: the peers that ask
-// for one need the state of the database of the chain that is there now.
-func TestTheBaselineOfTheChainThatIsGoneIsDiscarded(t *testing.T) {
+// The baseline belongs to the stream it was produced in: the peers that ask
+// for one need the state of the database of the stream that is there now.
+func TestTheBaselineOfTheStreamThatIsGoneIsDiscarded(t *testing.T) {
 	d, _ := newTestDriver(t)
 	sp := newTestSpool(t, t.TempDir())
 	createTable(t, d)
@@ -757,8 +757,8 @@ func TestTheBaselineOfTheChainThatIsGoneIsDiscarded(t *testing.T) {
 	}
 	defer r.Close()
 
-	// The chain is reset: the epoch is raised and the baseline of the old
-	// chain is of no use any more.
+	// The stream is reset: the epoch is raised and the baseline of the old
+	// stream is of no use any more.
 	if err := sp.Reset(context.Background()); err != nil {
 		t.Fatalf("Reset: %v", err)
 	}
@@ -768,6 +768,6 @@ func TestTheBaselineOfTheChainThatIsGoneIsDiscarded(t *testing.T) {
 	}
 	defer r2.Close()
 	if meta.Epoch != sp.Epoch() {
-		t.Errorf("the baseline names the epoch %d, want the epoch %d of the chain", meta.Epoch, sp.Epoch())
+		t.Errorf("the baseline names the epoch %d, want the epoch %d of the stream", meta.Epoch, sp.Epoch())
 	}
 }

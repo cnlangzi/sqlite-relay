@@ -9,7 +9,7 @@
 //
 // Every field is big endian and every checksum is a CRC32C (Castagnoli).
 // The header names the database the segment belongs to, the epoch of the
-// chain it is part of and the first sequence number it holds. The trailer
+// stream it is part of and the first sequence number it holds. The trailer
 // closes the segment: it names the last sequence number, the number of the
 // transactions, the size of the payload, the checksum of the payload and the
 // position in the write-ahead log the last transaction was committed at.
@@ -99,7 +99,7 @@ type Header struct {
 	HeaderCRC uint32
 	// DatabaseID names the database the segment belongs to.
 	DatabaseID [16]byte
-	// Epoch is the generation of the chain the segment is part of.
+	// Epoch is the generation of the stream the segment is part of.
 	Epoch uint64
 	// SeqStart is the sequence number of the first transaction of the
 	// segment.

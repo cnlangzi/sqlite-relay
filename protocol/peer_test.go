@@ -378,7 +378,7 @@ func TestPeerReportsTheEpochOfTheSource(t *testing.T) {
 	go b.Run(ctx, addr)
 
 	// The source refuses the hello of the peer, the resync names the
-	// generation of the chain the source is part of.
+	// generation of the stream the source is part of.
 	if !waitFor(t, 5*time.Second, func() bool { return b.Epoch() == 3 }) {
 		t.Errorf("the peer knows the epoch %d, want 3", b.Epoch())
 	}

@@ -43,7 +43,7 @@ const (
 	MsgPaused MessageType = 8
 	// MsgResume tells the source to push again.
 	MsgResume MessageType = 9
-	// MsgResyncRequired tells the peer that the chain is not continuous.
+	// MsgResyncRequired tells the peer that the stream is not continuous.
 	MsgResyncRequired MessageType = 10
 	// MsgError tells the peer that the connection is ended.
 	MsgError MessageType = 11

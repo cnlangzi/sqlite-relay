@@ -20,7 +20,7 @@ const (
 
 // newLinkRelay starts the two sides of a relay in their own processes.
 //
-// The segments of the chain are kept: the benchmarks measure the segments
+// The segments of the stream are kept: the benchmarks measure the segments
 // that were pushed and their size.
 func newLinkRelay(b *testing.B) *relay {
 	b.Helper()
@@ -61,7 +61,7 @@ func buildBacklog(b *testing.B, r *relay, before uint64) (int64, int) {
 // apply it.
 //
 // The backup is paused while the primary writes: the source keeps the
-// increments of the chain in its spool and it does not push them. The resume
+// increments of the stream in its spool and it does not push them. The resume
 // pushes them and the benchmark measures the time until the backup holds them
 // all.
 func drainBacklog(b *testing.B, r *relay) backlog {
@@ -72,7 +72,7 @@ func drainBacklog(b *testing.B, r *relay) backlog {
 	}
 	bytes, segments := buildBacklog(b, r, before)
 	if segments == 0 {
-		b.Fatal("the chain holds no segment")
+		b.Fatal("the stream holds no segment")
 	}
 	start := time.Now()
 	if _, err := r.backup.do("resume"); err != nil {
@@ -90,9 +90,9 @@ func drainBacklog(b *testing.B, r *relay) backlog {
 // BenchmarkTheTransferOfTheSegments measures the bandwidth of the segments
 // the source pushes to the backup.
 //
-// The backup is paused while the primary writes: the increments of the chain
+// The backup is paused while the primary writes: the increments of the stream
 // pile up in the spool of the source. The resume pushes them as fast as the
-// link allows. The benchmark reports the number of the bytes of the chain
+// link allows. The benchmark reports the number of the bytes of the stream
 // per second and the average size of a segment.
 func BenchmarkTheTransferOfTheSegments(b *testing.B) {
 	r := newLinkRelay(b)
@@ -107,7 +107,7 @@ func BenchmarkTheTransferOfTheSegments(b *testing.B) {
 // BenchmarkTheApplyOfTheSegments measures the throughput of the applier of
 // the backup.
 //
-// The backup applies the increments of the chain one by one. The benchmark
+// The backup applies the increments of the stream one by one. The benchmark
 // reports the number of the transactions it applies per second and the time
 // the whole backlog takes.
 func BenchmarkTheApplyOfTheSegments(b *testing.B) {

@@ -89,13 +89,13 @@ func testConfig(t *testing.T, dir string) Config {
 	}
 }
 
-// chainConfig returns the configuration of a runtime whose collection does not
+// streamConfig returns the configuration of a runtime whose collection does not
 // run.
 //
 // A runtime that never had a peer collects the segments of the spool as soon
-// as they are published: the chain of the spool is gone. The tests that look
-// at the chain switch the collection off.
-func chainConfig(t *testing.T, dir string) Config {
+// as they are published: the stream of the spool is gone. The tests that look
+// at the stream switch the collection off.
+func streamConfig(t *testing.T, dir string) Config {
 	t.Helper()
 	cfg := testConfig(t, dir)
 	cfg.GCInterval = time.Hour
@@ -107,7 +107,7 @@ func chainConfig(t *testing.T, dir string) Config {
 //
 // The limit of the log of the primary database is below the limit of the
 // spool: the limit of the spool has to be the bigger one. The periodic work
-// of the driver does not run: the chain of the segments is not given up by
+// of the driver does not run: the stream of the segments is not given up by
 // the forced reclaim of the driver.
 func smallSpoolDriver(t *testing.T, dir string) (*driver.Driver, string) {
 	t.Helper()
@@ -118,14 +118,14 @@ func smallSpoolDriver(t *testing.T, dir string) (*driver.Driver, string) {
 }
 
 // startPeer opens the runtime, lets it serve the listener and connects a peer
-// that follows the chain.
+// that follows the stream.
 //
-// The peer takes the baseline of the chain: the capture starts and the writes
+// The peer takes the baseline of the stream: the capture starts and the writes
 // that follow are captured.
 func startPeer(t *testing.T, cfg Config) *Peer {
 	t.Helper()
 	p, addr := startPeerAt(t, cfg)
-	startBaselinePeer(t, cfg, "peer-1", &peerSink{limit: math.MaxUint64, epoch: chainEpoch(p)}, addr)
+	startBaselinePeer(t, cfg, "peer-1", &peerSink{limit: math.MaxUint64, epoch: streamEpoch(p)}, addr)
 	// The peer took the baseline: the capture runs.
 	if !waitFor(t, func() bool { return p.Stats().Capturing }) {
 		t.Fatal("the peer did not start the capture")
@@ -135,7 +135,7 @@ func startPeer(t *testing.T, cfg Config) *Peer {
 
 // startRuntime opens the runtime and lets it serve the listener.
 //
-// The runtime captures nothing: no peer connects and the chain of the
+// The runtime captures nothing: no peer connects and the stream of the
 // segments has no baseline.
 func startRuntime(t *testing.T, cfg Config) *Peer {
 	t.Helper()
@@ -143,11 +143,11 @@ func startRuntime(t *testing.T, cfg Config) *Peer {
 	return p
 }
 
-// chainEpoch returns the epoch of the chain a peer of the runtime belongs to.
+// streamEpoch returns the epoch of the stream a peer of the runtime belongs to.
 //
-// The runtime raises the epoch of the chain when it opens a chain that is not
+// The runtime raises the epoch of the stream when it opens a stream that is not
 // alive: the peer belongs to the generation that is there.
-func chainEpoch(p *Peer) uint64 {
+func streamEpoch(p *Peer) uint64 {
 	return p.Stats().Spool.Epoch
 }
 
@@ -282,11 +282,11 @@ func waitFor(t *testing.T, cond func() bool) bool {
 // The sink applies nothing: it is the connection to the runtime that the
 // tests look at.
 type testSink struct {
-	// epoch is the generation of the chain the sink is part of.
+	// epoch is the generation of the stream the sink is part of.
 	epoch uint64
 }
 
-// Apply applies a transaction of the chain.
+// Apply applies a transaction of the stream.
 func (s *testSink) Apply(ctx context.Context, tx segment.Tx) error {
 	return nil
 }
@@ -296,7 +296,7 @@ func (s *testSink) AppliedSeq(ctx context.Context) (uint64, error) {
 	return 0, nil
 }
 
-// Epoch returns the generation of the chain the sink is part of.
+// Epoch returns the generation of the stream the sink is part of.
 func (s *testSink) Epoch() uint64 {
 	return s.epoch
 }

@@ -56,9 +56,9 @@ type ResyncReason uint8
 // The reasons of a resync.
 const (
 	// ResyncEpochMismatch reports that the peers are not part of the same
-	// generation of the chain.
+	// generation of the stream.
 	ResyncEpochMismatch ResyncReason = 1
-	// ResyncGap reports that a transaction of the chain is missing.
+	// ResyncGap reports that a transaction of the stream is missing.
 	ResyncGap ResyncReason = 2
 	// ResyncCorrupt reports that a segment does not hold what it says.
 	ResyncCorrupt ResyncReason = 3
@@ -72,7 +72,7 @@ func (r ResyncReason) String() string {
 	case ResyncEpochMismatch:
 		return "the epoch does not match"
 	case ResyncGap:
-		return "the chain has a hole"
+		return "the stream has a hole"
 	case ResyncCorrupt:
 		return "a segment does not hold what it says"
 	case ResyncIdentity:
@@ -104,13 +104,13 @@ type Hello struct {
 	DatabaseID [databaseIDSize]byte
 	// StreamID is the number of the stream the peer wants to receive.
 	StreamID uint64
-	// Epoch is the generation of the chain the peer is part of.
+	// Epoch is the generation of the stream the peer is part of.
 	Epoch uint64
 	// NeedsSnapshot reports that the peer has no baseline yet. The source
-	// sends a snapshot instead of the segments of the chain.
+	// sends a snapshot instead of the segments of the stream.
 	NeedsSnapshot bool
 	// Mode is the mode the peer joins in. A full peer does not consume the
-	// increments of the chain: the source sends it a copy of the database.
+	// increments of the stream: the source sends it a copy of the database.
 	Mode Mode
 	// PeerID names the peer.
 	PeerID string
@@ -152,12 +152,12 @@ func (m Hello) macPrefix() []byte {
 
 // HelloAck answers a hello.
 //
-// The source sends it. It names the generation of the chain and the sequence
+// The source sends it. It names the generation of the stream and the sequence
 // number the source continues after.
 type HelloAck struct {
 	// ProtocolVersion is the version of the protocol the source speaks.
 	ProtocolVersion uint32
-	// Epoch is the generation of the chain of the source.
+	// Epoch is the generation of the stream of the source.
 	Epoch uint64
 	// ResumeSeq is the sequence number the source continues after.
 	ResumeSeq uint64
@@ -217,10 +217,10 @@ func (m Batch) encode() []byte {
 
 // SnapshotMeta is the manifest of a snapshot.
 //
-// It names the database the snapshot belongs to, the generation of the chain
+// It names the database the snapshot belongs to, the generation of the stream
 // it is bound to and the sequence number of the last transaction it holds.
-// The baseline sequence is the link between the snapshot and the chain: the
-// increments of the chain that follow it bring the database up to date.
+// The baseline sequence is the link between the snapshot and the stream: the
+// increments of the stream that follow it bring the database up to date.
 type SnapshotMeta struct {
 	// FormatVersion is the version of the format of the snapshot.
 	FormatVersion uint32
@@ -228,7 +228,7 @@ type SnapshotMeta struct {
 	DatabaseID [databaseIDSize]byte
 	// StreamID is the number of the stream the snapshot belongs to.
 	StreamID uint64
-	// Epoch is the generation of the chain the snapshot is bound to.
+	// Epoch is the generation of the stream the snapshot is bound to.
 	Epoch uint64
 	// BaselineSeq is the sequence number of the last transaction the
 	// snapshot holds.
@@ -283,7 +283,7 @@ type Ack struct {
 	// AppliedSeq is the highest sequence number the peer applied and
 	// persisted.
 	AppliedSeq uint64
-	// Epoch is the generation of the chain the peer is part of.
+	// Epoch is the generation of the stream the peer is part of.
 	Epoch uint64
 }
 
@@ -389,16 +389,16 @@ func (m Resume) encode() []byte {
 	return b
 }
 
-// ResyncRequired tells the peer that the chain is not continuous any more.
+// ResyncRequired tells the peer that the stream is not continuous any more.
 //
-// The receiver needs a new snapshot, the increments of the chain cannot be
+// The receiver needs a new snapshot, the increments of the stream cannot be
 // applied any more.
 type ResyncRequired struct {
-	// Reason tells why the chain is broken.
+	// Reason tells why the stream is broken.
 	Reason ResyncReason
-	// Epoch is the generation of the chain the sender knows.
+	// Epoch is the generation of the stream the sender knows.
 	Epoch uint64
-	// Seq is the sequence number the chain is broken at.
+	// Seq is the sequence number the stream is broken at.
 	Seq uint64
 }
 

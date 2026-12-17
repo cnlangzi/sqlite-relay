@@ -41,7 +41,7 @@ type Options struct {
 // database. The file replaces the database when the snapshot is committed.
 //
 // The installer writes the state of the relay: the phase of the relay, the
-// generation of the chain it is part of and the sequence number of the
+// generation of the stream it is part of and the sequence number of the
 // baseline. The role of the relay adds the fields it needs to the state.
 //
 // The installer is not safe for concurrent use: the protocol writes the

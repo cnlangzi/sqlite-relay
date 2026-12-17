@@ -107,7 +107,7 @@ func BenchmarkRecover(b *testing.B) {
 			b.Fatalf("scan the segments: %v", err)
 		}
 		if reason != "" {
-			b.Fatalf("the chain is broken: %s", reason)
+			b.Fatalf("the stream is broken: %s", reason)
 		}
 		if len(result.segs) != segments {
 			b.Fatalf("the scan found %d segments, want %d", len(result.segs), segments)

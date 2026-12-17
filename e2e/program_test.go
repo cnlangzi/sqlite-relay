@@ -260,9 +260,9 @@ func readStatus(path string, out any) bool {
 // replicaState is the state of the replica program.
 //
 // The state file is the memory of the replica: it names the generation of the
-// chain the replica is part of and the sequence number it applied.
+// stream the replica is part of and the sequence number it applied.
 type replicaState struct {
-	// Epoch is the generation of the chain the replica is part of.
+	// Epoch is the generation of the stream the replica is part of.
 	Epoch uint64 `json:"epoch"`
 	// AppliedSeq is the sequence number the replica applied and persisted.
 	AppliedSeq uint64 `json:"appliedSeq"`
@@ -347,10 +347,10 @@ func (r *relay) waitProgramCatchUp(applied func() uint64) {
 }
 
 // waitBackupSnapshot waits until the cold backup took the baseline of the
-// chain.
+// stream.
 //
 // The transactions that are committed before the baseline are covered by it:
-// they are not part of the chain.
+// they are not part of the stream.
 func (r *relay) waitBackupSnapshot() {
 	r.t.Helper()
 	if !waitFor(catchUpTimeout, func() bool { return r.backupStatus().Snapshots > 0 }) {
@@ -358,10 +358,10 @@ func (r *relay) waitBackupSnapshot() {
 	}
 }
 
-// waitReplicaSnapshot waits until the replica took the baseline of the chain.
+// waitReplicaSnapshot waits until the replica took the baseline of the stream.
 //
 // The transactions that are committed before the baseline are covered by it:
-// they are not part of the chain.
+// they are not part of the stream.
 func (r *relay) waitReplicaSnapshot() {
 	r.t.Helper()
 	if !waitFor(catchUpTimeout, func() bool { return r.replicaStatus().Snapshots > 0 }) {

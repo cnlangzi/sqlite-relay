@@ -1,5 +1,9 @@
 // Package source is the primary end of a relay.
 //
+// A committed transaction is never lost: it is either in the spool or it is
+// already checkpointed into the primary database. The space of the write-ahead
+// log is reused only after the spool has taken the increments.
+//
 // The source owns the primary database and the spool of its increments. It
 // captures the committed transactions of the write-ahead log, it writes them
 // into the spool and it pushes the segments of the spool to the peers.
@@ -17,7 +21,7 @@
 // increments are captured again as soon as the spool has room again.
 //
 // A transaction that is bigger than the whole spool is the exception: it
-// never fits into the spool. The source gives the chain of the segments up,
+// never fits into the spool. The source gives the stream of the segments up,
 // the log is written back into the primary database and the peers get a new
 // baseline.
 package source
@@ -44,7 +48,7 @@ const (
 	defaultGCInterval   = 5 * time.Second
 )
 
-// closeTimeout bounds the time the runtime spends on the chain of the
+// closeTimeout bounds the time the runtime spends on the stream of the
 // segments when it closes.
 const closeTimeout = 30 * time.Second
 
@@ -87,7 +91,7 @@ type PeerStat struct {
 	// ID is the name of the peer.
 	ID string
 	// Mode is the mode the peer joined in: incremental or full. A full peer
-	// does not consume the increments of the chain: it takes a copy of the
+	// does not consume the increments of the stream: it takes a copy of the
 	// primary database.
 	Mode string
 	// AppliedSeq is the highest sequence number the peer applied and
@@ -157,22 +161,22 @@ type Stats struct {
 	// capture stands still.
 	SpoolFull bool
 	// TxTooLargeBytes is the size of the transaction that did not fit into
-	// the spool. The chain of the segments was given up because of it.
+	// the spool. The stream of the segments was given up because of it.
 	//
 	// The limit of the spool is in Spool.MaxBytes: the transaction is
 	// bigger than the spool itself.
 	TxTooLargeBytes int64
 	// Capturing reports that the runtime captures the increments of the
-	// primary database. The capture is closed while the chain of the
+	// primary database. The capture is closed while the stream of the
 	// segments has no baseline: the primary database is on its own and the
 	// driver writes the frames of the log back into the database file.
 	Capturing bool
-	// SnapshotRequired reports that the chain is broken and that the peers
+	// SnapshotRequired reports that the stream is broken and that the peers
 	// need a new baseline.
 	SnapshotRequired bool
-	// SnapshotReason explains why the chain is broken.
+	// SnapshotReason explains why the stream is broken.
 	SnapshotReason string
-	// Abandons is the number of the chains the runtime gave up.
+	// Abandons is the number of the streams the runtime gave up.
 	Abandons uint64
 	// LastError is the description of the last failure.
 	LastError string
@@ -189,6 +193,10 @@ type Peer struct {
 	sp    *spool.Spool
 	prod  *snapshot.Producer
 	proto *protocol.Source
+	// spoolMax is the size the spool may not grow beyond. It is the budget
+	// of the runtime: the log may not hold more bytes outside of the spool
+	// than the spool may hold.
+	spoolMax int64
 
 	// gateMu guards the state of the capture gate.
 	gateMu sync.Mutex
@@ -201,8 +209,8 @@ type Peer struct {
 	// nil while no round is running.
 	roundEnd chan struct{}
 
-	// abandonMu serializes the abandon of the chain. The capture and the
-	// collection may give the chain up at the same time: the chain is given
+	// abandonMu serializes the abandon of the stream. The capture and the
+	// collection may give the stream up at the same time: the stream is given
 	// up once.
 	abandonMu sync.Mutex
 
@@ -215,11 +223,11 @@ type Peer struct {
 	// txTooLargeBytes is the size of the transaction that did not fit into
 	// the spool.
 	txTooLargeBytes int64
-	// snapshotRequired reports that the chain is broken.
+	// snapshotRequired reports that the stream is broken.
 	snapshotRequired bool
-	// snapshotReason explains why the chain is broken.
+	// snapshotReason explains why the stream is broken.
 	snapshotReason string
-	// abandons is the number of the chains the runtime gave up.
+	// abandons is the number of the streams the runtime gave up.
 	abandons uint64
 	// lastErr is the error of the last failure.
 	lastErr error
@@ -236,9 +244,9 @@ type Peer struct {
 	resumePos spool.Pos
 	// resumeSeq is the sequence number the runtime continues from.
 	resumeSeq uint64
-	// resumeSet reports that resumePos belongs to a chain.
+	// resumeSet reports that resumePos belongs to a stream.
 	resumeSet bool
-	// continuityChecked reports that the continuity of the chain was
+	// continuityChecked reports that the continuity of the stream was
 	// decided.
 	continuityChecked bool
 
@@ -280,18 +288,18 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 	broken := ""
 	reset := false
 	if err != nil {
-		if !errors.Is(err, spool.ErrChainBroken) || sp == nil {
+		if !errors.Is(err, spool.ErrStreamBroken) || sp == nil {
 			return nil, err
 		}
-		// The chain of the segments has a hole. It is of no use any more:
-		// the spool starts a new chain and the peers need a new
+		// The stream of the segments has a hole. It is of no use any more:
+		// the spool starts a new stream and the peers need a new
 		// baseline.
 		broken = err.Error()
 		if err := sp.Reset(ctx); err != nil {
 			_ = sp.Close()
 			return nil, err
 		}
-		// The marker describes the chain that is gone.
+		// The marker describes the stream that is gone.
 		if err := removeMarker(markerPathOf(cfg)); err != nil {
 			_ = sp.Close()
 			return nil, err
@@ -301,9 +309,11 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 
 	// The spool and the write-ahead log of the primary database live on
 	// different disks and they hold different increments: the limit of the
-	// spool has to be the bigger one. The log is written back as a whole when
-	// it grows over its limit and the write lock is held while it happens:
-	// the limit of the log belongs to the disk of the business.
+	// spool has to be the bigger one. The limit of the log is the brake of the
+	// driver: it gives the space of the log back when no consumer holds the
+	// frames of the log. The limit of the spool is the budget of the runtime:
+	// the log may not hold more bytes outside of the spool than the spool may
+	// hold.
 	spoolMax, walMax := sp.Stats().MaxBytes, cfg.Driver.WALMaxBytes()
 	if spoolMax <= walMax {
 		_ = sp.Close()
@@ -315,6 +325,7 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 		cfg:      cfg,
 		drv:      cfg.Driver,
 		sp:       sp,
+		spoolMax: spoolMax,
 		ackSeq:   map[string]uint64{},
 		released: map[string]releasedPeer{},
 	}
@@ -361,8 +372,8 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 	}
 	p.threshold = p.gcThreshold(acks)
 
-	// The chain of the segments is alive when it holds the increments that
-	// were captured or when the peers of the chain are known. A chain that
+	// The stream of the segments is alive when it holds the increments that
+	// were captured or when the peers of the stream are known. A stream that
 	// is not alive is of no use to anybody: it is reset once, the epoch is
 	// raised and the peers that hold an old baseline get a resync.
 	if !reset && ack.Seq == 0 && len(acks) == 0 {
@@ -370,7 +381,7 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 			_ = sp.Close()
 			return nil, err
 		}
-		// The marker describes the chain that is gone.
+		// The marker describes the stream that is gone.
 		if err := removeMarker(p.markerPath()); err != nil {
 			_ = sp.Close()
 			return nil, err
@@ -378,7 +389,7 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 		reset = true
 	}
 	if reset {
-		// The chain has no baseline: the capture is closed until a peer
+		// The stream has no baseline: the capture is closed until a peer
 		// asks for one. The driver gives the space of the write-ahead log
 		// back on its own.
 		p.drv.StopCapture()
@@ -444,8 +455,8 @@ func (p *Peer) Stats() Stats {
 
 	st.Driver = p.drv.Stats()
 	st.Spool = p.sp.Stats()
-	// The chain of the spool is not broken: the runtime repairs a broken
-	// chain when it opens the spool.
+	// The stream of the spool is not broken: the runtime repairs a broken
+	// stream when it opens the spool.
 	if pending, err := p.sp.Pending(); err == nil {
 		st.Pending = pending
 	}
@@ -469,7 +480,7 @@ func (p *Peer) Stats() Stats {
 			break
 		}
 	}
-	// The peers that were released do not hold the chain back: the lag of
+	// The peers that were released do not hold the stream back: the lag of
 	// the runtime is the lag of the peers that count.
 	for _, peer := range st.Peers {
 		if peer.Released || peer.LastAck.IsZero() {
@@ -491,7 +502,7 @@ func (p *Peer) Stats() Stats {
 // peerStats returns the state of every peer the runtime knows.
 //
 // The peers of the protocol are the ones that showed up while the runtime
-// runs, the peers of the spool are the ones that consumed the chain before
+// runs, the peers of the spool are the ones that consumed the stream before
 // the runtime started.
 func (p *Peer) peerStats() []PeerStat {
 	epoch := p.sp.Epoch()
@@ -527,8 +538,8 @@ func (p *Peer) peerStats() []PeerStat {
 		}
 		st.Connected = true
 	}
-	// The chain of the spool is not broken: the runtime repairs a broken
-	// chain when it opens the spool.
+	// The stream of the spool is not broken: the runtime repairs a broken
+	// stream when it opens the spool.
 	if segs, err := p.sp.Segments(); err == nil {
 		for _, st := range states {
 			st.UnackedSegments, st.UnackedBytes, st.UnackedAge = unackedFor(segs, st.AppliedSeq)
@@ -570,18 +581,21 @@ func unackedFor(segs []spool.SegmentRef, seq uint64) (segments int, bytes int64,
 //
 // The runtime writes the transactions that are still pending into the spool,
 // it captures the transactions that were committed after the last round, it
-// publishes the segments and it marks the chain of the segments as complete.
-// The marker tells the next runtime that the chain covers the primary
+// publishes the segments and it marks the stream of the segments as complete.
+// The marker tells the next runtime that the stream covers the primary
 // database.
 //
 // The application has to stop writing to the primary database before it
 // closes the runtime: a transaction that is committed afterwards is not in
-// the chain.
+// the stream.
 //
-// Close does not report a failure: the state of the chain is reported in the
+// Close does not report a failure: the state of the stream is reported in the
 // statistics of the runtime.
 //
-// The driver is not closed: the application owns it.
+// The driver is not closed: the application owns it. The driver holds the
+// frames of the log until the consumer acknowledges them: close the driver
+// when the runtime is closed for good, the space of the log is given back
+// then.
 func (p *Peer) Close() error {
 	p.closeOnce.Do(func() {
 		p.runMu.Lock()
@@ -592,29 +606,29 @@ func (p *Peer) Close() error {
 
 		ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
 		defer cancel()
-		if err := p.finishChain(ctx); err != nil {
+		if err := p.finishStream(ctx); err != nil {
 			p.setError(err)
 		}
 		// The file of the baseline is gone: the disk holds nothing of the
-		// chain any more.
+		// stream any more.
 		p.prod.Release()
 		_ = p.sp.Close()
 	})
 	return nil
 }
 
-// finishChain writes the transactions that are still pending into the spool
-// and marks the chain of the segments as complete.
+// finishStream writes the transactions that are still pending into the spool
+// and marks the stream of the segments as complete.
 //
-// The marker says that the chain covers the primary database. It is only
-// written when the chain ends where the capture cursor of the driver ends: a
-// chain that ends somewhere else may have a hole.
-func (p *Peer) finishChain(ctx context.Context) error {
+// The marker says that the stream covers the primary database. It is only
+// written when the stream ends where the capture cursor of the driver ends: a
+// stream that ends somewhere else may have a hole.
+func (p *Peer) finishStream(ctx context.Context) error {
 	if err := p.writePending(ctx); err != nil {
 		return err
 	}
 	// The capture stands still: the transactions that were committed after
-	// the last round are not in the chain yet. A runtime that does not
+	// the last round are not in the stream yet. A runtime that does not
 	// capture captured nothing: there is nothing to capture.
 	if p.drv.Capturing() {
 		if err := p.captureTheRest(ctx); err != nil {
@@ -638,43 +652,43 @@ func (p *Peer) finishChain(ctx context.Context) error {
 		return err
 	}
 	if ack.Seq == 0 {
-		// The chain is empty: there is nothing to mark and nothing that
+		// The stream is empty: there is nothing to mark and nothing that
 		// could have a hole.
 		return removeMarker(p.markerPath())
 	}
 	cursor := p.drv.Stats().CaptureCursor
 	switch {
 	case p.hasPending():
-		return p.discardMarker("the transactions that did not fit into the spool are not in the chain")
+		return p.discardMarker("the transactions that did not fit into the spool are not in the stream")
 	case samePosition(ack.Pos, cursor):
-		// The chain ends where the driver captured up to: it covers the
+		// The stream ends where the driver captured up to: it covers the
 		// primary database.
 		return writeMarker(p.markerPath(), cleanMarker{Seq: ack.Seq, Pos: markerPosOf(ack.Pos)})
-	case p.chainUnchanged(ack):
-		// The driver captured nothing and the chain did not move since the
+	case p.streamUnchanged(ack):
+		// The driver captured nothing and the stream did not move since the
 		// runtime started: the marker of the last clean close describes
-		// the chain and it stays.
+		// the stream and it stays.
 		return nil
 	default:
-		return p.discardMarker("the chain does not end where the driver captured up to")
+		return p.discardMarker("the stream does not end where the driver captured up to")
 	}
 }
 
 // discardMarker removes the marker of the last clean close and reports that
-// the chain does not cover the primary database.
+// the stream does not cover the primary database.
 func (p *Peer) discardMarker(reason string) error {
 	if err := removeMarker(p.markerPath()); err != nil {
 		return err
 	}
-	return fmt.Errorf("%w: %s", errChainIncomplete, reason)
+	return fmt.Errorf("%w: %s", errStreamIncomplete, reason)
 }
 
-// chainUnchanged reports whether the chain of the segments is the chain the
+// streamUnchanged reports whether the stream of the segments is the stream the
 // runtime continued from.
 //
-// The marker of the last clean close describes that chain: it stays accurate
-// as long as the chain does not move.
-func (p *Peer) chainUnchanged(ack spool.Ack) bool {
+// The marker of the last clean close describes that stream: it stays accurate
+// as long as the stream does not move.
+func (p *Peer) streamUnchanged(ack spool.Ack) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.resumeSet {
@@ -734,7 +748,7 @@ func (p *Peer) resumeCapture(ch chan struct{}) {
 // connectedModes returns the modes of the peers that are on the line.
 //
 // A peer that is on the line has finished its handshake: its mode is known.
-// A peer whose mode is not known consumes the chain: the mode of a peer that
+// A peer whose mode is not known consumes the stream: the mode of a peer that
 // is not known is the mode of the protocol.
 func (p *Peer) connectedModes() []protocol.Mode {
 	modes := map[string]protocol.Mode{}
@@ -748,13 +762,13 @@ func (p *Peer) connectedModes() []protocol.Mode {
 	return out
 }
 
-// consumesChain reports whether a peer that consumes the chain is on the line.
+// consumesStream reports whether a peer that consumes the stream is on the line.
 //
-// A full peer does not consume the chain: it takes a copy of the primary
+// A full peer does not consume the stream: it takes a copy of the primary
 // database and it comes back for the next one. A peer that went away does
-// not consume the chain either: the chain belongs to the peers that are on
+// not consume the stream either: the stream belongs to the peers that are on
 // the line.
-func (p *Peer) consumesChain() bool {
+func (p *Peer) consumesStream() bool {
 	for _, mode := range p.connectedModes() {
 		if mode != protocol.ModeFull {
 			return true
@@ -766,7 +780,7 @@ func (p *Peer) consumesChain() bool {
 // fullPeerConnected reports whether a peer that only wants a copy of the
 // primary database is on the line.
 //
-// A full peer wants the database as it is now: the baseline of the chain is
+// A full peer wants the database as it is now: the baseline of the stream is
 // not a copy of it.
 func (p *Peer) fullPeerConnected() bool {
 	for _, mode := range p.connectedModes() {
@@ -779,8 +793,8 @@ func (p *Peer) fullPeerConnected() bool {
 
 // clearSnapshotRequired forgets that the peers need a new baseline.
 //
-// The baseline is the anchor of the chain: the peer that took it does not
-// need another one. The part of the chain that it did not apply yet is
+// The baseline is the anchor of the stream: the peer that took it does not
+// need another one. The part of the stream that it did not apply yet is
 // reported as the lag of the peer.
 func (p *Peer) clearSnapshotRequired() {
 	p.mu.Lock()

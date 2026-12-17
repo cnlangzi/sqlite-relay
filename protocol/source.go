@@ -30,18 +30,18 @@ const snapshotChunkBytes = 4 << 20
 
 // PeerAck is the acknowledgement of a peer.
 //
-// The acknowledgement belongs to the generation of the chain it was made in.
-// It does not count when the chain of the source moved on: the peer has to
-// acknowledge the new chain.
+// The acknowledgement belongs to the generation of the stream it was made in.
+// It does not count when the stream of the source moved on: the peer has to
+// acknowledge the new stream.
 type PeerAck struct {
 	// ID is the name of the peer.
 	ID string
 	// Seq is the highest sequence number the peer applied and persisted.
 	Seq uint64
-	// Epoch is the generation of the chain the sequence number belongs to.
+	// Epoch is the generation of the stream the sequence number belongs to.
 	Epoch uint64
 	// Mode is the mode the peer joined in. A full peer does not consume the
-	// increments of the chain: its sequence number says nothing about them.
+	// increments of the stream: its sequence number says nothing about them.
 	Mode Mode
 	// UpdatedAt is the time of the last acknowledgement of the peer.
 	UpdatedAt time.Time
@@ -105,12 +105,12 @@ func NewSourceWithSnapshot(cfg Config, src SegmentSource, provider SnapshotProvi
 
 // AppliedSeq returns the sequence number every peer acknowledged.
 //
-// It is the lowest sequence number the peers applied and persisted: the chain
+// It is the lowest sequence number the peers applied and persisted: the stream
 // is caught up when the slowest peer caught up.
 //
 // It is zero when no peer acknowledged anything yet. A peer whose
-// acknowledgement belongs to another generation of the chain counts as zero:
-// the number of the old chain says nothing about the segments of the new one
+// acknowledgement belongs to another generation of the stream counts as zero:
+// the number of the old stream says nothing about the segments of the new one
 // and it may not be used to collect them.
 func (s *Source) AppliedSeq() uint64 {
 	seqs := s.PeerSeqs()
@@ -129,8 +129,8 @@ func (s *Source) AppliedSeq() uint64 {
 // PeerSeqs returns the sequence number every peer acknowledged.
 //
 // The key of the map is the name of the peer. The number of a peer whose
-// acknowledgement belongs to another generation of the chain is zero. A full
-// peer does not consume the increments of the chain: it is not in the map.
+// acknowledgement belongs to another generation of the stream is zero. A full
+// peer does not consume the increments of the stream: it is not in the map.
 func (s *Source) PeerSeqs() map[string]uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -151,8 +151,8 @@ func (s *Source) PeerSeqs() map[string]uint64 {
 
 // PeerAcks returns the acknowledgement of every peer the source knows.
 //
-// The acknowledgement holds the generation of the chain it was made in: it
-// does not count when the chain of the source moved on.
+// The acknowledgement holds the generation of the stream it was made in: it
+// does not count when the stream of the source moved on.
 func (s *Source) PeerAcks() []PeerAck {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -175,7 +175,7 @@ func (s *Source) LastError() error {
 //
 // The source serves every peer that connects: a peer is connected while its
 // session runs, the handshake is over and the source pushes the segments of
-// the chain.
+// the stream.
 func (s *Source) Connected() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -211,7 +211,7 @@ func (s *Source) Sessions() uint64 {
 // Resyncs returns the number of the resyncs the source asked the peers
 // for.
 //
-// A resync tells the peer that it needs a new baseline: the chain of the
+// A resync tells the peer that it needs a new baseline: the stream of the
 // segments is not continuous any more.
 func (s *Source) Resyncs() uint64 {
 	s.mu.Lock()
@@ -336,7 +336,7 @@ func validPeerID(peerID string) bool {
 
 // setAck records the sequence number a peer applied.
 //
-// The epoch is the generation of the chain the sequence number belongs to.
+// The epoch is the generation of the stream the sequence number belongs to.
 // The acknowledgement of a session that a newer session of the same peer took
 // over from is ignored.
 func (s *Source) setAck(sess *sourceSession, epoch, seq uint64) {
@@ -390,7 +390,7 @@ type sourceSession struct {
 	resync    error
 
 	// needsSnapshot tells the send loop that the peer asked for a
-	// snapshot and that the segments of the chain follow it.
+	// snapshot and that the segments of the stream follow it.
 	needsSnapshot bool
 
 	// resetQueue tells the send loop that the segments it fetched are
@@ -567,10 +567,10 @@ func (sess *sourceSession) handshake(ctx context.Context) error {
 		}
 	}
 	epoch := sess.src.src.Epoch()
-	// A peer that asks for a snapshot has no chain yet. There is nothing
+	// A peer that asks for a snapshot has no stream yet. There is nothing
 	// to compare the epoch and the applied sequence of the peer with, the
-	// snapshot carries the epoch of the chain it is bound to. A full peer
-	// has no chain at all: it never applies the increments of the chain.
+	// snapshot carries the epoch of the stream it is bound to. A full peer
+	// has no stream at all: it never applies the increments of the stream.
 	if !hello.NeedsSnapshot && hello.Mode != ModeFull {
 		if hello.Epoch != epoch {
 			sess.sendResync(ResyncEpochMismatch, epoch, hello.AppliedSeq)
@@ -608,9 +608,9 @@ func (sess *sourceSession) handshake(ctx context.Context) error {
 	// The peer proved itself: it is on the line.
 	sess.src.setSession(sess)
 	// The peer told the source where it is: the acknowledgement of the peer
-	// starts there. A peer that asks for a snapshot has no chain yet: the
-	// sequence number it names belongs to the chain it came from. A full
-	// peer does not consume the chain at all.
+	// starts there. A peer that asks for a snapshot has no stream yet: the
+	// sequence number it names belongs to the stream it came from. A full
+	// peer does not consume the stream at all.
 	seq := hello.AppliedSeq
 	if hello.NeedsSnapshot || hello.Mode == ModeFull {
 		seq = 0
@@ -690,15 +690,15 @@ func (sess *sourceSession) sendLoop(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// The chain of the source was reset: the segments of the old chain
-		// are gone and the sequence numbers of the new chain start over.
+		// The stream of the source was reset: the segments of the old stream
+		// are gone and the sequence numbers of the new stream start over.
 		// The peer has to ask for a new baseline, the session ends.
 		if epoch := sess.src.src.Epoch(); epoch != sess.epoch {
 			sess.mu.Lock()
 			sent := sess.sent
 			sess.mu.Unlock()
 			sess.sendResync(ResyncEpochMismatch, epoch, sent)
-			return fmt.Errorf("%w: the chain of the source is at the epoch %d, the session is at %d", ErrResyncRequired, epoch, sess.epoch)
+			return fmt.Errorf("%w: the stream of the source is at the epoch %d, the session is at %d", ErrResyncRequired, epoch, sess.epoch)
 		}
 		sess.mu.Lock()
 		paused := sess.paused
@@ -739,7 +739,7 @@ func (sess *sourceSession) sendLoop(ctx context.Context) error {
 		}
 		if sess.needsSnapshotLocked() {
 			// The snapshot is the baseline of the peer, the segments of
-			// the chain that follow it bring the peer up to date.
+			// the stream that follow it bring the peer up to date.
 			if err := sess.sendSnapshot(ctx); err != nil {
 				return err
 			}
@@ -748,7 +748,7 @@ func (sess *sourceSession) sendLoop(ctx context.Context) error {
 			continue
 		}
 		if mode == ModeFull {
-			// A full peer does not consume the increments of the chain: the
+			// A full peer does not consume the increments of the stream: the
 			// session waits for the peer to end it.
 			if err := sess.wait(ctx, pollInterval); err != nil {
 				return err
@@ -800,7 +800,7 @@ func (sess *sourceSession) sendLoop(ctx context.Context) error {
 //
 // The manifest comes first, the bytes of the file follow in parts. The bytes
 // of the snapshot are not bound by the window of the peer: the window
-// counts the segments of the chain, a snapshot is a file that is read once
+// counts the segments of the stream, a snapshot is a file that is read once
 // from the beginning to the end.
 func (sess *sourceSession) sendSnapshot(ctx context.Context) error {
 	provider := sess.src.provider
@@ -819,8 +819,8 @@ func (sess *sourceSession) sendSnapshot(ctx context.Context) error {
 		return errors.New("protocol: the snapshot belongs to another database")
 	}
 	if meta.Epoch != sess.src.src.Epoch() {
-		// The chain was reset while the snapshot was taken, the snapshot
-		// does not belong to the chain of this connection.
+		// The stream was reset while the snapshot was taken, the snapshot
+		// does not belong to the stream of this connection.
 		sess.sendResync(ResyncEpochMismatch, meta.Epoch, meta.BaselineSeq)
 		return fmt.Errorf("%w: the epoch of the snapshot is %d, the epoch of the source is %d", ErrResyncRequired, meta.Epoch, sess.src.src.Epoch())
 	}
@@ -852,7 +852,7 @@ func (sess *sourceSession) sendSnapshot(ctx context.Context) error {
 	if sent != meta.Bytes {
 		return fmt.Errorf("protocol: the snapshot holds %d bytes, the manifest says %d", sent, meta.Bytes)
 	}
-	// The chain continues after the baseline of the snapshot.
+	// The stream continues after the baseline of the snapshot.
 	sess.mu.Lock()
 	sess.sent = meta.BaselineSeq
 	sess.fetched = meta.BaselineSeq
@@ -916,7 +916,7 @@ func (sess *sourceSession) heartbeatLoop(ctx context.Context) error {
 // onAck records the sequence number the peer applied.
 func (sess *sourceSession) onAck(m Ack) {
 	if m.Epoch != sess.epoch {
-		// The peer is part of another generation of the chain, the
+		// The peer is part of another generation of the stream, the
 		// sequence numbers of the two do not mean the same thing.
 		sess.sendResync(ResyncEpochMismatch, m.Epoch, m.AppliedSeq)
 		return

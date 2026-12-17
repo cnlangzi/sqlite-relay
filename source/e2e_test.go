@@ -119,7 +119,7 @@ func TestTheRelayMovesTheIncrementsToTheBackup(t *testing.T) {
 	}
 	// The segments that the backup acknowledged are collected.
 	if st.Spool.Segments != 0 {
-		t.Errorf("the spool holds %d segments after the backup acknowledged the chain", st.Spool.Segments)
+		t.Errorf("the spool holds %d segments after the backup acknowledged the stream", st.Spool.Segments)
 	}
 }
 
@@ -159,7 +159,7 @@ func TestTheRelayCapturesNothingWithoutABackup(t *testing.T) {
 // backup that connects after the collection of the spool gets the state of
 // the primary database.
 //
-// The segments of the spool are gone: the backup has no chain to catch up
+// The segments of the spool are gone: the backup has no stream to catch up
 // with. The snapshot of the source is the baseline of the backup.
 func TestTheRelayGivesTheBaselineToTheBackupThatComesLate(t *testing.T) {
 	dir := t.TempDir()
@@ -170,7 +170,7 @@ func TestTheRelayGivesTheBaselineToTheBackupThatComesLate(t *testing.T) {
 	insert(t, d, "a")
 
 	src, addr := startPeerAt(t, cfg)
-	// The runtime waits for a peer: the chain of the segments is empty.
+	// The runtime waits for a peer: the stream of the segments is empty.
 	if !waitFor(t, func() bool { return !src.Stats().Capturing }) {
 		t.Fatal("the runtime does not wait for a peer")
 	}
@@ -186,13 +186,13 @@ func TestTheRelayGivesTheBaselineToTheBackupThatComesLate(t *testing.T) {
 	}
 }
 
-// TestTheRelayResyncsTheBackupAfterAChainReset checks that the backup gets
-// a new baseline when the chain of the source is reset.
+// TestTheRelayResyncsTheBackupAfterAStreamReset checks that the backup gets
+// a new baseline when the stream of the source is reset.
 //
-// The segments of the old chain are gone and the sequence numbers of the
-// new chain start over. The session of the backup has to end, otherwise it
+// The segments of the old stream are gone and the sequence numbers of the
+// new stream start over. The session of the backup has to end, otherwise it
 // waits for segments that will never come.
-func TestTheRelayResyncsTheBackupAfterAChainReset(t *testing.T) {
+func TestTheRelayResyncsTheBackupAfterAStreamReset(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
@@ -207,9 +207,9 @@ func TestTheRelayResyncsTheBackupAfterAChainReset(t *testing.T) {
 		t.Fatal("the backup did not take the snapshot of the source")
 	}
 
-	// The chain of the source is reset.
-	if err := src.breakChain(context.Background(), driver.ErrSnapshotRequired); err != nil {
-		t.Fatalf("breakChain: %v", err)
+	// The stream of the source is reset.
+	if err := src.breakStream(context.Background(), driver.ErrSnapshotRequired); err != nil {
+		t.Fatalf("breakStream: %v", err)
 	}
 
 	// The backup asks for a new baseline and installs it.
@@ -230,8 +230,8 @@ func TestTheRelayResyncsTheBackupAfterAChainReset(t *testing.T) {
 // TestTheRelayDoesNotRepeatTheTransactionsOfTheBaseline checks that the
 // backup does not apply the transactions that its baseline covers.
 //
-// The chain of the source breaks: the backup takes a new baseline and the
-// transactions that follow it enter the chain. The rows of the backup are the
+// The stream of the source breaks: the backup takes a new baseline and the
+// transactions that follow it enter the stream. The rows of the backup are the
 // rows of the primary database: no transaction is applied twice and none is
 // missing.
 func TestTheRelayDoesNotRepeatTheTransactionsOfTheBaseline(t *testing.T) {
@@ -249,15 +249,15 @@ func TestTheRelayDoesNotRepeatTheTransactionsOfTheBaseline(t *testing.T) {
 		t.Fatal("the backup did not take the snapshot of the source")
 	}
 
-	// The chain of the source breaks: the backup takes a new baseline.
-	if err := src.breakChain(context.Background(), driver.ErrSnapshotRequired); err != nil {
-		t.Fatalf("breakChain: %v", err)
+	// The stream of the source breaks: the backup takes a new baseline.
+	if err := src.breakStream(context.Background(), driver.ErrSnapshotRequired); err != nil {
+		t.Fatalf("breakStream: %v", err)
 	}
 	if !waitFor(t, func() bool { return bp.Stats().Snapshots > 1 }) {
 		t.Fatalf("the backup installed %d snapshots, want 2", bp.Stats().Snapshots)
 	}
 
-	// The transactions that follow the baseline enter the chain.
+	// The transactions that follow the baseline enter the stream.
 	insert(t, d, "b")
 	insert(t, d, "c")
 	if !waitFor(t, func() bool { return len(query(t, backupPath(backups))) == 3 }) {
@@ -269,14 +269,14 @@ func TestTheRelayDoesNotRepeatTheTransactionsOfTheBaseline(t *testing.T) {
 	}
 }
 
-// TestTheRelayHealsTheBackupThatWasPausedWhenTheChainBroke checks that a
-// backup that was paused when the chain of the source was reset gets a new
+// TestTheRelayHealsTheBackupThatWasPausedWhenTheStreamBroke checks that a
+// backup that was paused when the stream of the source was reset gets a new
 // baseline.
 //
 // The backup cannot ask for a snapshot while it is paused: the business
 // holds the database. The resume ends the pause and the backup asks for the
 // new baseline.
-func TestTheRelayHealsTheBackupThatWasPausedWhenTheChainBroke(t *testing.T) {
+func TestTheRelayHealsTheBackupThatWasPausedWhenTheStreamBroke(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
@@ -297,14 +297,14 @@ func TestTheRelayHealsTheBackupThatWasPausedWhenTheChainBroke(t *testing.T) {
 		t.Fatalf("Pause: %v", err)
 	}
 
-	// The chain of the source is reset while the backup is paused.
-	if err := src.breakChain(context.Background(), driver.ErrSnapshotRequired); err != nil {
-		t.Fatalf("breakChain: %v", err)
+	// The stream of the source is reset while the backup is paused.
+	if err := src.breakStream(context.Background(), driver.ErrSnapshotRequired); err != nil {
+		t.Fatalf("breakStream: %v", err)
 	}
 
-	// The backup notices that the chain of the source is not its chain.
+	// The backup notices that the stream of the source is not its stream.
 	if !waitFor(t, func() bool { return bp.Stats().SnapshotRequired > 0 }) {
-		t.Fatal("the backup did not notice that the chain of the source was reset")
+		t.Fatal("the backup did not notice that the stream of the source was reset")
 	}
 
 	// The resume ends the pause and reports that the backup needs a new

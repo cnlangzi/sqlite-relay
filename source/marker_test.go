@@ -12,8 +12,8 @@ import (
 	"github.com/cnlangzi/sqlite-relay/spool"
 )
 
-// TestJudgeChain checks the verdict of the continuity of the chain.
-func TestJudgeChain(t *testing.T) {
+// TestJudgeStream checks the verdict of the continuity of the stream.
+func TestJudgeStream(t *testing.T) {
 	ack := spool.Ack{
 		Seq: 42,
 		Pos: spool.Pos{Salt1: 11, Salt2: 22, Frame: 87},
@@ -27,11 +27,11 @@ func TestJudgeChain(t *testing.T) {
 		marker  *cleanMarker
 		ours    bool
 		primary changeCounter
-		chain   changeCounter
+		stream  changeCounter
 		want    verdict
 	}{
 		{
-			name:   "the chain is empty",
+			name:   "the stream is empty",
 			ack:    spool.Ack{},
 			cursor: driver.Position{Salt1: 11, Salt2: 22},
 			want:   verdictUnknown,
@@ -49,7 +49,7 @@ func TestJudgeChain(t *testing.T) {
 			want:   verdictContinuous,
 		},
 		{
-			name:   "the log was reset and the marker describes the chain",
+			name:   "the log was reset and the marker describes the stream",
 			ack:    ack,
 			cursor: driver.Position{Salt1: 33, Salt2: 44, Frame: 3},
 			marker: marker,
@@ -69,54 +69,54 @@ func TestJudgeChain(t *testing.T) {
 			want:   verdictBroken,
 		},
 		{
-			name:   "the log was reset and the marker describes another chain",
+			name:   "the log was reset and the marker describes another stream",
 			ack:    ack,
 			cursor: driver.Position{Salt1: 33, Salt2: 44, Frame: 3},
 			marker: &cleanMarker{Seq: 41, Pos: markerPosOf(ack.Pos)},
 			want:   verdictBroken,
 		},
 		{
-			name:    "the primary database is behind the chain",
+			name:    "the primary database is behind the stream",
 			ack:     ack,
 			cursor:  driver.Position{Salt1: 11, Salt2: 22, Frame: 87},
 			primary: changeCounter{value: 4, known: true},
-			chain:   changeCounter{value: 5, known: true},
+			stream:  changeCounter{value: 5, known: true},
 			want:    verdictBroken,
 		},
 		{
-			name:    "the primary database is behind the chain and the log was reset",
+			name:    "the primary database is behind the stream and the log was reset",
 			ack:     ack,
 			cursor:  driver.Position{Salt1: 33, Salt2: 44, Frame: 3},
 			marker:  marker,
 			primary: changeCounter{value: 4, known: true},
-			chain:   changeCounter{value: 5, known: true},
+			stream:  changeCounter{value: 5, known: true},
 			want:    verdictBroken,
 		},
 		{
-			name:    "the primary database is not behind the chain",
+			name:    "the primary database is not behind the stream",
 			ack:     ack,
 			cursor:  driver.Position{Salt1: 11, Salt2: 22, Frame: 87},
 			primary: changeCounter{value: 5, known: true},
-			chain:   changeCounter{value: 5, known: true},
+			stream:  changeCounter{value: 5, known: true},
 			want:    verdictContinuous,
 		},
 		{
-			name:    "the counter of the chain is unknown",
+			name:    "the counter of the stream is unknown",
 			ack:     ack,
 			cursor:  driver.Position{Salt1: 11, Salt2: 22, Frame: 87},
 			primary: changeCounter{value: 4, known: true},
 			want:    verdictContinuous,
 		},
 		{
-			name:   "the log holds fewer frames than the chain",
+			name:   "the log holds fewer frames than the stream",
 			ack:    ack,
 			cursor: driver.Position{Salt1: 11, Salt2: 22, Frame: 86},
 			want:   verdictBroken,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := judgeChain(tc.ack, tc.cursor, tc.marker, tc.ours, func() (changeCounter, changeCounter) {
-				return tc.primary, tc.chain
+			got := judgeStream(tc.ack, tc.cursor, tc.marker, tc.ours, func() (changeCounter, changeCounter) {
+				return tc.primary, tc.stream
 			})
 			if got != tc.want {
 				t.Errorf("the verdict is %d, want %d", got, tc.want)
@@ -125,11 +125,11 @@ func TestJudgeChain(t *testing.T) {
 	}
 }
 
-// TestTheCloseMarksTheChainAsComplete checks that the runtime marks the
-// chain of the segments as complete when it closes.
-func TestTheCloseMarksTheChainAsComplete(t *testing.T) {
+// TestTheCloseMarksTheStreamAsComplete checks that the runtime marks the
+// stream of the segments as complete when it closes.
+func TestTheCloseMarksTheStreamAsComplete(t *testing.T) {
 	dir := t.TempDir()
-	cfg := chainConfig(t, dir)
+	cfg := streamConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
 
@@ -162,8 +162,8 @@ func TestTheCloseMarksTheChainAsComplete(t *testing.T) {
 		t.Errorf("the marker names the position %+v, want %+v", m.Pos, markerPosOf(ack.Pos))
 	}
 
-	// The durable acknowledgement covers every transaction of the chain and
-	// the chain holds no transaction twice.
+	// The durable acknowledgement covers every transaction of the stream and
+	// the stream holds no transaction twice.
 	segs, err := p.sp.Segments()
 	if err != nil {
 		t.Fatalf("the segments of the spool: %v", err)
@@ -173,7 +173,7 @@ func TestTheCloseMarksTheChainAsComplete(t *testing.T) {
 		last = s.SeqEnd
 	}
 	if last != ack.Seq {
-		t.Errorf("the chain ends at the sequence number %d, want %d", last, ack.Seq)
+		t.Errorf("the stream ends at the sequence number %d, want %d", last, ack.Seq)
 	}
 	for i, tx := range segmentTxs(t, cfg.Spool.Root) {
 		if tx.Seq != uint64(i+1) {
@@ -195,13 +195,13 @@ func TestTheMarkerThatCannotBeParsedCountsAsNoMarker(t *testing.T) {
 	}
 }
 
-// TestTheCloseDoesNotMarkAChainThatIsFull checks that the runtime does not
-// mark a chain that misses the transactions it could not write.
-func TestTheCloseDoesNotMarkAChainThatIsFull(t *testing.T) {
+// TestTheCloseDoesNotMarkAStreamThatIsFull checks that the runtime does not
+// mark a stream that misses the transactions it could not write.
+func TestTheCloseDoesNotMarkAStreamThatIsFull(t *testing.T) {
 	dir := t.TempDir()
 	// The collection of the segments does not run: the segments of the spool
 	// stay on the disk and the spool does not get the room again on its own.
-	cfg := chainConfig(t, dir)
+	cfg := streamConfig(t, dir)
 	// The spool holds a few transactions only.
 	cfg.Spool.MaxBytes = 64 << 10
 	d, _ := smallSpoolDriver(t, dir)
@@ -220,14 +220,14 @@ func TestTheCloseDoesNotMarkAChainThatIsFull(t *testing.T) {
 	}
 
 	if m := readMarker(p.markerPath()); m != nil {
-		t.Errorf("the runtime marked a chain that does not cover the primary database: %+v", m)
+		t.Errorf("the runtime marked a stream that does not cover the primary database: %+v", m)
 	}
 }
 
-// TestTheCloseDoesNotMarkAChainWhoseBarrierDidNotRun checks that the runtime
-// does not mark a chain whose durable acknowledgement lags behind the
+// TestTheCloseDoesNotMarkAStreamWhoseBarrierDidNotRun checks that the runtime
+// does not mark a stream whose durable acknowledgement lags behind the
 // capture cursor of the driver.
-func TestTheCloseDoesNotMarkAChainWhoseBarrierDidNotRun(t *testing.T) {
+func TestTheCloseDoesNotMarkAStreamWhoseBarrierDidNotRun(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
 	cfg.Spool.Mode = spool.ModeNormal
@@ -250,16 +250,16 @@ func TestTheCloseDoesNotMarkAChainWhoseBarrierDidNotRun(t *testing.T) {
 	}
 
 	if m := readMarker(p.markerPath()); m != nil {
-		t.Errorf("the runtime marked a chain that does not cover the primary database: %+v", m)
+		t.Errorf("the runtime marked a stream that does not cover the primary database: %+v", m)
 	}
 }
 
 // TestTheCloseCapturesTheTransactionsThatFollowTheLastRound checks that the
-// chain holds the transactions that were committed after the last round of
+// stream holds the transactions that were committed after the last round of
 // the capture.
 //
-// A transaction that the chain does not hold and that the reset of the log
-// destroys is a hole in the chain.
+// A transaction that the stream does not hold and that the reset of the log
+// destroys is a hole in the stream.
 func TestTheCloseCapturesTheTransactionsThatFollowTheLastRound(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
@@ -292,7 +292,7 @@ func TestTheCloseCapturesTheTransactionsThatFollowTheLastRound(t *testing.T) {
 		t.Fatalf("the durable acknowledgement of the spool: %v", err)
 	}
 	if ack.Seq != 3 {
-		t.Errorf("the chain ends at the sequence number %d, want 3", ack.Seq)
+		t.Errorf("the stream ends at the sequence number %d, want 3", ack.Seq)
 	}
 	m := readMarker(p.markerPath())
 	if m == nil {
@@ -303,13 +303,13 @@ func TestTheCloseCapturesTheTransactionsThatFollowTheLastRound(t *testing.T) {
 	}
 }
 
-// TestTheMarkerStaysWhenTheChainDoesNotMove checks that the marker of the
+// TestTheMarkerStaysWhenTheStreamDoesNotMove checks that the marker of the
 // last clean close survives a runtime that captures nothing.
 //
-// The chain is the chain the marker describes: the marker stays accurate.
-func TestTheMarkerStaysWhenTheChainDoesNotMove(t *testing.T) {
+// The stream is the stream the marker describes: the marker stays accurate.
+func TestTheMarkerStaysWhenTheStreamDoesNotMove(t *testing.T) {
 	dir := t.TempDir()
-	cfg := chainConfig(t, dir)
+	cfg := streamConfig(t, dir)
 	d, path := newTestDriver(t, dir)
 	cfg.Driver = d
 
@@ -339,22 +339,22 @@ func TestTheMarkerStaysWhenTheChainDoesNotMove(t *testing.T) {
 	}
 	m := readMarker(p2.markerPath())
 	if m == nil {
-		t.Fatal("the runtime removed the marker of the chain it did not touch")
+		t.Fatal("the runtime removed the marker of the stream it did not touch")
 	}
 	if *m != *marker {
 		t.Errorf("the marker is %+v, want %+v", *m, *marker)
 	}
 }
 
-// TestTheChainContinuesAcrossAGenerationChange checks that the chain of the
+// TestTheStreamContinuesAcrossAGenerationChange checks that the stream of the
 // segments survives the reset of the write-ahead log.
 //
-// The runtime closes cleanly: the marker describes the end of the chain. The
-// log is reset while the runtime is down, the chain covers the primary
+// The runtime closes cleanly: the marker describes the end of the stream. The
+// log is reset while the runtime is down, the stream covers the primary
 // database nevertheless and the capture continues.
-func TestTheChainContinuesAcrossAGenerationChange(t *testing.T) {
+func TestTheStreamContinuesAcrossAGenerationChange(t *testing.T) {
 	dir := t.TempDir()
-	cfg := chainConfig(t, dir)
+	cfg := streamConfig(t, dir)
 	d, path := newTestDriver(t, dir)
 	cfg.Driver = d
 
@@ -388,7 +388,7 @@ func TestTheChainContinuesAcrossAGenerationChange(t *testing.T) {
 	if st.Spool.Epoch != epoch {
 		t.Errorf("the epoch of the spool is %d, want %d", st.Spool.Epoch, epoch)
 	}
-	// The chain continues across the generation: the sequence numbers stay
+	// The stream continues across the generation: the sequence numbers stay
 	// continuous.
 	for i, tx := range segmentTxs(t, cfg.Spool.Root) {
 		if tx.Seq != uint64(i+1) {
@@ -397,14 +397,14 @@ func TestTheChainContinuesAcrossAGenerationChange(t *testing.T) {
 	}
 }
 
-// TestTheChainIsRebuiltWhenTheMarkerIsMissing checks that the runtime starts
-// a new chain when the log was reset and the marker of the last clean close
+// TestTheStreamIsRebuiltWhenTheMarkerIsMissing checks that the runtime starts
+// a new stream when the log was reset and the marker of the last clean close
 // is gone.
 //
-// The chain may have a hole: the peers need a new baseline.
-func TestTheChainIsRebuiltWhenTheMarkerIsMissing(t *testing.T) {
+// The stream may have a hole: the peers need a new baseline.
+func TestTheStreamIsRebuiltWhenTheMarkerIsMissing(t *testing.T) {
 	dir := t.TempDir()
-	cfg := chainConfig(t, dir)
+	cfg := streamConfig(t, dir)
 	d, path := newTestDriver(t, dir)
 	cfg.Driver = d
 
@@ -420,7 +420,7 @@ func TestTheChainIsRebuiltWhenTheMarkerIsMissing(t *testing.T) {
 	if err := d.Close(); err != nil {
 		t.Fatalf("close the driver: %v", err)
 	}
-	// The marker is gone: the runtime cannot prove that the chain covers
+	// The marker is gone: the runtime cannot prove that the stream covers
 	// the primary database.
 	if err := os.Remove(p.markerPath()); err != nil {
 		t.Fatalf("remove the marker: %v", err)
@@ -444,30 +444,30 @@ func TestTheChainIsRebuiltWhenTheMarkerIsMissing(t *testing.T) {
 	}
 	// The peer takes a new baseline: the capture continues.
 	startBaselinePeer(t, cfg, "peer-2", &peerSink{epoch: st.Spool.Epoch, limit: math.MaxUint64}, addr)
-	// The new chain starts over: the sequence numbers start over.
+	// The new stream starts over: the sequence numbers start over.
 	insert(t, d2, "c")
 	if !waitFor(t, func() bool { return p2.Stats().CapturedSeq >= 1 }) {
 		t.Fatal("the runtime did not capture the transaction that follows the new baseline")
 	}
 	txs := segmentTxs(t, cfg.Spool.Root)
 	if len(txs) == 0 {
-		t.Fatal("the chain of the new baseline holds no transaction")
+		t.Fatal("the stream of the new baseline holds no transaction")
 	}
 	if txs[0].Seq != 1 {
-		t.Errorf("the chain starts at the sequence number %d, want 1", txs[0].Seq)
+		t.Errorf("the stream starts at the sequence number %d, want 1", txs[0].Seq)
 	}
 }
 
-// TestTheChainIsRebuiltWhenTheMarkerIsStale checks that a marker that does
-// not describe the end of the chain any more does not prove that the chain
+// TestTheStreamIsRebuiltWhenTheMarkerIsStale checks that a marker that does
+// not describe the end of the stream any more does not prove that the stream
 // covers the primary database.
 //
 // The runtime that captured the transactions did not write a marker: the
-// marker of the last clean close is still on the disk and the chain moved
+// marker of the last clean close is still on the disk and the stream moved
 // since then.
-func TestTheChainIsRebuiltWhenTheMarkerIsStale(t *testing.T) {
+func TestTheStreamIsRebuiltWhenTheMarkerIsStale(t *testing.T) {
 	dir := t.TempDir()
-	cfg := chainConfig(t, dir)
+	cfg := streamConfig(t, dir)
 	d, path := newTestDriver(t, dir)
 	cfg.Driver = d
 
@@ -488,7 +488,7 @@ func TestTheChainIsRebuiltWhenTheMarkerIsStale(t *testing.T) {
 		t.Fatalf("close the driver: %v", err)
 	}
 
-	// The runtime captures more transactions: the chain moves.
+	// The runtime captures more transactions: the stream moves.
 	d2 := reopenTestDriver(t, path)
 	cfg.Driver = d2
 	p2 := startPeer(t, cfg)
@@ -500,7 +500,7 @@ func TestTheChainIsRebuiltWhenTheMarkerIsStale(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 	// The marker on the disk is the one of the last clean close: it does
-	// not describe the end of the chain any more.
+	// not describe the end of the stream any more.
 	if err := writeMarker(p2.markerPath(), *marker); err != nil {
 		t.Fatalf("write the marker: %v", err)
 	}
@@ -522,9 +522,9 @@ func TestTheChainIsRebuiltWhenTheMarkerIsStale(t *testing.T) {
 	}
 }
 
-// TestTheRuntimeRemovesTheMarkerOfAResetChain checks that the marker of a
-// chain that is gone does not stay on the disk.
-func TestTheRuntimeRemovesTheMarkerOfAResetChain(t *testing.T) {
+// TestTheRuntimeRemovesTheMarkerOfAResetStream checks that the marker of a
+// stream that is gone does not stay on the disk.
+func TestTheRuntimeRemovesTheMarkerOfAResetStream(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
 	d, _ := newTestDriver(t, dir)
@@ -546,12 +546,12 @@ func TestTheRuntimeRemovesTheMarkerOfAResetChain(t *testing.T) {
 		t.Fatal("the runtime did not write the marker")
 	}
 
-	// The chain of the segments is broken: the driver reports that a new
+	// The stream of the segments is broken: the driver reports that a new
 	// snapshot is needed.
-	if err := p2.breakChain(context.Background(), driver.ErrSnapshotRequired); err != nil {
-		t.Fatalf("breakChain: %v", err)
+	if err := p2.breakStream(context.Background(), driver.ErrSnapshotRequired); err != nil {
+		t.Fatalf("breakStream: %v", err)
 	}
 	if m := readMarker(p2.markerPath()); m != nil {
-		t.Errorf("the marker of the chain that is gone is still on the disk: %+v", m)
+		t.Errorf("the marker of the stream that is gone is still on the disk: %+v", m)
 	}
 }

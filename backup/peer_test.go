@@ -73,7 +73,7 @@ func testSnapshotProvider(t *testing.T, path, databaseID string, epoch, baseline
 	}
 }
 
-func TestPeerInstallsTheSnapshotAndAppliesTheChain(t *testing.T) {
+func TestPeerInstallsTheSnapshotAndAppliesTheStream(t *testing.T) {
 	root := t.TempDir()
 	cfg := testConfig(t, root)
 	primary := newTestDatabase(t, t.TempDir(), "primary.db", true)
@@ -96,7 +96,7 @@ func TestPeerInstallsTheSnapshotAndAppliesTheChain(t *testing.T) {
 		t.Errorf("the backup holds %v, want the rows of the snapshot", rows)
 	}
 
-	// The chain that follows the baseline is applied.
+	// The stream that follows the baseline is applied.
 	write(t, primary, "second")
 	tx := transaction(t, primary, 11)
 	seg := testSegment(t, cfg.Protocol.DatabaseID, 3, 11, tx)
@@ -159,7 +159,7 @@ func TestPeerDoesNotTouchTheDatabaseWhileItIsPaused(t *testing.T) {
 		t.Errorf("the backup holds %v, want the rows of the snapshot", rows)
 	}
 
-	// The resume brings the backup back to the chain.
+	// The resume brings the backup back to the stream.
 	if err := p.Resume(ctx); err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
@@ -171,7 +171,7 @@ func TestPeerDoesNotTouchTheDatabaseWhileItIsPaused(t *testing.T) {
 	}
 }
 
-func TestPeerAsksForANewSnapshotWhenTheChainIsBroken(t *testing.T) {
+func TestPeerAsksForANewSnapshotWhenTheStreamIsBroken(t *testing.T) {
 	root := t.TempDir()
 	cfg := testConfig(t, root)
 	primary := newTestDatabase(t, t.TempDir(), "primary.db", true)
@@ -185,7 +185,7 @@ func TestPeerAsksForANewSnapshotWhenTheChainIsBroken(t *testing.T) {
 		t.Fatalf("the backup applied the sequence number %d, want the baseline 10", p.Stats().AppliedSeq)
 	}
 
-	// The chain of the source is reset, the epoch of the source changes.
+	// The stream of the source is reset, the epoch of the source changes.
 	src.mu.Lock()
 	src.epoch = 5
 	src.mu.Unlock()
@@ -194,7 +194,7 @@ func TestPeerAsksForANewSnapshotWhenTheChainIsBroken(t *testing.T) {
 	provider.meta.BaselineSeq = 20
 	provider.mu.Unlock()
 
-	// The segment of the new chain does not belong to the chain of the
+	// The segment of the new stream does not belong to the stream of the
 	// backup, the backup asks for a new snapshot.
 	write(t, primary, "second")
 	tx := transaction(t, primary, 21)
@@ -323,7 +323,7 @@ func TestPeerKeepsThePauseAcrossARestart(t *testing.T) {
 	// The source stops asking for the segments when the pause is active.
 	calls := waitForStable(t, src.callCount)
 
-	// The source does not push the segments of the chain any more.
+	// The source does not push the segments of the stream any more.
 	write(t, primary, "second")
 	tx := transaction(t, primary, 11)
 	seg := testSegment(t, cfg.Protocol.DatabaseID, 3, 11, tx)

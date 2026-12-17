@@ -27,7 +27,7 @@ const (
 // invalidateIndex makes SQLite build the index of the log again.
 //
 // The index maps the pages of the database to the frames of the log. The
-// applier writes the frames of the chain into the log itself, the index
+// applier writes the frames of the stream into the log itself, the index
 // does not know about them. Clearing the flag of the header makes SQLite
 // build the index from the log the next time a connection reads the
 // replica.

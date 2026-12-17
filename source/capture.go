@@ -46,20 +46,20 @@ func (p *Peer) captureLoop(ctx context.Context) {
 
 // handleRoundError reacts to the error of a capture round.
 //
-// A chain that the driver could not capture is repaired: the spool starts a
-// new chain and the peers get a new baseline. A transaction that does not fit
-// into the spool gives the chain up: the log is written back into the
+// A stream that the driver could not capture is repaired: the spool starts a
+// new stream and the peers get a new baseline. A transaction that does not fit
+// into the spool gives the stream up: the log is written back into the
 // primary database and the peers get a new baseline.
 func (p *Peer) handleRoundError(ctx context.Context, err error) {
 	switch {
 	case errors.Is(err, spool.ErrTxTooLarge):
 		// The transaction does not fit into the spool and it never will: the
-		// chain is given up.
-		if rerr := p.abandonChain(ctx, err); rerr != nil {
+		// stream is given up.
+		if rerr := p.abandonStream(ctx, err); rerr != nil {
 			p.setError(rerr)
 		}
-	case errors.Is(err, driver.ErrSnapshotRequired), errors.Is(err, errChainBroken):
-		if rerr := p.breakChain(ctx, err); rerr != nil {
+	case errors.Is(err, driver.ErrSnapshotRequired), errors.Is(err, errStreamBroken):
+		if rerr := p.breakStream(ctx, err); rerr != nil {
 			p.setError(rerr)
 		}
 	default:
@@ -127,9 +127,9 @@ func (p *Peer) round(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		// The chain has to cover the primary database before the increments
-		// of a new generation of the log enter it: a chain with a hole
-		// looks like a chain that continues.
+		// The stream has to cover the primary database before the increments
+		// of a new generation of the log enter it: a stream with a hole
+		// looks like a stream that continues.
 		if err := p.checkContinuity(); err != nil {
 			return err
 		}
@@ -205,9 +205,9 @@ func (p *Peer) transactionsOf(changes []driver.Change) []spool.Tx {
 // captureTheRest captures the transactions that were committed after the last
 // round of the capture.
 //
-// The chain may only be marked as complete when it holds every transaction
-// the driver captured: a transaction that the chain does not hold and that
-// the reset of the log destroys is a hole in the chain.
+// The stream may only be marked as complete when it holds every transaction
+// the driver captured: a transaction that the stream does not hold and that
+// the reset of the log destroys is a hole in the stream.
 //
 // The scan stops when the driver hands out nothing new. A business that keeps
 // writing holds the runtime up until the context of the close is done.
@@ -227,7 +227,7 @@ func (p *Peer) captureTheRest(ctx context.Context) error {
 		}
 		if len(rest) > 0 {
 			// The spool is full: the transactions that did not fit are
-			// not in the chain.
+			// not in the stream.
 			return nil
 		}
 	}
@@ -251,14 +251,14 @@ func (p *Peer) holds(pos driver.Position) bool {
 	return pos.Frame <= p.resumePos.Frame
 }
 
-// checkContinuity decides whether the chain of the segments still covers the
+// checkContinuity decides whether the stream of the segments still covers the
 // primary database.
 //
 // The decision is made once: the generations that come after are the business
-// of the driver, it reports the ones it cannot capture. The chain is broken
-// when the primary database is behind the end of the chain, when the log lost
-// the frames of the chain and when the log was reset while the runtime was
-// down and the marker of the last clean close does not prove that the chain
+// of the driver, it reports the ones it cannot capture. The stream is broken
+// when the primary database is behind the end of the stream, when the log lost
+// the frames of the stream and when the log was reset while the runtime was
+// down and the marker of the last clean close does not prove that the stream
 // was complete then.
 func (p *Peer) checkContinuity() error {
 	p.mu.Lock()
@@ -276,51 +276,51 @@ func (p *Peer) checkContinuity() error {
 	if ack.Seq > 0 {
 		marker = readMarker(p.markerPath())
 	}
-	switch judgeChain(ack, p.drv.Stats().CaptureCursor, marker, p.capturedByThisRun(ack), p.changeCounters) {
+	switch judgeStream(ack, p.drv.Stats().CaptureCursor, marker, p.capturedByThisRun(ack), p.changeCounters) {
 	case verdictUnknown:
 		return nil
 	case verdictContinuous:
 		p.setContinuityChecked()
 		return nil
 	default:
-		return fmt.Errorf("%w: the chain does not prove that it covers the primary database", errChainBroken)
+		return fmt.Errorf("%w: the stream does not prove that it covers the primary database", errStreamBroken)
 	}
 }
 
-// capturedByThisRun reports whether the chain of the segments was captured by
+// capturedByThisRun reports whether the stream of the segments was captured by
 // this run of the runtime.
 //
-// The chain that the runtime continued from belongs to the run before it: the
+// The stream that the runtime continued from belongs to the run before it: the
 // log of the primary database may have been reset while the runtime was down.
 func (p *Peer) capturedByThisRun(ack spool.Ack) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.resumeSet {
-		// The runtime started with an empty chain.
+		// The runtime started with an empty stream.
 		return true
 	}
 	return ack.Seq != p.resumeSeq
 }
 
-// changeCounters reads the change counters of the end of the chain and of
+// changeCounters reads the change counters of the end of the stream and of
 // the primary database.
 //
-// The counters are only read when the decision needs them: the chain and the
+// The counters are only read when the decision needs them: the stream and the
 // generation of the log have to be known.
 //
 // A counter of the primary database that cannot be read is unknown: the
-// decision then uses the position of the chain in the log. The failure is
+// decision then uses the position of the stream in the log. The failure is
 // remembered in the statistics of the runtime.
-func (p *Peer) changeCounters() (primary, chain changeCounter) {
+func (p *Peer) changeCounters() (primary, stream changeCounter) {
 	value, err := p.drv.ChangeCounter()
 	if err != nil {
 		p.setError(err)
-		return changeCounter{}, chainChangeCounter(p.sp)
+		return changeCounter{}, streamChangeCounter(p.sp)
 	}
-	return changeCounter{value: value, known: true}, chainChangeCounter(p.sp)
+	return changeCounter{value: value, known: true}, streamChangeCounter(p.sp)
 }
 
-// setContinuityChecked remembers that the continuity of the chain was
+// setContinuityChecked remembers that the continuity of the stream was
 // decided.
 func (p *Peer) setContinuityChecked() {
 	p.mu.Lock()
@@ -335,7 +335,7 @@ func (p *Peer) setContinuityChecked() {
 // is gone. The driver does not hand them out a second time, they would be
 // lost.
 //
-// A transaction that does not fit into the spool is given up with the chain
+// A transaction that does not fit into the spool is given up with the stream
 // it belongs to: the transactions that follow it are not written either.
 func (p *Peer) appendTo(ctx context.Context, txs []spool.Tx) ([]spool.Tx, error) {
 	for i, tx := range txs {
@@ -411,17 +411,17 @@ func (p *Peer) setTxTooLarge(size int64) {
 	p.txTooLargeBytes = size
 }
 
-// breakChain ends the chain of the segments.
+// breakStream ends the stream of the segments.
 //
-// The chain of the segments is gone: the spool is reset, the epoch is raised
-// and the sequence numbers start over. The capture is closed: the chain has
+// The stream of the segments is gone: the spool is reset, the epoch is raised
+// and the sequence numbers start over. The capture is closed: the stream has
 // no baseline and the increments that follow would be covered by the
 // baseline that the peers ask for.
 //
 // The peers need a new baseline. They ask for it when they connect: the
 // baseline is produced then and the capture continues after its boundary.
-func (p *Peer) breakChain(ctx context.Context, cause error) error {
-	if err := p.resetChain(ctx); err != nil {
+func (p *Peer) breakStream(ctx context.Context, cause error) error {
+	if err := p.resetStream(ctx); err != nil {
 		return err
 	}
 	// The capture is closed: the frames of the log are of no use to anybody
@@ -434,27 +434,27 @@ func (p *Peer) breakChain(ctx context.Context, cause error) error {
 	return nil
 }
 
-// resetChain empties the chain of the segments.
+// resetStream empties the stream of the segments.
 //
 // The segments are gone, the epoch is raised and the sequence numbers start
-// over. The acknowledgements of the peers belong to the chain that is gone
+// over. The acknowledgements of the peers belong to the stream that is gone
 // and the state of the runtime that belongs to it is cleared.
-func (p *Peer) resetChain(ctx context.Context) error {
+func (p *Peer) resetStream(ctx context.Context) error {
 	if err := p.sp.Reset(ctx); err != nil {
 		return err
 	}
-	// The marker describes a chain that is gone.
+	// The marker describes a stream that is gone.
 	if err := removeMarker(p.markerPath()); err != nil {
 		return err
 	}
 
 	p.mu.Lock()
 	p.snapshotRequired = true
-	// The acknowledgements of the peers belong to the chain that is gone.
+	// The acknowledgements of the peers belong to the stream that is gone.
 	p.threshold = 0
 	p.ackSeq = map[string]uint64{}
 	p.released = map[string]releasedPeer{}
-	// The position the runtime continued from belongs to the chain that is
+	// The position the runtime continued from belongs to the stream that is
 	// gone.
 	p.resumeSet = false
 	p.continuityChecked = false
@@ -462,40 +462,40 @@ func (p *Peer) resetChain(ctx context.Context) error {
 	return nil
 }
 
-// abandonChain gives up the chain of the segments.
+// abandonStream gives up the stream of the segments.
 //
-// The capture stands still while the chain is given up: no increment enters
-// the spool while the log is written back and the chain is reset.
+// The capture stands still while the stream is given up: no increment enters
+// the spool while the log is written back and the stream is reset.
 //
 // The write-ahead log is written back into the primary database before the
-// chain is broken: the baseline of the new chain holds the frames that were
+// stream is broken: the baseline of the new stream holds the frames that were
 // in the log. The peers need a new baseline: they find the gap when they come
 // back and they take a snapshot of the primary database.
 //
-// The chain of the segments is not broken when the log could not be written
+// The stream of the segments is not broken when the log could not be written
 // back: the log stays as big as it is and a new baseline does not make it
 // smaller. The peers would take a baseline for nothing. The collection tries
 // again later.
 //
-// The chain of a transaction that did not fit into the spool has a hole: it
+// The stream of a transaction that did not fit into the spool has a hole: it
 // is broken in any case, or the peers would never get the frames of the
 // transaction.
 //
-// The transactions that did not fit into the spool belong to the chain that
+// The transactions that did not fit into the spool belong to the stream that
 // is gone: they are given up with it.
-func (p *Peer) abandonChain(ctx context.Context, cause error) error {
+func (p *Peer) abandonStream(ctx context.Context, cause error) error {
 	p.abandonMu.Lock()
 	defer p.abandonMu.Unlock()
-	return p.giveUpChain(ctx, cause)
+	return p.giveUpStream(ctx, cause)
 }
 
-// giveUpChain writes the log back and breaks the chain.
+// giveUpStream writes the log back and breaks the stream.
 //
-// The capture stands still: the caller suspends it. The chain is given up
+// The capture stands still: the caller suspends it. The stream is given up
 // once: the callers hold the lock of the abandon.
-func (p *Peer) giveUpChain(ctx context.Context, cause error) error {
+func (p *Peer) giveUpStream(ctx context.Context, cause error) error {
 	// The capture stands still: no increment enters the spool while the
-	// chain is reset and the log is written back.
+	// stream is reset and the log is written back.
 	resume, err := p.Suspend(ctx)
 	if err != nil {
 		return err
@@ -505,18 +505,18 @@ func (p *Peer) giveUpChain(ctx context.Context, cause error) error {
 	// The log is written back into the primary database.
 	abandonErr := p.drv.Abandon(ctx)
 	if abandonErr != nil && !errors.Is(cause, spool.ErrTxTooLarge) {
-		// The log stays as big as it is: the chain is not broken and the
+		// The log stays as big as it is: the stream is not broken and the
 		// collection tries again later.
 		return abandonErr
 	}
 
-	// The chain of the segments is gone: the spool is reset, the epoch is
+	// The stream of the segments is gone: the spool is reset, the epoch is
 	// raised and the peers get a new baseline.
-	if err := p.breakChain(ctx, cause); err != nil {
+	if err := p.breakStream(ctx, cause); err != nil {
 		return err
 	}
 
-	// The transactions that did not fit into the spool belong to the chain
+	// The transactions that did not fit into the spool belong to the stream
 	// that is gone.
 	p.setPending(nil, nil)
 
@@ -544,26 +544,38 @@ func (p *Peer) moveCapture(ctx context.Context) (bool, error) {
 	return !p.hasPending(), nil
 }
 
-// abandonIfTooLarge gives the chain of the segments up when the write-ahead
-// log grew past its limit while the capture stood still.
+// abandonIfTooLarge gives the stream of the segments up when the write-ahead
+// log holds more bytes than the spool may hold and the capture stood still.
 //
 // The capture stands still when the spool is full: the frames of the log stay
 // in the log and the log grows.
 //
-// The limit of the log is the limit of the driver: the log may not grow past
-// the size the driver gives the space of the log back at. The runtime counts
-// the live frames of the log: the file of the log keeps the frames of the
-// generations that are gone and it does not shrink when the frames are
-// written back.
+// The measure is the bytes of the log that are not in the spool yet: the
+// frames the consumer did not acknowledge. The size of the file of the log is
+// not the measure: it is the high water mark of the log and it does not
+// shrink when the frames are written back.
+//
+// The budget is the limit of the spool: the log may not hold more bytes than
+// the spool may hold.
+//
+// A spool that holds nothing that is durable has no stream of the segments to
+// give up: the epoch is not raised for an empty stream while the capture
+// moves. A capture that stands still is another case: the transactions that
+// do not fit into the spool wait for it and the frames of the log that the
+// spool does not take are of no use to anybody. The runtime writes the log
+// back and the space of the log is free again.
 func (p *Peer) abandonIfTooLarge(ctx context.Context) error {
-	p.mu.Lock()
-	full := p.spoolFull
-	p.mu.Unlock()
-	if !full {
+	st := p.drv.Stats()
+	if st.WALUnackedBytes <= p.spoolMax {
 		return nil
 	}
-	st := p.drv.Stats()
-	if st.WALLiveBytes <= st.WALMaxBytes {
+	ack, err := p.sp.Durable()
+	if err != nil {
+		return err
+	}
+	if ack.Seq == 0 && !p.hasPending() {
+		// The spool holds nothing that is durable and the capture moves: there
+		// is no stream of the segments to give up.
 		return nil
 	}
 
@@ -575,16 +587,15 @@ func (p *Peer) abandonIfTooLarge(ctx context.Context) error {
 	// then and the log gives the space back by itself.
 	moved, err := p.moveCapture(ctx)
 	if err != nil {
-		if errors.Is(err, spool.ErrTxTooLarge) {
-			// The transaction does not fit into the spool and it never will:
-			// the chain is given up.
-			return p.giveUpChain(ctx, err)
-		}
-		return err
+		// The spool does not take the transactions: the stream cannot
+		// continue. The transaction that does not fit and the failure of the
+		// spool leave the stream with a hole.
+		return p.giveUpStream(ctx, err)
 	}
 	if moved {
 		return nil
 	}
-	cause := fmt.Errorf("the write-ahead log holds %d bytes, the limit is %d bytes", st.WALLiveBytes, st.WALMaxBytes)
-	return p.giveUpChain(ctx, cause)
+	st = p.drv.Stats()
+	cause := fmt.Errorf("the write-ahead log holds %d bytes that are not in the spool yet, the limit is %d bytes", st.WALUnackedBytes, p.spoolMax)
+	return p.giveUpStream(ctx, cause)
 }

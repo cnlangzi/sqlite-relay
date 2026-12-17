@@ -53,7 +53,7 @@ Every field is big endian and every checksum is a CRC32C (Castagnoli). The
 checksum of the header covers the magic, the version and the flags, the
 checksum of the trailer covers the whole trailer and the checksum of the
 payload covers the records. The fields of the header that the checksum does
-not reach are covered by the chain of the segments: the identity of the
+not reach are covered by the stream of the segments: the identity of the
 database, the epoch and the sequence numbers are compared with the
 neighbours when the segments are read. A transaction record holds the
 sequence number of the transaction, the size of the database in pages after
@@ -144,7 +144,7 @@ and the durable capture acknowledgement moves to its last transaction. Under
 
 A segment that could not be published stays in the queue of the spool: the
 next flush or the next barrier publishes it. The sequence numbers of the
-chain stay continuous, so a segment that never reached the disk does not
+stream stay continuous, so a segment that never reached the disk does not
 leave a hole behind it.
 
 `Durable` returns the durable capture acknowledgement: the sequence number of
@@ -167,9 +167,9 @@ they survive a restart: the next number is the one after the last published
 segment. The numbers are the unit of the acknowledgements and the unit the
 garbage collection works in.
 
-The epoch names the generation of the chain. A reset of the spool raises the
+The epoch names the generation of the stream. A reset of the spool raises the
 epoch and starts the sequence numbers over, so that the segments of the old
-chain and the ones of the new chain are never mixed.
+stream and the ones of the new stream are never mixed.
 
 There are two acknowledgements:
 
@@ -184,7 +184,7 @@ There are two acknowledgements:
 
 A peer acknowledgement that goes back costs a repeated transmission and
 nothing else. The source side does not remove a segment that no peer
-acknowledged: a chain that no peer holds is of no use to anyone, but the
+acknowledged: a stream that no peer holds is of no use to anyone, but the
 peers that come back need it to catch up with.
 
 ## The recovery
@@ -203,25 +203,25 @@ The scan does the following:
 4. It reads every file of `segments/`, checks the magic, the version, the
    checksums, the size and the sequence numbers of each of them and sorts
    them by the sequence number of their first transaction.
-5. It checks that the chain is continuous: the first transaction of a
+5. It checks that the stream is continuous: the first transaction of a
    segment has to follow the last one of its predecessor, and all the
    segments have to belong to the same epoch.
 6. It takes the durable capture acknowledgement from the last segment and the
    next sequence number from the sequence number after it.
 7. It rewrites the files of `state/`.
 
-A segment at the end of the chain that does not hold what it says is dropped:
+A segment at the end of the stream that does not hold what it says is dropped:
 the data of it is captured from the write-ahead log again and the durable
 capture acknowledgement moves back to the segment before it. The sequence
 numbers of the dropped segment are used again, so that the transaction that
 is captured again carries the number it had.
 
-A segment in the middle of the chain that is missing or that does not hold
-what it says is a broken chain. `Open` fails with `ErrChainBroken`. The data
+A segment in the middle of the stream that is missing or that does not hold
+what it says is a broken stream. `Open` fails with `ErrStreamBroken`. The data
 of the hole was durable once and the write-ahead log may have been written
 back already, so it cannot be recovered: only a reset of the spool and a new
 snapshot bring the queue back. The spool that comes with the error may be
-used to look at the state and to reset the chain.
+used to look at the state and to reset the stream.
 
 ## The garbage collection
 
@@ -248,14 +248,14 @@ that no peer applied is still needed.
 
 `Collect` removes every published segment. It does not look at the threshold
 and it does not wait for the retention of the configuration: it is the
-collection of a chain that no peer holds. The source side uses it when no
+collection of a stream that no peer holds. The source side uses it when no
 peer ever connected: there is no backup to keep, the segments are of no use
 to anyone and a peer that comes later takes a snapshot. The temporary files
 and the durable capture acknowledgement stay: a segment that was not
 published holds no increment that is durable, and the acknowledgement says
 that the increments are in the spool.
 
-A source that never had a peer does not capture at all: the chain of the
+A source that never had a peer does not capture at all: the stream of the
 segments stays empty and the collection has nothing to remove.
 
 A peer that is paused or that lost the network stops its acknowledgement. The
@@ -268,11 +268,11 @@ finds the gap when it comes back and it takes a new snapshot.
 
 `Reset` empties the spool: it removes the segments and the temporary files,
 raises the epoch, starts the sequence numbers over and clears the
-acknowledgements of the peers. The chain that was reset is gone, the peers
+acknowledgements of the peers. The stream that was reset is gone, the peers
 need a new snapshot.
 
-`Reset` is also the way out of a broken chain: the spool that comes with the
-error of `Open` may be reset, the epoch of the broken chain is raised above
+`Reset` is also the way out of a broken stream: the spool that comes with the
+error of `Open` may be reset, the epoch of the broken stream is raised above
 it and the spool is usable again.
 
 A collection that removed every segment takes the durable acknowledgement with
@@ -297,12 +297,12 @@ spool, not even when the spool is empty: the room the peers give back does
 not help. The error names the size of the transaction and the limit of the
 spool.
 
-The spool does not give the chain of the segments up by itself. The source
-does: the write-ahead log of the primary database has a limit of its own and
-the source gives the chain up when the live frames of the log grow past it
-while the spool is full. It gives the chain up as well when the spool refuses
-a transaction that is too big. See
-[docs/source.md](source.md#the-chain-that-is-given-up).
+The spool does not give the stream of the segments up by itself. The source
+does: the write-ahead log of the primary database holds the frames that are
+not in the spool yet and the source gives the stream up when they are more
+than the limit of the spool. It gives the stream up as well when the spool
+refuses a transaction that is too big. See
+[docs/source.md](source.md#the-stream-that-is-given-up).
 
 `WarnBytes` is the size the spool warns about, 512 megabytes by default. The
 warning is a bit in `Stats`, the writes go on. A value that is not greater
@@ -319,7 +319,7 @@ queue.
 the number of bytes on the disk, the durable sequence number, the peer
 acknowledgement, the number and the size of the segments that no peer
 acknowledged, the age of the oldest of them, the warning, the two thresholds,
-the bytes that are left on the file system and whether the chain is broken.
+the bytes that are left on the file system and whether the stream is broken.
 
 `Pending` reports the segments that wait for the barrier, their size, the
 size of the segment that is open and the age of the oldest one. It also
@@ -335,8 +335,8 @@ from the statistics of the driver.
 
 ### A segment that is changed after it was published
 
-A published segment is immutable. Changing one breaks the chain and the
-spool reports `ErrChainBroken` when it reads the segment.
+A published segment is immutable. Changing one breaks the stream and the
+spool reports `ErrStreamBroken` when it reads the segment.
 
 ### A spool that is used after it was closed
 
@@ -348,7 +348,7 @@ of the primary still holds them.
 ### A directory that another process writes
 
 The spool owns its directory. Another process that writes segments into it
-breaks the chain, and the segments that are written there are not covered by
+breaks the stream, and the segments that are written there are not covered by
 any barrier.
 
 ### The data of the segments

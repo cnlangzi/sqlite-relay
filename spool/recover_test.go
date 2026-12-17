@@ -165,7 +165,7 @@ func TestTheTemporaryFilesAreRemoved(t *testing.T) {
 	}
 }
 
-func TestAMissingSegmentBreaksTheChain(t *testing.T) {
+func TestAMissingSegmentBreaksTheStream(t *testing.T) {
 	root := t.TempDir()
 	cfg := Config{Root: root, DatabaseID: "app.db", Mode: ModeFull}
 	s := newTestSpool(t, cfg)
@@ -179,22 +179,22 @@ func TestAMissingSegmentBreaksTheChain(t *testing.T) {
 		t.Fatalf("remove the segment: %v", err)
 	}
 	broken, err := Open(context.Background(), cfg)
-	if !errors.Is(err, ErrChainBroken) {
-		t.Fatalf("Open returned %v, want ErrChainBroken", err)
+	if !errors.Is(err, ErrStreamBroken) {
+		t.Fatalf("Open returned %v, want ErrStreamBroken", err)
 	}
 	if broken == nil {
 		t.Fatal("the spool that comes with the error is missing")
 	}
 	defer broken.Close()
 	if !broken.Stats().Broken {
-		t.Error("the spool does not report the broken chain")
+		t.Error("the spool does not report the broken stream")
 	}
 	if broken.Stats().BrokenReason == "" {
-		t.Error("the spool does not explain the broken chain")
+		t.Error("the spool does not explain the broken stream")
 	}
 }
 
-func TestABrokenSegmentInTheMiddleBreaksTheChain(t *testing.T) {
+func TestABrokenSegmentInTheMiddleBreaksTheStream(t *testing.T) {
 	root := t.TempDir()
 	cfg := Config{Root: root, DatabaseID: "app.db", Mode: ModeFull}
 	s := newTestSpool(t, cfg)
@@ -212,8 +212,8 @@ func TestABrokenSegmentInTheMiddleBreaksTheChain(t *testing.T) {
 	if err := os.WriteFile(middle, b, 0o644); err != nil {
 		t.Fatalf("write the segment: %v", err)
 	}
-	if _, err := Open(context.Background(), cfg); !errors.Is(err, ErrChainBroken) {
-		t.Fatalf("Open returned %v, want ErrChainBroken", err)
+	if _, err := Open(context.Background(), cfg); !errors.Is(err, ErrStreamBroken) {
+		t.Fatalf("Open returned %v, want ErrStreamBroken", err)
 	}
 }
 
@@ -241,7 +241,7 @@ func TestABrokenSegmentAtTheEndIsDropped(t *testing.T) {
 	}
 	defer s2.Close()
 	if s2.Stats().Broken {
-		t.Error("the spool reports a broken chain")
+		t.Error("the spool reports a broken stream")
 	}
 	ack, err := s2.Durable()
 	if err != nil {

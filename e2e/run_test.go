@@ -22,7 +22,7 @@ func TestTheRunProgramRunsThePeersOfAConfigFile(t *testing.T) {
 	r.insert(200)
 
 	r.startRunProgram()
-	// The peers take the baseline of the chain: the transactions that follow
+	// The peers take the baseline of the stream: the transactions that follow
 	// it are applied.
 	r.waitBackupSnapshot()
 	r.waitReplicaSnapshot()

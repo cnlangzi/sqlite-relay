@@ -52,12 +52,12 @@ const (
 type Mode uint8
 
 const (
-	// ModeIncremental asks for the increments of the chain. The source
+	// ModeIncremental asks for the increments of the stream. The source
 	// captures the transactions of the primary database and pushes them to
 	// the peer.
 	ModeIncremental Mode = 0
 	// ModeFull asks for a full copy of the primary database. The peer does
-	// not consume the increments of the chain: it takes a copy of the
+	// not consume the increments of the stream: it takes a copy of the
 	// database and it comes back for the next one.
 	ModeFull Mode = 1
 )
@@ -82,7 +82,7 @@ var (
 	ErrInvalidFrame = errors.New("protocol: invalid frame")
 	// ErrInvalidMessage reports a message that does not hold what it says.
 	ErrInvalidMessage = errors.New("protocol: invalid message")
-	// ErrResyncRequired reports that the chain of the segments is not
+	// ErrResyncRequired reports that the stream of the segments is not
 	// continuous any more and that a new snapshot is needed.
 	ErrResyncRequired = errors.New("protocol: a new snapshot is required")
 )
@@ -195,7 +195,7 @@ func (c Config) validate() error {
 // The sequence numbers and the epoch of the segments are the ones of the
 // spool, the protocol does not number them again.
 type SegmentSource interface {
-	// Epoch returns the generation of the chain of the segments.
+	// Epoch returns the generation of the stream of the segments.
 	Epoch() uint64
 	// OldestSeq returns the lowest sequence number the source can still
 	// provide. It is zero when the source holds no segment.
@@ -218,7 +218,7 @@ type Segment struct {
 	SeqStart uint64
 	// SeqEnd is the sequence number of the last transaction of the segment.
 	SeqEnd uint64
-	// Epoch is the generation of the chain the segment is part of.
+	// Epoch is the generation of the stream the segment is part of.
 	Epoch uint64
 	// Bytes holds the segment file as it is written on the disk.
 	Bytes []byte
@@ -237,7 +237,7 @@ type SegmentSink interface {
 	// AppliedSeq returns the highest sequence number that is applied and
 	// persisted.
 	AppliedSeq(ctx context.Context) (uint64, error)
-	// Epoch returns the generation of the chain the peer is part of. The
+	// Epoch returns the generation of the stream the peer is part of. The
 	// epoch of the sink and the epoch of its applied sequence belong
 	// together.
 	Epoch() uint64
@@ -259,7 +259,7 @@ type Flusher interface {
 //
 // A sink without a baseline asks for a snapshot in its hello. The source
 // answers with the manifest of the snapshot and with its bytes, the sink
-// installs it and the increments of the chain that follow the baseline
+// installs it and the increments of the stream that follow the baseline
 // sequence bring the peer up to date.
 type SnapshotSink interface {
 	// NeedsSnapshot reports whether the sink has no baseline yet.

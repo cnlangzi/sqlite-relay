@@ -311,7 +311,7 @@ func TestThePausedBackupSurvivesARestart(t *testing.T) {
 		t.Errorf("the database of the backup changed while it was paused: %+v, want %+v", after, before)
 	}
 
-	// The source does not push the increments of the chain into the
+	// The source does not push the increments of the stream into the
 	// database of the backup.
 	r.insert(50)
 	if got := r.backupStats().AppliedSeq; got != applied {
@@ -363,11 +363,11 @@ func TestTheStatusReportsTheStateOfTheRelay(t *testing.T) {
 
 	t.Run("the spool that is full", func(t *testing.T) {
 		r := newRelay(t)
-		// The segments of the chain are kept: the spool fills up with the
+		// The segments of the stream are kept: the spool fills up with the
 		// increments of the primary.
 		r.writeSettings(settings{SpoolMaxBytes: 1 << 20, WALMaxBytes: 256 << 10, Retention: 3600})
 		r.startPrimary()
-		// The backup holds the chain of the segments: the primary collects
+		// The backup holds the stream of the segments: the primary collects
 		// the segments of the spool when no peer ever connected.
 		r.startBackup()
 		r.createSchema()
@@ -384,7 +384,7 @@ func TestTheStatusReportsTheStateOfTheRelay(t *testing.T) {
 		// log. The frames of a generation of the log start over: the
 		// comparison only holds when the acknowledgement and the backfill
 		// belong to the same generation. The runtime writes the log back
-		// when it gives the chain up: the frames are in the database file
+		// when it gives the stream up: the frames are in the database file
 		// then.
 		ack := st.Driver.AckPosition
 		gen := st.Driver.Generation
@@ -395,13 +395,13 @@ func TestTheStatusReportsTheStateOfTheRelay(t *testing.T) {
 		}
 	})
 
-	t.Run("the chain that is broken", func(t *testing.T) {
+	t.Run("the stream that is broken", func(t *testing.T) {
 		r := newRelay(t)
-		// The segments of the chain are kept and they are small: the chain
+		// The segments of the stream are kept and they are small: the stream
 		// has to hold a segment that the test can remove.
 		r.writeSettings(settings{Retention: 3600, SegmentMaxBytes: 64 << 10})
 		r.startPrimary()
-		// The backup holds the chain of the segments: the primary collects
+		// The backup holds the stream of the segments: the primary collects
 		// the segments of the spool when no peer ever connected.
 		r.startBackup()
 		r.createSchema()
@@ -413,9 +413,9 @@ func TestTheStatusReportsTheStateOfTheRelay(t *testing.T) {
 		}
 		files := r.segmentFiles()
 		if len(files) < 3 {
-			t.Fatalf("the spool holds %d segments, want at least 3 to break the chain", len(files))
+			t.Fatalf("the spool holds %d segments, want at least 3 to break the stream", len(files))
 		}
-		// A segment in the middle of the chain leaves a hole: the chain
+		// A segment in the middle of the stream leaves a hole: the stream
 		// does not cover the primary database any more.
 		if err := os.Remove(files[1]); err != nil {
 			t.Fatalf("remove the segment: %v", err)

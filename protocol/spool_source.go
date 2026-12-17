@@ -22,7 +22,7 @@ func NewSpoolSource(s *spool.Spool) *SpoolSource {
 	return &SpoolSource{spool: s}
 }
 
-// Epoch returns the generation of the chain of the spool.
+// Epoch returns the generation of the stream of the spool.
 func (s *SpoolSource) Epoch() uint64 {
 	return s.spool.Epoch()
 }

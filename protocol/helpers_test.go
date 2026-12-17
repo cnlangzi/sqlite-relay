@@ -33,7 +33,7 @@ type fakeSource struct {
 	calls    int
 }
 
-// Epoch returns the generation of the chain.
+// Epoch returns the generation of the stream.
 func (f *fakeSource) Epoch() uint64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -88,7 +88,7 @@ func (f *fakeSource) add(segs ...Segment) {
 	f.segments = append(f.segments, segs...)
 }
 
-// setEpoch sets the generation of the chain.
+// setEpoch sets the generation of the stream.
 func (f *fakeSource) setEpoch(epoch uint64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -142,7 +142,7 @@ func (f *fakeSink) AppliedSeq(ctx context.Context) (uint64, error) {
 	return f.applied, nil
 }
 
-// Epoch returns the generation of the chain the sink is part of.
+// Epoch returns the generation of the stream the sink is part of.
 func (f *fakeSink) Epoch() uint64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()

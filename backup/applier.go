@@ -42,7 +42,7 @@ const (
 	headerSize = 100
 )
 
-// applier applies the increments of the chain to the backup database.
+// applier applies the increments of the stream to the backup database.
 //
 // While the backup is in sync the applier holds no connection to the backup
 // database: it writes the pages of the transactions into the file of the
@@ -84,9 +84,9 @@ type applier struct {
 	// needsSnapshot reports that the backup needs a new baseline.
 	needsSnapshot bool
 	// full reports that the backup takes a copy of the primary database on
-	// every connection instead of the increments of the chain.
+	// every connection instead of the increments of the stream.
 	full bool
-	// epoch is the generation of the chain the source is part of. It is
+	// epoch is the generation of the stream the source is part of. It is
 	// zero while the peer does not know it.
 	epoch uint64
 	// snapshotAt is the time of the last snapshot that was installed.
@@ -149,7 +149,7 @@ func (a *applier) applyErrorCount() uint64 {
 	return a.applyErrors
 }
 
-// Apply applies a transaction of the chain.
+// Apply applies a transaction of the stream.
 //
 // The pages of the transaction are written into the file of the backup
 // database. The transaction is durable when the applier is flushed, the
@@ -159,13 +159,13 @@ func (a *applier) applyErrorCount() uint64 {
 // resume.
 //
 // A backup in the full mode holds a copy of the primary database: it does
-// not apply the increments of the chain and the call fails.
+// not apply the increments of the stream and the call fails.
 func (a *applier) Apply(ctx context.Context, tx segment.Tx) error {
 	for {
 		a.mu.Lock()
 		if a.full {
 			a.mu.Unlock()
-			return errors.New("backup: the backup holds a copy of the database, it does not apply the increments of the chain")
+			return errors.New("backup: the backup holds a copy of the database, it does not apply the increments of the stream")
 		}
 		if !a.paused {
 			err := a.applyTx(tx)
@@ -294,7 +294,7 @@ func (a *applier) AppliedSeq(ctx context.Context) (uint64, error) {
 	return a.applied, nil
 }
 
-// Epoch returns the generation of the chain the backup is part of.
+// Epoch returns the generation of the stream the backup is part of.
 func (a *applier) Epoch() uint64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -308,7 +308,7 @@ func (a *applier) Epoch() uint64 {
 // backup asks for the snapshot when it is resumed.
 //
 // A backup in the full mode asks for a snapshot on every connection: it
-// holds a copy of the primary database and not the increments of the chain.
+// holds a copy of the primary database and not the increments of the stream.
 func (a *applier) NeedsSnapshot() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -362,7 +362,7 @@ func (a *applier) Pause(ctx context.Context) error {
 // Resume opens the file of the backup database again.
 //
 // The applier checks that the file belongs to the backup: the generation of
-// the chain it is part of and the size of the file have to match the state
+// the stream it is part of and the size of the file have to match the state
 // of the backup. A business program that still holds the backup database
 // leaves a journal behind, the resume refuses to continue then.
 //
@@ -376,8 +376,8 @@ func (a *applier) Resume(ctx context.Context) error {
 			return ErrSnapshotRequired
 		}
 		if a.epoch != 0 && a.st.Epoch != a.epoch {
-			// The chain of the source is not the chain of the backup: the
-			// database of the backup belongs to a chain that does not
+			// The stream of the source is not the stream of the backup: the
+			// database of the backup belongs to a stream that does not
 			// exist any more. The pause ends and the backup asks for a
 			// new baseline.
 			a.needsSnapshot = true
@@ -430,11 +430,11 @@ func (a *applier) endPause() error {
 	return nil
 }
 
-// expectEpoch tells the applier the generation of the chain the source is
+// expectEpoch tells the applier the generation of the stream the source is
 // part of.
 //
 // The applier refuses to open the database of the backup when the backup
-// belongs to another generation of the chain.
+// belongs to another generation of the stream.
 func (a *applier) expectEpoch(epoch uint64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -458,7 +458,7 @@ func (a *applier) closeFile() error {
 
 // requireSnapshot tells the applier that its baseline is not valid any more.
 //
-// The chain of the source is not continuous any more, only a new snapshot
+// The stream of the source is not continuous any more, only a new snapshot
 // brings the backup back.
 func (a *applier) requireSnapshot() {
 	a.mu.Lock()

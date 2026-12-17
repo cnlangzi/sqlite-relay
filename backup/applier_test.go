@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func TestApplierAppliesThePagesOfTheChain(t *testing.T) {
+func TestApplierAppliesThePagesOfTheStream(t *testing.T) {
 	dir := t.TempDir()
 	primary := newTestDatabase(t, dir, "primary.db", true)
 	app := newTestApplier(t, dir, "app.db")

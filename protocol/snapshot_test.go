@@ -67,7 +67,7 @@ func TestPeerDoesNotAskForASnapshotWhenItHasOne(t *testing.T) {
 	}
 }
 
-func TestPeerInstallsTheSnapshotAndContinuesWithTheChain(t *testing.T) {
+func TestPeerInstallsTheSnapshotAndContinuesWithTheStream(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.BackoffMin = 20 * time.Millisecond
 	src := &fakeSource{}
@@ -105,7 +105,7 @@ func TestPeerInstallsTheSnapshotAndContinuesWithTheChain(t *testing.T) {
 		t.Errorf("the sink holds the sequence number %d, want the baseline 7", applied)
 	}
 
-	// The chain continues after the baseline of the snapshot.
+	// The stream continues after the baseline of the snapshot.
 	src.add(Segment{SeqStart: 8, SeqEnd: 9, Bytes: testSegment(t, cfg.DatabaseID, 3, 8, 2)})
 	if !waitFor(t, 5*time.Second, func() bool { return len(sink.seqs()) == 2 }) {
 		t.Fatalf("the sink applied %v, want the transactions 8 and 9", sink.seqs())

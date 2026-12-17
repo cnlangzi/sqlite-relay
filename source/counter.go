@@ -16,7 +16,7 @@ const changeCounterOffset = 24
 // changeCounter is the change counter of a state of the primary database.
 //
 // The counter is unknown when the state cannot be read: the decision about
-// the continuity of the chain skips the counter then.
+// the continuity of the stream skips the counter then.
 type changeCounter struct {
 	// value is the counter of the page 1 image.
 	value uint32
@@ -24,17 +24,17 @@ type changeCounter struct {
 	known bool
 }
 
-// chainChangeCounter returns the change counter of the end of the chain.
+// streamChangeCounter returns the change counter of the end of the stream.
 //
-// The counter is the one of the newest page 1 image the chain holds: the
+// The counter is the one of the newest page 1 image the stream holds: the
 // image of the last transaction that wrote page 1. A transaction that does
 // not write page 1 does not move the counter.
 //
-// The segments are read from the newest to the oldest one: the chain may hold
+// The segments are read from the newest to the oldest one: the stream may hold
 // a page 1 image in a segment that is not the last one. The counter is
-// unknown when the chain holds no segment, when the segments cannot be read
-// and when the chain holds no page 1 image.
-func chainChangeCounter(sp *spool.Spool) changeCounter {
+// unknown when the stream holds no segment, when the segments cannot be read
+// and when the stream holds no page 1 image.
+func streamChangeCounter(sp *spool.Spool) changeCounter {
 	segs, err := sp.Segments()
 	if err != nil {
 		return changeCounter{}

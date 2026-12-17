@@ -1,6 +1,10 @@
 // Package driver captures the committed changes of a SQLite database from its
 // write-ahead log.
 //
+// A committed transaction is never lost: it is either in the spool of the
+// consumer or it is already checkpointed into the database file. The space of
+// the log is reused only after the consumer has acknowledged the frames.
+//
 // The driver owns every connection to the primary database inside the
 // process. It installs a WAL hook on each of them, reads the committed
 // transactions out of the WAL and hands them to the consumer as a stream of
@@ -8,8 +12,13 @@
 //
 // The driver never writes to the primary database outside of the business
 // transactions, it never waits for the consumer on the business path and it
-// never writes a frame back into the database file that the consumer has not
-// acknowledged yet.
+// writes the frames of the log back only when no consumer holds them. A
+// driver that does not trust its increments writes them back as well: the
+// consumer needs a new baseline anyway.
+//
+// The frames of the log stay in the log until the consumer acknowledges them:
+// close the driver when the consumer is gone for good, the space of the log
+// is given back then.
 package driver
 
 import (
@@ -30,7 +39,7 @@ import (
 // are not continuous any more.
 //
 // The consumer cannot close the gap with the increments of the log, it needs
-// a new snapshot of the primary database as the baseline of the chain that
+// a new snapshot of the primary database as the baseline of the stream that
 // follows it.
 var ErrSnapshotRequired = errors.New("driver: a new snapshot is required")
 
@@ -47,8 +56,8 @@ type config struct {
 	// give the WAL space back to SQLite.
 	ReclaimBytes int64
 	// WALMaxBytes is the size of the WAL above which the driver gives
-	// the WAL space back to SQLite without waiting for the capture
-	// position to be acknowledged.
+	// the WAL space back to SQLite. It waits for the capture position to be
+	// acknowledged while a consumer holds the frames of the log.
 	WALMaxBytes int64
 	// ReclaimInterval is the shortest interval between two reclaim attempts.
 	ReclaimInterval time.Duration
@@ -148,8 +157,12 @@ func WithReclaimBytes(n int64) Option {
 }
 
 // WithWALMaxBytes sets the size of the write-ahead log above which the
-// driver gives the WAL space back to SQLite without waiting for the capture
-// position to be acknowledged.
+// driver gives the WAL space back to SQLite.
+//
+// The driver waits for the capture position to be acknowledged while a
+// consumer holds the frames of the log: the frames the consumer did not take
+// may not be written back. A driver that nobody consumes writes the whole log
+// back.
 //
 // The limit counts the live frames of the log: the frames of the generation
 // of the log that is alive. A value that is not greater than zero is the
@@ -281,12 +294,20 @@ type Driver struct {
 	// capturing reports that the driver hands out the increments of the
 	// log to a consumer.
 	capturing bool
-	// nextForce is the time the next forced reclaim may run. It is set
-	// when a forced reclaim did not bring the log below its limit.
+	// consumerSeen reports that a consumer takes the increments of the log
+	// from the driver.
+	//
+	// The frames of the log are of use to the consumer from then on: the
+	// driver may not write them back without it. The flag is never cleared:
+	// the frames of the log are of use to the consumer all the same when the
+	// log was reset and the acknowledgement was forgotten.
+	consumerSeen bool
+	// nextForce is the time the next reclaim over the limit may run. It is
+	// set when a reclaim did not bring the log below its limit.
 	nextForce time.Time
-	// forcedBytes is the size the log held when the last forced reclaim
-	// wrote its frames back. The log keeps them until the next write
-	// starts a new generation of it.
+	// forcedBytes is the size the log held when the last reclaim wrote its
+	// frames back. The log keeps them until the next write starts a new
+	// generation of it.
 	forcedBytes int64
 	// changeCounter is the change counter of the primary database.
 	changeCounter uint32
@@ -448,6 +469,11 @@ func (d *Driver) Scan(ctx context.Context) (Batch, error) {
 	if !d.Capturing() {
 		return Batch{}, nil
 	}
+	d.mu.Lock()
+	// A consumer takes the increments of the log from the driver: the frames
+	// of the log are of use to it.
+	d.consumerSeen = true
+	d.mu.Unlock()
 	return d.capture(ctx)
 }
 
@@ -494,6 +520,9 @@ func (d *Driver) CaptureAck(_ context.Context, pos Position) error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	// A consumer takes the increments of the log from the driver: the frames
+	// of the log are of use to it.
+	d.consumerSeen = true
 	if d.ackSet && !d.cursor.sameGeneration(pos) {
 		// The acknowledgement belongs to another generation and says
 		// nothing about the frames of the current one.
@@ -514,9 +543,9 @@ func (d *Driver) CaptureAck(_ context.Context, pos Position) error {
 //
 // The capture cursor stays where it is: the method does not touch it. The
 // caller arms it with the boundary of the baseline that established the
-// chain, the capture continues after it.
+// stream, the capture continues after it.
 //
-// The acknowledged position is forgotten: the chain has to be acknowledged
+// The acknowledged position is forgotten: the stream has to be acknowledged
 // again before the frames of the log are written back into the database file.
 //
 // A driver that captures already does nothing: the acknowledgement of the
@@ -524,6 +553,9 @@ func (d *Driver) CaptureAck(_ context.Context, pos Position) error {
 func (d *Driver) StartCapture() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	// A consumer takes the increments of the log from the driver: the frames
+	// of the log are of use to it.
+	d.consumerSeen = true
 	if d.capturing {
 		return
 	}
@@ -563,8 +595,10 @@ func (d *Driver) Capturing() bool {
 }
 
 // WALMaxBytes returns the size of the write-ahead log above which the driver
-// gives the WAL space back to SQLite without waiting for the capture position
-// to be acknowledged.
+// gives the WAL space back to SQLite.
+//
+// The driver waits for the capture position to be acknowledged while a
+// consumer holds the frames of the log.
 //
 // The value is the one the driver runs with: a limit that is not greater than
 // zero is the default of the driver.
@@ -612,6 +646,10 @@ func (d *Driver) Stats() Stats {
 	if log > 0 {
 		live = int64(log) * int64(d.pageSize)
 	}
+	unacked := int64(0)
+	if n := d.unackedFrames(log); n > 0 {
+		unacked = int64(n) * int64(d.pageSize)
+	}
 	st := Stats{
 		Generation:           Position{Salt1: d.cursor.Salt1, Salt2: d.cursor.Salt2},
 		CaptureCursor:        d.cursor,
@@ -621,6 +659,7 @@ func (d *Driver) Stats() Stats {
 		CommitFrames:         d.commitFrames,
 		WALMaxBytes:          d.cfg.WALMaxBytes,
 		WALLiveBytes:         live,
+		WALUnackedBytes:      unacked,
 		WALHighWater:         d.walHighWater,
 		WALBytes:             walBytes,
 		Notifications:        d.notifications.Load(),
@@ -751,8 +790,8 @@ func (d *Driver) readPageSize() error {
 
 // recover positions the capture cursor after a restart.
 //
-// The startup scan reads the whole WAL, which rebuilds the checksum chain
-// the reader needs to continue in the middle of the WAL.
+// The startup scan reads the whole WAL, which rebuilds the checksum of the
+// frames the reader needs to continue in the middle of the WAL.
 func (d *Driver) recover() error {
 	reader, err := d.walReader()
 	if err != nil {
@@ -1039,7 +1078,7 @@ func (d *Driver) handleGenerationChange(hdr wal.Header) error {
 	// lost. The consumer needs a new baseline and the driver captures the
 	// frames of the new generation. A cursor that stays in the old
 	// generation reports the same loss in every round and the consumer
-	// rebuilds its chain over and over.
+	// rebuilds its stream over and over.
 	d.cursor = Position{Salt1: hdr.Salt1, Salt2: hdr.Salt2, Frame: 0, WALOffset: walOffset(0, d.pageSize)}
 	d.cursorSet = true
 	d.walBoundary = 0
@@ -1194,7 +1233,7 @@ func (d *Driver) tick() {
 	// log are written back into the database file and the database has to
 	// stay writable. A fatal driver does not trust the increments it
 	// captured, it does not stop the database from taking the space back.
-	d.maybeForceReclaim(ctx)
+	d.maybeLimitReclaim(ctx)
 	if err := d.fatal(); err != nil {
 		return
 	}
@@ -1239,16 +1278,21 @@ func (d *Driver) maybeReclaim(ctx context.Context) {
 	d.noteReclaim(res, err)
 }
 
-// maybeForceReclaim gives the WAL space back when it grew over its limit.
+// maybeLimitReclaim gives the WAL space back when it grew over its limit.
 //
-// The reclaim does not wait for the capture position to be acknowledged: the
-// frames that the consumer did not acknowledge are lost and the peers need a
-// new baseline. The primary database comes first.
+// The reclaim waits for the capture acknowledgement while a consumer holds
+// the frames of the log: the frames the consumer did not take may not be
+// written back. A reclaim that does not get the acknowledgement gives up: the
+// log keeps growing and the consumer decides what to do with it.
+//
+// A driver that nobody consumes writes the whole log back: the frames are of
+// no use to anybody. The same holds for a driver that does not trust its
+// increments: the consumer needs a new baseline anyway.
 //
 // A reclaim that did not bring the log below its limit is not repeated
 // before the reclaim interval has passed: the business writers are not
 // blocked over and over again.
-func (d *Driver) maybeForceReclaim(ctx context.Context) {
+func (d *Driver) maybeLimitReclaim(ctx context.Context) {
 	size, err := d.walBytes(ctx)
 	if err != nil {
 		return
@@ -1256,10 +1300,12 @@ func (d *Driver) maybeForceReclaim(ctx context.Context) {
 	d.mu.Lock()
 	forced := d.forcedBytes
 	next := d.nextForce
+	consumer := d.consumerSeen
+	capturing := d.capturing
 	d.mu.Unlock()
 	if forced > 0 && size <= forced {
-		// The last forced reclaim wrote the frames back. The log does not
-		// grow until the next write starts a new generation of it.
+		// The last reclaim wrote the frames back. The log does not grow until
+		// the next write starts a new generation of it.
 		return
 	}
 	if size <= d.cfg.WALMaxBytes {
@@ -1272,7 +1318,11 @@ func (d *Driver) maybeForceReclaim(ctx context.Context) {
 	if !next.IsZero() && time.Now().Before(next) {
 		return
 	}
-	res, err := d.reclaim(ctx, true)
+	// The frames of the log are of no use to anybody when no consumer takes
+	// them from the driver. The same holds for a driver that does not trust
+	// its increments: the consumer needs a new baseline anyway.
+	force := !consumer || !capturing || d.fatal() != nil
+	res, err := d.reclaim(ctx, force)
 	d.noteReclaim(res, err)
 	if err != nil {
 		return
@@ -1286,8 +1336,9 @@ func (d *Driver) maybeForceReclaim(ctx context.Context) {
 		d.mu.Unlock()
 		return
 	}
-	// The frames were not written back: a reader holds the log. The next
-	// attempt waits for the reclaim interval.
+	// The frames were not written back: a reader holds the log or the
+	// consumer did not acknowledge the frames of the log. The next attempt
+	// waits for the reclaim interval.
 	d.mu.Lock()
 	d.nextForce = time.Now().Add(d.cfg.ReclaimInterval)
 	d.mu.Unlock()

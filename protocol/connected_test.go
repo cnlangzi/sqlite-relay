@@ -10,7 +10,7 @@ import (
 // tells its owner that a peer connected before it answers the handshake.
 //
 // The epoch of the answer is the epoch the callback left behind: a peer that
-// needs a baseline gets the epoch of the chain that follows it and does not
+// needs a baseline gets the epoch of the stream that follows it and does not
 // need a resync of its own.
 func TestTheSourceCallsThePeerConnectedBeforeItAnswers(t *testing.T) {
 	cfg := testConfig(t)
@@ -18,7 +18,7 @@ func TestTheSourceCallsThePeerConnectedBeforeItAnswers(t *testing.T) {
 	var called string
 	cfg.OnPeerConnected = func(ctx context.Context, peerID string, mode Mode) error {
 		called = peerID
-		// The callback raises the epoch of the chain.
+		// The callback raises the epoch of the stream.
 		src.setEpoch(src.Epoch() + 1)
 		return nil
 	}
@@ -27,7 +27,7 @@ func TestTheSourceCallsThePeerConnectedBeforeItAnswers(t *testing.T) {
 	cl := dialClient(t, addr)
 	hello := testHello(t, cfg, testToken)
 	// The peer has no baseline: it asks for a snapshot and the epoch of
-	// its chain says nothing.
+	// its stream says nothing.
 	hello.NeedsSnapshot = true
 	cl.write(signHello(hello, testToken))
 

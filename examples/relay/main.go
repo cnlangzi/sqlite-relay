@@ -57,13 +57,13 @@ const schema = "CREATE TABLE accounts(id INTEGER PRIMARY KEY, name TEXT NOT NULL
 // catchUpTimeout is the time the example waits for the replica.
 const catchUpTimeout = 30 * time.Second
 
-// The transactions of the chain and the rows of the business.
+// The transactions of the stream and the rows of the business.
 //
 // The writer of the store batches the writes of the business: the schema of
-// the primary database is one transaction of the chain, the rows the business
+// the primary database is one transaction of the stream, the rows the business
 // writes before the reader opens the replica are one transaction and the rows
 // it writes while the reader holds the replica open are one transaction. The
-// sequence numbers of the chain count them.
+// sequence numbers of the stream count them.
 const (
 	// schemaSeq is the sequence number of the transaction of the schema.
 	schemaSeq = 1

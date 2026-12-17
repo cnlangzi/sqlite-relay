@@ -1,12 +1,12 @@
 // Package relay holds the parts that the roles of a relay share.
 //
-// A relay pushes the increments of a chain from a primary database to the
+// A relay pushes the increments of a stream from a primary database to the
 // ends that hold a copy of it. Every role of a relay dials the source,
-// applies the transactions of the chain and installs the snapshot that
+// applies the transactions of the stream and installs the snapshot that
 // establishes its baseline.
 //
 // The package holds the wiring of the protocol, the installation of the
-// baseline, the state file and the handling of a chain that is not
+// baseline, the state file and the handling of a stream that is not
 // continuous any more. The roles keep the applier that writes the
 // transactions into their database and the lifecycle of their own.
 package relay
@@ -22,13 +22,13 @@ import (
 // Runner connects a relay to the source of a deployment.
 //
 // The runner dials the source, applies the segments it pushes and opens the
-// connection again when it breaks. A chain that is not continuous any more
+// connection again when it breaks. A stream that is not continuous any more
 // does not end the run: the relay asks for a new baseline and it opens the
 // connection again.
 type Runner struct {
 	proto *protocol.Peer
 
-	// onResync is called when the chain of the source is not continuous any
+	// onResync is called when the stream of the source is not continuous any
 	// more. The relay asks for a new baseline when it is called.
 	onResync func(error)
 
@@ -39,7 +39,7 @@ type Runner struct {
 
 // NewRunner returns the runner of a relay.
 //
-// The sink applies the transactions of the chain. The runner asks the
+// The sink applies the transactions of the stream. The runner asks the
 // source for a new baseline when onResync is called.
 func NewRunner(cfg protocol.Config, sink protocol.SegmentSink, onResync func(error)) (*Runner, error) {
 	proto, err := protocol.NewPeer(cfg, sink)
@@ -71,7 +71,7 @@ func (r *Runner) Run(ctx context.Context, addr string) error {
 			if r.onResync != nil {
 				r.onResync(err)
 			}
-			// The connection is opened again after a delay: the chain of
+			// The connection is opened again after a delay: the stream of
 			// the source may not be continuous yet.
 			if err := sleep(ctx, r.backoff(attempt)); err != nil {
 				return err
@@ -93,7 +93,7 @@ func (r *Runner) Resume(ctx context.Context, appliedSeq uint64) error {
 	return r.proto.Resume(ctx, appliedSeq)
 }
 
-// Epoch returns the generation of the chain the source is part of.
+// Epoch returns the generation of the stream the source is part of.
 func (r *Runner) Epoch() uint64 {
 	return r.proto.Epoch()
 }
@@ -127,7 +127,7 @@ func (r *Runner) LastError() error {
 // backoff returns the delay before the next connection attempt.
 //
 // The delay grows with every attempt and stops at the maximum of the
-// configuration: a chain that is broken is not hammered with connections.
+// configuration: a stream that is broken is not hammered with connections.
 func (r *Runner) backoff(attempt int) time.Duration {
 	d := r.min
 	for i := 0; i < attempt && d < r.max; i++ {

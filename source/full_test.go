@@ -17,7 +17,7 @@ import (
 // fullSink is the sink of a peer that only wants a copy of the database.
 //
 // The sink installs the snapshot the source sends and it applies nothing of
-// the chain.
+// the stream.
 type fullSink struct {
 	mu sync.Mutex
 	// commits counts the snapshots the sink installed.
@@ -88,7 +88,7 @@ func startFullPeer(t *testing.T, cfg Config, peerID string, sink *fullSink, addr
 // TestTheFullPeerDoesNotStartTheCapture checks that a runtime that only has
 // full peers captures nothing.
 //
-// The peers of the full mode do not consume the increments of the chain:
+// The peers of the full mode do not consume the increments of the stream:
 // there is nothing to capture for them and the driver may write the frames
 // of the log back into the database.
 func TestTheFullPeerDoesNotStartTheCapture(t *testing.T) {
@@ -107,7 +107,7 @@ func TestTheFullPeerDoesNotStartTheCapture(t *testing.T) {
 	if !waitFor(t, func() bool { return sink.copies() > 0 }) {
 		t.Fatal("the peer did not take a copy of the database")
 	}
-	// The runtime does not capture: nobody consumes the chain.
+	// The runtime does not capture: nobody consumes the stream.
 	st := p.Stats()
 	if st.Capturing {
 		t.Error("the runtime captures for a full peer")

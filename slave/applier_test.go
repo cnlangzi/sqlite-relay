@@ -14,9 +14,9 @@ import (
 	"github.com/cnlangzi/sqlite-relay/relay"
 )
 
-// TestApplierWritesTheChainIntoTheLog checks that the transactions of the
-// chain end up in the log of the replica and that the business reads them.
-func TestApplierWritesTheChainIntoTheLog(t *testing.T) {
+// TestApplierWritesTheStreamIntoTheLog checks that the transactions of the
+// stream end up in the log of the replica and that the business reads them.
+func TestApplierWritesTheStreamIntoTheLog(t *testing.T) {
 	dir := t.TempDir()
 	primary := newTestDatabase(t, dir, "primary.db", true)
 	app := newTestApplier(t, dir, "app.db")
@@ -78,7 +78,7 @@ func TestTheReaderNeverSeesHalfATransaction(t *testing.T) {
 	installSnapshot(t, app, primary, "app.db", 3, 10)
 
 	// The business holds a connection to the replica while the applier
-	// writes the transactions of the chain.
+	// writes the transactions of the stream.
 	reader, err := sql.Open("sqlite3", "file:"+app.dbPath+"?mode=ro&_busy_timeout=5000")
 	if err != nil {
 		t.Fatalf("open the replica: %v", err)
@@ -123,7 +123,7 @@ func TestTheReaderNeverSeesHalfATransaction(t *testing.T) {
 		t.Fatalf("the reader of the replica: %v", err)
 	}
 
-	// The reader ends up with the last transaction of the chain.
+	// The reader ends up with the last transaction of the stream.
 	n, count, err := readCounter(reader)
 	if err != nil {
 		t.Fatalf("read the counter: %v", err)

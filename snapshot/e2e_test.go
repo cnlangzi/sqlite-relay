@@ -31,7 +31,7 @@ func e2eConfig(t *testing.T, root string) protocol.Config {
 	}
 }
 
-// TestTheBackupHoldsTheDataOfThePrimary runs the whole chain: the primary
+// TestTheBackupHoldsTheDataOfThePrimary runs the whole stream: the primary
 // database, the spool, the source, the protocol and the backup.
 func TestTheBackupHoldsTheDataOfThePrimary(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -49,13 +49,13 @@ func TestTheBackupHoldsTheDataOfThePrimary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	// The chain holds the transactions of the primary before the backup
+	// The stream holds the transactions of the primary before the backup
 	// asks for its baseline.
 	if !waitFor(t, func() bool {
 		ack, err := sp.Durable()
 		return err == nil && ack.Seq > 0
 	}) {
-		t.Fatal("the chain did not hold the transactions of the primary")
+		t.Fatal("the stream did not hold the transactions of the primary")
 	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -85,7 +85,7 @@ func TestTheBackupHoldsTheDataOfThePrimary(t *testing.T) {
 		t.Fatalf("the backup holds %v, want %v", got, want)
 	}
 
-	// The increments of the chain bring the backup up to date.
+	// The increments of the stream bring the backup up to date.
 	insert(t, d, "second")
 	insert(t, d, "third")
 	if !waitFor(t, func() bool { return len(rows(t, backupPath)) == 3 }) {
@@ -96,7 +96,7 @@ func TestTheBackupHoldsTheDataOfThePrimary(t *testing.T) {
 	}
 
 	// The backup is paused, the business reads the backup database and the
-	// chain catches up after the resume.
+	// stream catches up after the resume.
 	if err := peer.Pause(ctx); err != nil {
 		t.Fatalf("Pause: %v", err)
 	}

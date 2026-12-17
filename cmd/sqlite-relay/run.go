@@ -93,7 +93,7 @@ type peerEntry struct {
 	// snapshot is installed.
 	Verify bool `yaml:"verify"`
 	// Full tells the cold backup to take full copies of the database
-	// instead of the increments of the chain. It belongs to the cold
+	// instead of the increments of the stream. It belongs to the cold
 	// backup alone.
 	Full bool `yaml:"full"`
 	// FullInterval is the time between two full copies of the database. It
@@ -185,7 +185,7 @@ func checkPeer(e peerEntry) error {
 	return nil
 }
 
-// deployment names the deployment of a peer: the source, the chain and the
+// deployment names the deployment of a peer: the source, the stream and the
 // name of the peer.
 type deployment struct {
 	addr     string

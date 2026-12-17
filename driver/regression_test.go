@@ -112,9 +112,9 @@ func TestResetOfTheWALWithUncapturedFramesIsReported(t *testing.T) {
 // TestTheResetOfTheWALIsNotReportedTwice checks that the driver does not
 // report the same loss of frames in every round.
 //
-// The consumer needs a new baseline and rebuilds its chain. The driver
+// The consumer needs a new baseline and rebuilds its stream. The driver
 // captures the frames of the new generation: a cursor that stays in the old
-// generation reports the loss again and the consumer rebuilds its chain over
+// generation reports the loss again and the consumer rebuilds its stream over
 // and over.
 func TestTheResetOfTheWALIsNotReportedTwice(t *testing.T) {
 	d, db, _ := newTestDriver(t, WithScanInterval(10*time.Millisecond))
@@ -199,7 +199,7 @@ func TestTheGenerationIsReadFromTheLogOnTheDisk(t *testing.T) {
 // SQLite resets the log when the frames of the old generation are written
 // back into the database file. The frames of the new generation start over:
 // they are not lost when the log is reset. A driver that counts them reports
-// a loss that never happened and the consumer rebuilds its chain over and
+// a loss that never happened and the consumer rebuilds its stream over and
 // over.
 func TestTheFramesOfAnotherGenerationAreNotLost(t *testing.T) {
 	d, db, path := newTestDriver(t, WithScanInterval(10*time.Millisecond))

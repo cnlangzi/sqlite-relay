@@ -73,7 +73,7 @@ func testSnapshotProvider(t *testing.T, path, databaseID string, epoch, baseline
 }
 
 // TestTheReplicaRefusesTheFullMode checks that a replica does not join in
-// the full mode: it serves the increments of the chain to its readers.
+// the full mode: it serves the increments of the stream to its readers.
 func TestTheReplicaRefusesTheFullMode(t *testing.T) {
 	cfg := testConfig(t, t.TempDir())
 	cfg.Protocol.Mode = protocol.ModeFull
@@ -82,10 +82,10 @@ func TestTheReplicaRefusesTheFullMode(t *testing.T) {
 	}
 }
 
-// TestThePeerInstallsTheSnapshotAndAppliesTheChain checks that the replica
-// takes the snapshot of the source as its baseline and that the chain that
+// TestThePeerInstallsTheSnapshotAndAppliesTheStream checks that the replica
+// takes the snapshot of the source as its baseline and that the stream that
 // follows it is applied.
-func TestThePeerInstallsTheSnapshotAndAppliesTheChain(t *testing.T) {
+func TestThePeerInstallsTheSnapshotAndAppliesTheStream(t *testing.T) {
 	root := t.TempDir()
 	cfg := testConfig(t, root)
 	primary := newTestDatabase(t, t.TempDir(), "primary.db", true)
@@ -108,7 +108,7 @@ func TestThePeerInstallsTheSnapshotAndAppliesTheChain(t *testing.T) {
 		t.Errorf("the replica holds %v, want the rows of the snapshot", rows)
 	}
 
-	// The chain that follows the baseline is applied.
+	// The stream that follows the baseline is applied.
 	write(t, primary, "second")
 	tx := transaction(t, primary, 11)
 	seg := testSegment(t, cfg.Protocol.DatabaseID, 3, 11, tx)
@@ -121,10 +121,10 @@ func TestThePeerInstallsTheSnapshotAndAppliesTheChain(t *testing.T) {
 	}
 }
 
-// TestThePeerAsksForANewSnapshotWhenTheChainIsBroken checks that the replica
-// takes a new baseline when the chain of the source is not continuous any
+// TestThePeerAsksForANewSnapshotWhenTheStreamIsBroken checks that the replica
+// takes a new baseline when the stream of the source is not continuous any
 // more.
-func TestThePeerAsksForANewSnapshotWhenTheChainIsBroken(t *testing.T) {
+func TestThePeerAsksForANewSnapshotWhenTheStreamIsBroken(t *testing.T) {
 	root := t.TempDir()
 	cfg := testConfig(t, root)
 	primary := newTestDatabase(t, t.TempDir(), "primary.db", true)
@@ -138,7 +138,7 @@ func TestThePeerAsksForANewSnapshotWhenTheChainIsBroken(t *testing.T) {
 		t.Fatalf("the replica applied the sequence number %d, want the baseline 10", p.Stats().AppliedSeq)
 	}
 
-	// The chain of the source is reset, the epoch of the source changes.
+	// The stream of the source is reset, the epoch of the source changes.
 	src.mu.Lock()
 	src.epoch = 5
 	src.mu.Unlock()
@@ -147,7 +147,7 @@ func TestThePeerAsksForANewSnapshotWhenTheChainIsBroken(t *testing.T) {
 	provider.meta.BaselineSeq = 20
 	provider.mu.Unlock()
 
-	// The segment of the new chain does not belong to the chain of the
+	// The segment of the new stream does not belong to the stream of the
 	// replica, the replica asks for a new snapshot.
 	write(t, primary, "second")
 	tx := transaction(t, primary, 21)
