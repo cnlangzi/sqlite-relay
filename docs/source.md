@@ -392,8 +392,11 @@ later.
 The runtime moves the capture before it gives the stream up: the
 transactions that wait for the spool are written into it when it has room
 again and the log gives the space back by itself. A spool that holds nothing
-that is durable has no stream to give up: the epoch is not raised for an
-empty stream.
+that is durable and a capture that moves has no stream to give up: the epoch
+is not raised for an empty stream. A capture that stands still is another
+case: the frames of the log that the spool does not take are of no use to
+anybody, the runtime writes the log back and the space of the log is free
+again.
 
 The runtime gives the stream up as well when a transaction does not fit into
 the spool. The transaction is dropped with the stream: it never fits into the

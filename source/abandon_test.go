@@ -292,6 +292,68 @@ func TestTheRuntimeDoesNotGiveTheStreamUpWithoutDurableContent(t *testing.T) {
 	}
 }
 
+// TestTheRuntimeGivesTheStreamUpWhenTheSpoolTakesNothing checks that the
+// runtime gives the stream up when the log holds more bytes than the spool
+// may hold and the spool takes nothing.
+//
+// The transactions that do not fit into the spool wait for it and the frames
+// of the log that the spool does not take are of no use to anybody. The log
+// grows until the disk of the business is full: the runtime writes the log
+// back and the space of the log is free again.
+func TestTheRuntimeGivesTheStreamUpWhenTheSpoolTakesNothing(t *testing.T) {
+	dir := t.TempDir()
+	cfg := abandonConfig(t, dir)
+	d, _ := abandonDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+
+	src, addr := startPeerAt(t, cfg)
+	startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: streamEpoch(src), limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool { return src.Stats().Capturing }) {
+		t.Fatal("the peer did not start the capture")
+	}
+
+	// The capture stands still: the transactions wait for the spool and the
+	// spool holds nothing that is durable.
+	ctx := context.Background()
+	resume, err := src.Suspend(ctx)
+	if err != nil {
+		t.Fatalf("suspend the capture: %v", err)
+	}
+	defer resume()
+
+	// The business writes into the log: it grows past the limit of the spool.
+	db := sql.OpenDB(d.Connector())
+	defer db.Close()
+	for range 50 {
+		if _, err := db.Exec("INSERT INTO t(v) VALUES('row')"); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+	if got := src.Stats().Driver.WALUnackedBytes; got <= cfg.Spool.MaxBytes {
+		t.Fatalf("the log holds %d bytes that are not in the spool yet, want more than the %d bytes of the limit",
+			got, cfg.Spool.MaxBytes)
+	}
+	// The transactions that wait for the spool: they do not fit into it.
+	src.setPending([]spool.Tx{testTx(1, 32)}, spool.ErrSpoolFull)
+
+	// The stream is given up: the log is written back and the space of the
+	// log is free again.
+	if err := src.abandonIfTooLarge(ctx); err != nil {
+		t.Fatalf("abandonIfTooLarge: %v", err)
+	}
+	st := src.Stats()
+	if st.Abandons != 1 {
+		t.Errorf("the runtime gave %d streams up, want 1", st.Abandons)
+	}
+	if !st.SnapshotRequired {
+		t.Error("the runtime does not report that the peers need a new baseline")
+	}
+	if !st.Driver.Reclaim.Truncated {
+		t.Errorf("the driver did not shrink the log: %+v", st.Driver.Reclaim)
+	}
+}
+
 // TestTheRuntimeKeepsTheStreamWhenTheLogGrowsAndTheCaptureMoves checks that
 // the runtime does not give the stream up while the capture moves.
 //

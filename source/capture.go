@@ -559,20 +559,23 @@ func (p *Peer) moveCapture(ctx context.Context) (bool, error) {
 // the spool may hold.
 //
 // A spool that holds nothing that is durable has no stream of the segments to
-// give up: the epoch is not raised for an empty stream.
+// give up: the epoch is not raised for an empty stream while the capture
+// moves. A capture that stands still is another case: the transactions that
+// do not fit into the spool wait for it and the frames of the log that the
+// spool does not take are of no use to anybody. The runtime writes the log
+// back and the space of the log is free again.
 func (p *Peer) abandonIfTooLarge(ctx context.Context) error {
+	st := p.drv.Stats()
+	if st.WALUnackedBytes <= p.spoolMax {
+		return nil
+	}
 	ack, err := p.sp.Durable()
 	if err != nil {
 		return err
 	}
-	if ack.Seq == 0 {
-		// The spool holds nothing that is durable: there is no stream of the
-		// segments to give up.
-		return nil
-	}
-	st := p.drv.Stats()
-	limit := p.sp.Stats().MaxBytes
-	if st.WALUnackedBytes <= limit {
+	if ack.Seq == 0 && !p.hasPending() {
+		// The spool holds nothing that is durable and the capture moves: there
+		// is no stream of the segments to give up.
 		return nil
 	}
 
@@ -584,16 +587,15 @@ func (p *Peer) abandonIfTooLarge(ctx context.Context) error {
 	// then and the log gives the space back by itself.
 	moved, err := p.moveCapture(ctx)
 	if err != nil {
-		if errors.Is(err, spool.ErrTxTooLarge) {
-			// The transaction does not fit into the spool and it never will:
-			// the stream is given up.
-			return p.giveUpStream(ctx, err)
-		}
-		return err
+		// The spool does not take the transactions: the stream cannot
+		// continue. The transaction that does not fit and the failure of the
+		// spool leave the stream with a hole.
+		return p.giveUpStream(ctx, err)
 	}
 	if moved {
 		return nil
 	}
-	cause := fmt.Errorf("the write-ahead log holds %d bytes that are not in the spool yet, the limit is %d bytes", st.WALUnackedBytes, limit)
+	st = p.drv.Stats()
+	cause := fmt.Errorf("the write-ahead log holds %d bytes that are not in the spool yet, the limit is %d bytes", st.WALUnackedBytes, p.spoolMax)
 	return p.giveUpStream(ctx, cause)
 }

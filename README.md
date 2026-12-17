@@ -557,11 +557,12 @@ database does not wait for a peer that is gone: the runtime writes the log
 back into the primary database, raises the epoch and the peers take a new
 baseline. The limit of the spool is the budget of that decision: the spool and
 the log live on different disks and the runtime refuses a configuration whose
-limits contradict each other. A spool that holds nothing that is durable has
-no stream to give up. A transaction that is bigger than the whole spool gives
-the stream up as well: it never fits into the spool. The peers need a new
-baseline then, they take a snapshot of the primary database when they come
-back. `source.Peer.Stats().Abandons` counts the streams that were given up.
+limits contradict each other. A spool that holds nothing that is durable and a
+capture that moves has no stream to give up. A transaction that is bigger than
+the whole spool gives the stream up as well: it never fits into the spool. The
+peers need a new baseline then, they take a snapshot of the primary database
+when they come back. `source.Peer.Stats().Abandons` counts the streams that
+were given up.
 
 SQLite has no slow query log. The store writes one when
 `store.WithSlowLog` is set: the threshold is the time a statement has to

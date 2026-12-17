@@ -193,6 +193,10 @@ type Peer struct {
 	sp    *spool.Spool
 	prod  *snapshot.Producer
 	proto *protocol.Source
+	// spoolMax is the size the spool may not grow beyond. It is the budget
+	// of the runtime: the log may not hold more bytes outside of the spool
+	// than the spool may hold.
+	spoolMax int64
 
 	// gateMu guards the state of the capture gate.
 	gateMu sync.Mutex
@@ -305,9 +309,11 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 
 	// The spool and the write-ahead log of the primary database live on
 	// different disks and they hold different increments: the limit of the
-	// spool has to be the bigger one. The log is written back as a whole when
-	// it grows over its limit and the write lock is held while it happens:
-	// the limit of the log belongs to the disk of the business.
+	// spool has to be the bigger one. The limit of the log is the brake of the
+	// driver: it gives the space of the log back when no consumer holds the
+	// frames of the log. The limit of the spool is the budget of the runtime:
+	// the log may not hold more bytes outside of the spool than the spool may
+	// hold.
 	spoolMax, walMax := sp.Stats().MaxBytes, cfg.Driver.WALMaxBytes()
 	if spoolMax <= walMax {
 		_ = sp.Close()
@@ -319,6 +325,7 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 		cfg:      cfg,
 		drv:      cfg.Driver,
 		sp:       sp,
+		spoolMax: spoolMax,
 		ackSeq:   map[string]uint64{},
 		released: map[string]releasedPeer{},
 	}
@@ -585,7 +592,10 @@ func unackedFor(segs []spool.SegmentRef, seq uint64) (segments int, bytes int64,
 // Close does not report a failure: the state of the stream is reported in the
 // statistics of the runtime.
 //
-// The driver is not closed: the application owns it.
+// The driver is not closed: the application owns it. The driver holds the
+// frames of the log until the consumer acknowledges them: close the driver
+// when the runtime is closed for good, the space of the log is given back
+// then.
 func (p *Peer) Close() error {
 	p.closeOnce.Do(func() {
 		p.runMu.Lock()
