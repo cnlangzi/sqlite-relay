@@ -3,7 +3,7 @@
 //
 // A committed transaction is never lost: it is either in the spool of the
 // consumer or it is already checkpointed into the database file. The space of
-// the log is reused only after the consumer has taken the frames.
+// the log is reused only after the consumer has acknowledged the frames.
 //
 // The driver owns every connection to the primary database inside the
 // process. It installs a WAL hook on each of them, reads the committed
@@ -12,7 +12,13 @@
 //
 // The driver never writes to the primary database outside of the business
 // transactions, it never waits for the consumer on the business path and it
-// writes the frames of the log back only when no consumer holds them.
+// writes the frames of the log back only when no consumer holds them. A
+// driver that does not trust its increments writes them back as well: the
+// consumer needs a new baseline anyway.
+//
+// The frames of the log stay in the log until the consumer acknowledges them:
+// close the driver when the consumer is gone for good, the space of the log
+// is given back then.
 package driver
 
 import (
@@ -296,12 +302,12 @@ type Driver struct {
 	// the frames of the log are of use to the consumer all the same when the
 	// log was reset and the acknowledgement was forgotten.
 	consumerSeen bool
-	// nextForce is the time the next forced reclaim may run. It is set
-	// when a forced reclaim did not bring the log below its limit.
+	// nextForce is the time the next reclaim over the limit may run. It is
+	// set when a reclaim did not bring the log below its limit.
 	nextForce time.Time
-	// forcedBytes is the size the log held when the last forced reclaim
-	// wrote its frames back. The log keeps them until the next write
-	// starts a new generation of it.
+	// forcedBytes is the size the log held when the last reclaim wrote its
+	// frames back. The log keeps them until the next write starts a new
+	// generation of it.
 	forcedBytes int64
 	// changeCounter is the change counter of the primary database.
 	changeCounter uint32
@@ -463,19 +469,12 @@ func (d *Driver) Scan(ctx context.Context) (Batch, error) {
 	if !d.Capturing() {
 		return Batch{}, nil
 	}
-	d.noteConsumer()
-	return d.capture(ctx)
-}
-
-// noteConsumer remembers that a consumer takes the increments of the log from
-// the driver.
-//
-// The frames of the log are of use to the consumer from then on: the driver
-// may not write them back without it.
-func (d *Driver) noteConsumer() {
 	d.mu.Lock()
-	defer d.mu.Unlock()
+	// A consumer takes the increments of the log from the driver: the frames
+	// of the log are of use to it.
 	d.consumerSeen = true
+	d.mu.Unlock()
+	return d.capture(ctx)
 }
 
 // ReadChanges returns the transactions that were committed after pos.
@@ -521,7 +520,8 @@ func (d *Driver) CaptureAck(_ context.Context, pos Position) error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	// The consumer is there: the frames of the log are of use to it.
+	// A consumer takes the increments of the log from the driver: the frames
+	// of the log are of use to it.
 	d.consumerSeen = true
 	if d.ackSet && !d.cursor.sameGeneration(pos) {
 		// The acknowledgement belongs to another generation and says
@@ -553,8 +553,8 @@ func (d *Driver) CaptureAck(_ context.Context, pos Position) error {
 func (d *Driver) StartCapture() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	// A consumer takes the increments of the log from the driver again: the
-	// frames of the log are of use to it.
+	// A consumer takes the increments of the log from the driver: the frames
+	// of the log are of use to it.
 	d.consumerSeen = true
 	if d.capturing {
 		return
@@ -1304,8 +1304,8 @@ func (d *Driver) maybeLimitReclaim(ctx context.Context) {
 	capturing := d.capturing
 	d.mu.Unlock()
 	if forced > 0 && size <= forced {
-		// The last forced reclaim wrote the frames back. The log does not
-		// grow until the next write starts a new generation of it.
+		// The last reclaim wrote the frames back. The log does not grow until
+		// the next write starts a new generation of it.
 		return
 	}
 	if size <= d.cfg.WALMaxBytes {

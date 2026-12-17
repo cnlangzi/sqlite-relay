@@ -323,8 +323,8 @@ type reclaimResult struct {
 //
 // A forced reclaim does not wait for the acknowledgement of the consumer: it
 // skips the waits of step 1 and step 4. The frames that the consumer did
-// not acknowledge are lost and the consumer needs a new baseline. Only a
-// driver that nobody consumes writes them back: the frames of the log are of
+// not acknowledge are lost and the consumer needs a new baseline. A driver
+// writes them back when no consumer holds them: the frames of the log are of
 // use to a consumer that takes them from the driver.
 //
 // The business is held for the time of the reclaim. The wait for the readers

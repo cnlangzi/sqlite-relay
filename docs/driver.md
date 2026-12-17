@@ -384,6 +384,9 @@ when the acknowledgement does not come in time, the log grows and the driver
 reports the situation in `Stats.LastError`. The next attempt waits for the
 reclaim interval: the business writers are not blocked over and over again.
 The consumer decides what to do with a log that does not fit into its budget.
+The frames of the log stay in the log until the consumer acknowledges them:
+close the driver when the consumer is gone for good, the space of the log is
+given back then.
 
 A driver that nobody consumes writes the whole log back: the frames of the log
 are of no use to anybody. The same holds for a driver that does not trust its

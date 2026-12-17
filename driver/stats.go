@@ -82,7 +82,7 @@ type Stats struct {
 	WALLiveBytes int64
 	// WALUnackedBytes is the number of bytes the log holds that the consumer
 	// did not acknowledge: the frames the driver holds back until the
-	// consumer takes them into its spool.
+	// consumer acknowledges them.
 	//
 	// An acknowledgement of another generation of the log counts as nothing:
 	// the whole log is unacknowledged then.
