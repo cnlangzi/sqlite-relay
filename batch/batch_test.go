@@ -1057,3 +1057,53 @@ func TestTheQuiesceDoesNotStopTheReadOfTheBatch(t *testing.T) {
 		t.Errorf("the action failed: %v", err)
 	}
 }
+
+// TestTheLatencyObserverHoldsTheLatenciesOfTheActions checks that the
+// observer is told how long the actions that ran took.
+//
+// The actions that were skipped are not told: they never touched the
+// database.
+func TestTheLatencyObserverHoldsTheLatenciesOfTheActions(t *testing.T) {
+	var mu sync.Mutex
+	var latencies []time.Duration
+	w, _ := newTestWriter(t, WithLatencyObserver(func(d time.Duration) {
+		mu.Lock()
+		defer mu.Unlock()
+		latencies = append(latencies, d)
+	}))
+
+	// An action that ran.
+	ticket, err := w.Exec(context.Background(), func(tx *Tx) error {
+		_, err := tx.Exec("INSERT INTO t(v) VALUES('x')")
+		return err
+	})
+	if err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	if err := ticket.Await(context.Background()); err != nil {
+		t.Fatalf("the action failed: %v", err)
+	}
+
+	// An action whose caller gave up before it ran.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	skipped, err := w.Exec(ctx, func(tx *Tx) error {
+		t.Error("the action ran")
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	if err := skipped.Await(context.Background()); !errors.Is(err, ErrNotExecuted) {
+		t.Fatalf("the action failed with %v, want %v", err, ErrNotExecuted)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(latencies) != 1 {
+		t.Fatalf("the observer was told %d latencies, want one", len(latencies))
+	}
+	if latencies[0] <= 0 {
+		t.Errorf("the action took %v, want a time", latencies[0])
+	}
+}

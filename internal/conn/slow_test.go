@@ -101,10 +101,10 @@ func TestTheObserverSeesTheStatements(t *testing.T) {
 		kind string
 		sql  string
 	}{
-		{kindExec, "INSERT INTO t(v) VALUES('x')"},
-		{kindQuery, "SELECT count(*) FROM t"},
-		{kindExec, "INSERT INTO t(v) VALUES('y')"},
-		{kindCommit, "COMMIT"},
+		{KindExec, "INSERT INTO t(v) VALUES('x')"},
+		{KindQuery, "SELECT count(*) FROM t"},
+		{KindExec, "INSERT INTO t(v) VALUES('y')"},
+		{KindCommit, "COMMIT"},
 	} {
 		if events[i].Kind != want.kind {
 			t.Errorf("the event %d is a %q, want %q", i, events[i].Kind, want.kind)
@@ -112,8 +112,8 @@ func TestTheObserverSeesTheStatements(t *testing.T) {
 		if events[i].SQL != want.sql {
 			t.Errorf("the event %d holds %q, want %q", i, events[i].SQL, want.sql)
 		}
-		if events[i].Pool != poolWrite {
-			t.Errorf("the event %d is on the pool %q, want %q", i, events[i].Pool, poolWrite)
+		if events[i].Pool != PoolWrite {
+			t.Errorf("the event %d is on the pool %q, want %q", i, events[i].Pool, PoolWrite)
 		}
 		if events[i].Err != nil {
 			t.Errorf("the event %d holds the error %v", i, events[i].Err)
@@ -179,8 +179,8 @@ func TestTheObserverSeesTheReadOnlyConnections(t *testing.T) {
 	if len(events) != 1 {
 		t.Fatalf("the observer got %d events, want 1: %v", len(events), events)
 	}
-	if events[0].Pool != poolRead {
-		t.Errorf("the event is on the pool %q, want %q", events[0].Pool, poolRead)
+	if events[0].Pool != PoolRead {
+		t.Errorf("the event is on the pool %q, want %q", events[0].Pool, PoolRead)
 	}
 }
 

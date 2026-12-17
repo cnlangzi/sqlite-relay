@@ -482,3 +482,44 @@ func compareFiles(t *testing.T, want, got string, pageSize int) {
 		}
 	}
 }
+
+// TestTheStatsDoNotReadTheLog checks that the statistics of the driver report
+// the state of the log it read the last time.
+//
+// The statistics read no disk: a write that the driver did not see does not
+// show up in them.
+func TestTheStatsDoNotReadTheLog(t *testing.T) {
+	// The periodic work of the driver does not run: the driver reads the
+	// state of the log only when it captures.
+	d, _, path := newTestDriver(t, WithScanInterval(time.Hour))
+
+	// A connection the driver does not know about: its commits do not reach
+	// the hook of the driver.
+	db, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if _, err := db.Exec("CREATE TABLE t(v TEXT)"); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.Exec("INSERT INTO t(v) VALUES('x')"); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	if got := d.Stats().WALFrames; got != 0 {
+		t.Errorf("the statistics report %d frames of the log, want none", got)
+	}
+	// The log holds the frames of the write on the disk: the pragma reports
+	// them and the statistics of the driver do not.
+	var busy, log, ckpt int
+	if err := db.QueryRow("PRAGMA main.wal_checkpoint(NOOP)").Scan(&busy, &log, &ckpt); err != nil {
+		t.Fatalf("read the state of the log: %v", err)
+	}
+	if log <= 0 {
+		t.Fatalf("the log holds %d frames on the disk, want some", log)
+	}
+	if got := d.Stats().WALFrames; got != 0 {
+		t.Errorf("the statistics report %d frames of the log, want none", got)
+	}
+}

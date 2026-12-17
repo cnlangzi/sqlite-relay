@@ -292,6 +292,11 @@ type Driver struct {
 	changeCounter uint32
 	// changeCounterSet reports that the change counter is known.
 	changeCounterSet bool
+	// walLogFrames is the number of frames the write-ahead log holds.
+	walLogFrames int
+	// walBackfillFrames is the number of frames SQLite has written back
+	// into the database file.
+	walBackfillFrames int
 
 	// fenceMu serialises the observation of the backfill count with the
 	// checkpoints of the driver.
@@ -583,33 +588,41 @@ func (d *Driver) Checkpoint(ctx context.Context) (CheckpointStats, error) {
 
 // Stats returns a snapshot of the state of the driver.
 //
-// The backfill count is read before the acknowledged position, so that the
-// two can be compared: the acknowledged position never goes back, so the
-// pair is consistent even when a checkpoint runs in between.
+// The state of the write-ahead log comes out of the cache of the driver: the
+// call reads no pragma and takes no lock of the capture. The cache holds the
+// state of the last read of the pragma and the frame count of the last
+// commit, so the numbers of the log are at most one scan interval old.
+//
+// The backfill count comes out of the cache with the frames of the log. The
+// acknowledged position is read live and it never goes back, so the two can
+// be compared: the frames the driver wrote back never passed the position
+// the consumer acknowledged.
 func (d *Driver) Stats() Stats {
-	ctx, cancel := context.WithTimeout(d.ctx, 5*time.Second)
-	defer cancel()
-	log, ckpt := 0, 0
-	if l, c, err := d.walFrames(ctx); err == nil {
-		log, ckpt = l, c
-	}
-	live := int64(0)
-	if log > 0 {
-		live = int64(log) * int64(d.pageSize)
+	// The size of the file of the log is read outside of the lock: the lock
+	// is held by the WAL hook of the business.
+	var walBytes int64
+	if info, err := os.Stat(d.walPath); err == nil {
+		walBytes = info.Size()
 	}
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	log := d.walLogFrames
+	live := int64(0)
+	if log > 0 {
+		live = int64(log) * int64(d.pageSize)
+	}
 	st := Stats{
 		Generation:           Position{Salt1: d.cursor.Salt1, Salt2: d.cursor.Salt2},
 		CaptureCursor:        d.cursor,
 		AckPosition:          d.ack,
-		BackfillFrames:       ckpt,
+		BackfillFrames:       d.walBackfillFrames,
 		WALFrames:            log,
 		CommitFrames:         d.commitFrames,
 		WALMaxBytes:          d.cfg.WALMaxBytes,
 		WALLiveBytes:         live,
 		WALHighWater:         d.walHighWater,
+		WALBytes:             walBytes,
 		Notifications:        d.notifications.Load(),
 		DroppedNotifications: d.droppedNotifications.Load(),
 		ScanCompensations:    d.scanCompensations.Load(),
@@ -620,10 +633,34 @@ func (d *Driver) Stats() Stats {
 	if d.lastErr != nil {
 		st.LastError = d.lastErr.Error()
 	}
-	if info, err := os.Stat(d.walPath); err == nil {
-		st.WALBytes = info.Size()
-	}
 	return st
+}
+
+// noteWALState remembers the state of the write-ahead log.
+//
+// The statistics of the driver read the state out of this cache: they read no
+// disk. The state is the one the last read of the pragma reported.
+func (d *Driver) noteWALState(log, ckpt int) {
+	if log < 0 {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.walLogFrames = log
+	d.walBackfillFrames = ckpt
+}
+
+// noteWALFrames remembers the number of frames the write-ahead log holds.
+//
+// The hook of SQLite reports the frame count of the log after a commit: the
+// count comes without reading the disk.
+func (d *Driver) noteWALFrames(frames int) {
+	if frames < 0 {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.walLogFrames = frames
 }
 
 // Close stops the driver and releases its connections.

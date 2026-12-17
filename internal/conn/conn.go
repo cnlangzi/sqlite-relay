@@ -262,7 +262,7 @@ func (s *Stmt) Exec(args []driver.Value) (driver.Result, error) {
 	}
 	start := s.conn.start()
 	res, err := s.stmt.Exec(args) //nolint:staticcheck // a driver has to implement the deprecated methods of driver.Stmt
-	s.conn.report(start, kindExec, s.query, err)
+	s.conn.report(start, KindExec, s.query, err)
 	return res, err
 }
 
@@ -278,7 +278,7 @@ func (s *Stmt) Query(args []driver.Value) (driver.Rows, error) {
 		if counted {
 			s.conn.release()
 		}
-		s.conn.report(start, kindQuery, s.query, err)
+		s.conn.report(start, KindQuery, s.query, err)
 		return nil, err
 	}
 	return s.conn.rows(rows, counted, start, s.query), nil
@@ -295,7 +295,7 @@ func (s *Stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (drive
 	}
 	start := s.conn.start()
 	res, err := s.stmt.Exec(namedToValue(args)) //nolint:staticcheck // the statement is held as a driver.Stmt, whose methods are deprecated
-	s.conn.report(start, kindExec, s.query, err)
+	s.conn.report(start, KindExec, s.query, err)
 	return res, err
 }
 
@@ -311,7 +311,7 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driv
 		if counted {
 			s.conn.release()
 		}
-		s.conn.report(start, kindQuery, s.query, err)
+		s.conn.report(start, KindQuery, s.query, err)
 		return nil, err
 	}
 	return s.conn.rows(rows, counted, start, s.query), nil
@@ -346,7 +346,7 @@ func (t *Tx) Commit() error {
 	if t.counted {
 		t.conn.release()
 	}
-	t.conn.report(start, kindCommit, "COMMIT", err)
+	t.conn.report(start, KindCommit, "COMMIT", err)
 	return err
 }
 
@@ -458,9 +458,9 @@ func (r *Rows) release() {
 func (r *Rows) report(err error) {
 	r.reportOnce.Do(func() {
 		if err != nil && !errors.Is(err, io.EOF) {
-			r.conn.report(r.start, kindQuery, r.query, err)
+			r.conn.report(r.start, KindQuery, r.query, err)
 			return
 		}
-		r.conn.report(r.start, kindQuery, r.query, nil)
+		r.conn.report(r.start, KindQuery, r.query, nil)
 	})
 }

@@ -1,43 +1,93 @@
 package store
 
 import (
+	"database/sql"
 	"time"
 
 	"github.com/cnlangzi/sqlite-relay/batch"
 	"github.com/cnlangzi/sqlite-relay/driver"
 )
 
-// statsInterval is the length of the window the rates are measured over.
-//
-// The window is sampled lazily: the rates are recomputed when the caller
-// reads the statistics and the window is full.
-const statsInterval = time.Second
-
 // Stats is a snapshot of the state of the store.
 //
 // The snapshot is a copy of the counters of the store, of the driver and of
 // the log of the slow statements. It holds no handle of the store and it
 // changes nothing.
+//
+// The throughput is reported in three ways: the write transactions the writer
+// dispatched, the write operations the business ran and the queries it ran on
+// the read pool. The transactions are the product of the merging of the
+// writer, the operations are the load of the business.
+//
+// The rates and the peaks are measured over the window of the statistics: the
+// span the last sixty samples cover. The samples are taken when the caller
+// reads the statistics, so the resolution of the window is the frequency of
+// the caller.
 type Stats struct {
 	// Uptime is the time since the store was opened.
 	Uptime time.Duration
-	// Writes is the number of the write transactions the writer dispatched.
-	Writes uint64
+	// Transactions is the number of the write transactions the writer
+	// dispatched.
+	Transactions uint64
+	// TransactionRate is the number of the write transactions of the window
+	// per second.
+	TransactionRate float64
+	// TransactionPeak is the highest number of write transactions per second
+	// the window saw.
+	TransactionPeak float64
+
+	// Ops is the number of the write operations the business ran.
+	Ops uint64
+	// OpRate is the number of the write operations of the window per second.
+	OpRate float64
+	// OpPeak is the highest number of write operations per second the window
+	// saw.
+	OpPeak float64
+
 	// Reads is the number of the queries the business ran on the read pool.
 	Reads uint64
-	// WriteRate is the number of the write transactions of the window per
-	// second.
-	WriteRate float64
 	// ReadRate is the number of the queries of the window per second.
 	ReadRate float64
-	// Interval is the length of the window the rates were measured over.
+	// ReadPeak is the highest number of queries per second the window saw.
+	ReadPeak float64
+
+	// Interval is the span the rates and the peaks cover. It is zero while
+	// the window is not established yet.
 	Interval time.Duration
+
+	// WriteLatency holds the percentiles of the write operations of the
+	// window.
+	WriteLatency LatencyStats
+	// ReadLatency holds the percentiles of the queries of the window.
+	ReadLatency LatencyStats
+
 	// Batch is the state of the batch writer.
 	Batch batch.Stats
 	// Driver is the state of the driver of the primary database.
 	Driver driver.Stats
 	// Slow is the state of the log of the slow statements.
 	Slow SlowStats
+	// ReadPool holds the statistics of the read pool.
+	ReadPool sql.DBStats
+}
+
+// LatencyStats holds the percentiles of the latencies of a window.
+//
+// The percentiles are the bounds of the buckets the latencies are in: the
+// histogram knows the buckets and not the latencies themselves.
+type LatencyStats struct {
+	// Count is the number of the operations of the window.
+	Count uint64
+	// P50 is the median latency of the window.
+	P50 time.Duration
+	// P95 is the latency the 95 percent of the operations of the window are
+	// under.
+	P95 time.Duration
+	// P99 is the latency the 99 percent of the operations of the window are
+	// under.
+	P99 time.Duration
+	// Max is the largest latency of the window.
+	Max time.Duration
 }
 
 // SlowStats is a snapshot of the counters of the log of the slow statements.
@@ -48,24 +98,24 @@ type SlowStats struct {
 	// Dropped is the number of the statements that did not reach the log:
 	// the queue of the log could not take them.
 	Dropped uint64
-	// Max is the time the slowest of the statements took.
+	// Max is the time the slowest statement of the window took.
 	Max time.Duration
 }
 
 // Stats returns a snapshot of the state of the store.
 //
 // The snapshot is read only: it writes no file and it does not hold the
-// business back. The state of the driver is read out of the write-ahead log
-// of the primary database, so the call reads the disk.
+// business back. The state of the driver comes out of the cache of the
+// driver: the call runs no pragma and takes no lock of the capture.
 //
-// The rates are sampled lazily: they are recomputed when the window of a
-// second is full, so that the store does no work when nobody reads them and
-// that the callers that read them see the same rate until the window is
-// over.
+// The rates, the peaks and the percentiles are measured over the window of
+// the statistics: the span the last sixty samples cover. The samples are
+// taken when the caller reads the statistics, so the store does no work when
+// nobody reads them.
 //
 // The snapshot of a store that is closed holds the counters the store had
-// when it closed. The fields of the driver that are read out of the log are
-// empty, because the driver cannot read the log anymore.
+// when it closed. The state of the driver is the one it had when it closed:
+// the driver reads no log anymore.
 func (s *Store) Stats() Stats {
 	// The counters are read under the lock of the sampling: the counters of
 	// the snapshot and the rates of the window belong to the same instant,
@@ -74,75 +124,47 @@ func (s *Store) Stats() Stats {
 	batchStats := s.writer.Stats()
 	reads := s.reads.Load()
 	now := time.Now()
-	writeRate, readRate, interval := s.sampleLocked(now, batchStats.Batches, reads)
+	window := s.sampleLocked(now, batchStats, reads)
 	s.statsMu.Unlock()
 
 	return Stats{
-		Uptime:    now.Sub(s.openedAt),
-		Writes:    batchStats.Batches,
-		Reads:     reads,
-		WriteRate: writeRate,
-		ReadRate:  readRate,
-		Interval:  interval,
-		Batch:     batchStats,
-		Driver:    s.drv.Stats(),
-		Slow:      s.slow.slowStats(),
+		Uptime:          now.Sub(s.openedAt),
+		Transactions:    batchStats.Batches,
+		TransactionRate: window.transactions,
+		TransactionPeak: window.transactionPeak,
+		Ops:             batchStats.Ops,
+		OpRate:          window.ops,
+		OpPeak:          window.opPeak,
+		Reads:           reads,
+		ReadRate:        window.queries,
+		ReadPeak:        window.queryPeak,
+		Interval:        window.interval,
+		WriteLatency:    window.writeLatency,
+		ReadLatency:     window.readLatency,
+		Batch:           batchStats,
+		Driver:          s.drv.Stats(),
+		Slow:            s.slow.slowStats(window.slowMax),
+		ReadPool:        s.read.Stats(),
 	}
 }
 
-// sampleLocked returns the rates of the window and the length of the window.
+// sampleLocked takes a sample of the counters of the store and returns the
+// numbers of the window.
 //
 // The caller holds the lock of the sampling.
-//
-// The window is lazy: the rates are recomputed only when the window is
-// full. The first sample covers the time the store has been open.
-func (s *Store) sampleLocked(now time.Time, writes, reads uint64) (writeRate, readRate float64, interval time.Duration) {
-	if s.lastSample.IsZero() {
-		s.lastSample = now
-		s.lastWrites = writes
-		s.lastReads = reads
-		s.interval = now.Sub(s.openedAt)
-		s.writeRate = perSecond(writes, s.interval)
-		s.readRate = perSecond(reads, s.interval)
-		return s.writeRate, s.readRate, s.interval
-	}
-
-	elapsed := now.Sub(s.lastSample)
-	if elapsed < statsInterval {
-		// The window is not full: the rate of the last sample stands.
-		return s.writeRate, s.readRate, s.interval
-	}
-
-	deltaWrites := writes - s.lastWrites
-	deltaReads := reads - s.lastReads
-	s.lastSample = now
-	s.lastWrites = writes
-	s.lastReads = reads
-	s.interval = elapsed
-	s.writeRate = perSecond(deltaWrites, elapsed)
-	s.readRate = perSecond(deltaReads, elapsed)
-	return s.writeRate, s.readRate, s.interval
-}
-
-// perSecond returns the number of the events of a window per second.
-func perSecond(n uint64, window time.Duration) float64 {
-	if window <= 0 {
-		return 0
-	}
-	return float64(n) / window.Seconds()
-}
-
-// slowStats returns the counters of the log of the slow statements.
-//
-// A store without the log holds no counters: the snapshot of the slow
-// statements is the zero value.
-func (l *slowLog) slowStats() SlowStats {
-	if l == nil {
-		return SlowStats{}
-	}
-	return SlowStats{
-		Count:   l.count.Load(),
-		Dropped: l.dropped.Load(),
-		Max:     time.Duration(l.max.Load()),
-	}
+func (s *Store) sampleLocked(now time.Time, batchStats batch.Stats, reads uint64) windowStats {
+	writeBuckets, writeMax := s.writeLatency.snapshot()
+	readBuckets, readMax := s.readLatency.snapshot()
+	s.samples.add(sample{
+		at:           now,
+		transactions: batchStats.Batches,
+		ops:          batchStats.Ops,
+		queries:      reads,
+		writeBuckets: writeBuckets,
+		readBuckets:  readBuckets,
+		writeMax:     writeMax,
+		readMax:      readMax,
+		slowMax:      s.slow.takeMax(),
+	})
+	return s.samples.window()
 }

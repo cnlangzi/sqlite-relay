@@ -3,10 +3,10 @@ package store
 import (
 	"context"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -58,6 +58,23 @@ func writeOne(t *testing.T, st *Store) {
 	}
 }
 
+// slowWrite hands a write transaction to the writer that takes a while and
+// waits for it.
+func slowWrite(t *testing.T, st *Store, d time.Duration) {
+	t.Helper()
+	ticket, err := st.Write(context.Background(), func(tx *batch.Tx) error {
+		time.Sleep(d)
+		_, err := tx.Exec("INSERT INTO t(v) VALUES('y')")
+		return err
+	})
+	if err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := ticket.Await(context.Background()); err != nil {
+		t.Fatalf("the action failed: %v", err)
+	}
+}
+
 // TestTheStatsOfAFreshStoreAreZero checks that a store that ran nothing
 // reports nothing.
 //
@@ -71,17 +88,14 @@ func TestTheStatsOfAFreshStoreAreZero(t *testing.T) {
 
 	got := st.Stats()
 
-	if got.Writes != 0 {
-		t.Errorf("the snapshot holds %d write transactions, want none", got.Writes)
+	if got.Transactions != 0 {
+		t.Errorf("the snapshot holds %d write transactions, want none", got.Transactions)
+	}
+	if got.Ops != 0 {
+		t.Errorf("the snapshot holds %d write operations, want none", got.Ops)
 	}
 	if got.Reads != 0 {
 		t.Errorf("the snapshot holds %d queries, want none", got.Reads)
-	}
-	if got.WriteRate != 0 {
-		t.Errorf("the write rate is %v, want none", got.WriteRate)
-	}
-	if got.ReadRate != 0 {
-		t.Errorf("the read rate is %v, want none", got.ReadRate)
 	}
 	if got.Slow != (SlowStats{}) {
 		t.Errorf("the snapshot holds the slow statements %+v, want none", got.Slow)
@@ -96,9 +110,10 @@ func TestTheStatsOfAFreshStoreAreZero(t *testing.T) {
 	}
 }
 
-// TestTheStatsCountTheWritesAndTheReads checks that the snapshot counts the
-// write transactions and the queries of the business.
-func TestTheStatsCountTheWritesAndTheReads(t *testing.T) {
+// TestTheStatsCountTheTransactionsTheOperationsAndTheReads checks that the
+// snapshot counts the write transactions, the write operations and the
+// queries of the business.
+func TestTheStatsCountTheTransactionsTheOperationsAndTheReads(t *testing.T) {
 	st, _ := newTestStore(t)
 	createTableWithThePool(t, st)
 	ctx := context.Background()
@@ -122,11 +137,17 @@ func TestTheStatsCountTheWritesAndTheReads(t *testing.T) {
 	}
 
 	got := st.Stats()
-	if got.Writes != 3 {
-		t.Errorf("the snapshot holds %d write transactions, want 3", got.Writes)
+	if got.Transactions != 3 {
+		t.Errorf("the snapshot holds %d write transactions, want 3", got.Transactions)
 	}
 	if got.Batch.Batches != 3 {
 		t.Errorf("the writer dispatched %d batches, want 3", got.Batch.Batches)
+	}
+	if got.Ops != 3 {
+		t.Errorf("the snapshot holds %d write operations, want 3", got.Ops)
+	}
+	if got.Batch.Ops != 3 {
+		t.Errorf("the writer ran %d actions, want 3", got.Batch.Ops)
 	}
 	if got.Reads != 2 {
 		t.Errorf("the snapshot holds %d queries, want 2", got.Reads)
@@ -158,82 +179,6 @@ func TestTheStatsDoNotCountTheQueriesOfATransaction(t *testing.T) {
 
 	if got := st.Stats().Reads; got != 0 {
 		t.Errorf("the snapshot holds %d queries, want none", got)
-	}
-}
-
-// TestTheStatsRateTheWindow checks that the rates of the snapshot hold the
-// events of the window.
-func TestTheStatsRateTheWindow(t *testing.T) {
-	st, _ := newTestStore(t)
-	createTableWithThePool(t, st)
-	ctx := context.Background()
-
-	// The baseline: the window starts here.
-	base := st.Stats()
-
-	// Two write transactions and three queries.
-	for range 2 {
-		writeOne(t, st)
-	}
-	for range 3 {
-		rows, err := st.Query(ctx, "SELECT count(*) FROM t")
-		if err != nil {
-			t.Fatalf("query: %v", err)
-		}
-		if err := rows.Close(); err != nil {
-			t.Fatalf("close the rows: %v", err)
-		}
-	}
-
-	// The window is full after a second.
-	time.Sleep(1100 * time.Millisecond)
-
-	got := st.Stats()
-	if got.Writes-base.Writes != 2 {
-		t.Errorf("the window holds %d write transactions, want 2", got.Writes-base.Writes)
-	}
-	if got.Reads-base.Reads != 3 {
-		t.Errorf("the window holds %d queries, want 3", got.Reads-base.Reads)
-	}
-	if n := got.WriteRate * got.Interval.Seconds(); math.Abs(n-2) > 0.001 {
-		t.Errorf("the window holds %v write transactions per second, want 2", n)
-	}
-	if n := got.ReadRate * got.Interval.Seconds(); math.Abs(n-3) > 0.001 {
-		t.Errorf("the window holds %v queries per second, want 3", n)
-	}
-}
-
-// TestTheStatsHoldTheRateUntilTheWindowIsFull checks that the rate and the
-// window stand still while the window is not full.
-//
-// The events that come in between two samples do not move the rate: the
-// callers that read the statistics in a loop see the same numbers.
-func TestTheStatsHoldTheRateUntilTheWindowIsFull(t *testing.T) {
-	st, _ := newTestStore(t)
-	createTableWithThePool(t, st)
-	ctx := context.Background()
-
-	first := st.Stats()
-
-	// A write and a query inside the window.
-	writeOne(t, st)
-	rows, err := st.Query(ctx, "SELECT count(*) FROM t")
-	if err != nil {
-		t.Fatalf("query: %v", err)
-	}
-	if err := rows.Close(); err != nil {
-		t.Fatalf("close the rows: %v", err)
-	}
-
-	second := st.Stats()
-	if second.WriteRate != first.WriteRate {
-		t.Errorf("the write rate moved from %v to %v", first.WriteRate, second.WriteRate)
-	}
-	if second.ReadRate != first.ReadRate {
-		t.Errorf("the read rate moved from %v to %v", first.ReadRate, second.ReadRate)
-	}
-	if second.Interval != first.Interval {
-		t.Errorf("the window moved from %v to %v", first.Interval, second.Interval)
 	}
 }
 
@@ -386,19 +331,23 @@ func TestTheStatsCountTheFailedWrites(t *testing.T) {
 	}
 
 	got := st.Stats()
-	if got.Writes != 2 {
-		t.Errorf("the snapshot holds %d write transactions, want 2", got.Writes)
+	if got.Transactions != 2 {
+		t.Errorf("the snapshot holds %d write transactions, want 2", got.Transactions)
+	}
+	if got.Ops != 2 {
+		t.Errorf("the snapshot holds %d write operations, want 2", got.Ops)
 	}
 	if got.Batch.FailedOps != 1 {
 		t.Errorf("the writer failed %d actions, want 1", got.Batch.FailedOps)
 	}
 }
 
-// TestTheStatsAreTheSameForManyCallers checks that the callers that read
-// the statistics at the same time see the same rate and the same window.
-func TestTheStatsAreTheSameForManyCallers(t *testing.T) {
+// TestTheStatsHoldTheSameCountersForManyCallers checks that the callers that
+// read the statistics at the same time see the same counters.
+func TestTheStatsHoldTheSameCountersForManyCallers(t *testing.T) {
 	st, _ := newTestStore(t)
 	createTableWithThePool(t, st)
+	writeOne(t, st)
 
 	first := st.Stats()
 
@@ -411,15 +360,42 @@ func TestTheStatsAreTheSameForManyCallers(t *testing.T) {
 	}
 	for range callers {
 		got := <-snapshots
-		if got.WriteRate != first.WriteRate {
-			t.Errorf("the write rate is %v, want %v", got.WriteRate, first.WriteRate)
+		if got.Transactions != first.Transactions {
+			t.Errorf("the snapshot holds %d write transactions, want %d", got.Transactions, first.Transactions)
 		}
-		if got.ReadRate != first.ReadRate {
-			t.Errorf("the read rate is %v, want %v", got.ReadRate, first.ReadRate)
+		if got.Ops != first.Ops {
+			t.Errorf("the snapshot holds %d write operations, want %d", got.Ops, first.Ops)
 		}
-		if got.Interval != first.Interval {
-			t.Errorf("the window is %v, want %v", got.Interval, first.Interval)
+		if got.Reads != first.Reads {
+			t.Errorf("the snapshot holds %d queries, want %d", got.Reads, first.Reads)
 		}
+	}
+}
+
+// TestTheStatsHoldTheReadPool checks that the snapshot holds the statistics
+// of the read pool.
+//
+// The pool holds the connection of a query while the query runs.
+func TestTheStatsHoldTheReadPool(t *testing.T) {
+	st, _ := newTestStore(t)
+	createTableWithThePool(t, st)
+	ctx := context.Background()
+
+	rows, err := st.Query(ctx, "SELECT count(*) FROM t")
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+
+	got := st.Stats().ReadPool
+	if got.InUse == 0 {
+		t.Errorf("the read pool holds no connection in use, want the one of the query")
+	}
+	if got.OpenConnections == 0 {
+		t.Errorf("the read pool holds no connection, want the one of the query")
+	}
+
+	if err := rows.Close(); err != nil {
+		t.Fatalf("close the rows: %v", err)
 	}
 }
 
@@ -452,7 +428,40 @@ func TestTheStatsHoldTheCountersOfAClosedStore(t *testing.T) {
 	}
 
 	got := st.Stats()
-	if got.Writes != 1 {
-		t.Errorf("the snapshot holds %d write transactions, want 1", got.Writes)
+	if got.Transactions != 1 {
+		t.Errorf("the snapshot holds %d write transactions, want 1", got.Transactions)
+	}
+	if got.Ops != 1 {
+		t.Errorf("the snapshot holds %d write operations, want 1", got.Ops)
+	}
+}
+
+// TestTheStoreKeepsTheObserverOfTheCaller checks that the store calls the
+// observer of the latencies that the caller set.
+//
+// The store watches the latencies of the writes itself: the two observers
+// are called.
+func TestTheStoreKeepsTheObserverOfTheCaller(t *testing.T) {
+	var mu sync.Mutex
+	var latencies []time.Duration
+	st, _ := newTestStore(t, WithBatch(batch.WithLatencyObserver(func(d time.Duration) {
+		mu.Lock()
+		defer mu.Unlock()
+		latencies = append(latencies, d)
+	})))
+	createTableWithThePool(t, st)
+
+	// The window starts here.
+	st.Stats()
+	writeOne(t, st)
+	got := st.Stats()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(latencies) != 1 {
+		t.Errorf("the observer of the caller was told %d latencies, want one", len(latencies))
+	}
+	if got.WriteLatency.Count != 1 {
+		t.Errorf("the statistics hold %d write operations, want one", got.WriteLatency.Count)
 	}
 }

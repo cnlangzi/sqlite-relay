@@ -29,13 +29,18 @@ type SlowObserver func(SlowEvent)
 
 // The kinds of the statements the observer sees.
 const (
-	kindExec   = "exec"
-	kindQuery  = "query"
-	kindCommit = "commit"
+	// KindExec is a statement that changed the database.
+	KindExec = "exec"
+	// KindQuery is a statement that read rows.
+	KindQuery = "query"
+	// KindCommit is the commit of a transaction.
+	KindCommit = "commit"
 )
 
 // The pools the statements of the business run on.
 const (
-	poolWrite = "write"
-	poolRead  = "read"
+	// PoolWrite is the pool the statements of the writes run on.
+	PoolWrite = "write"
+	// PoolRead is the pool the statements of the reads run on.
+	PoolRead = "read"
 )

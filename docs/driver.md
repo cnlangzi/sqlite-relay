@@ -127,32 +127,64 @@ it dropped. The log is off when the option is not given.
 
 The store holds the state of the primary database in memory and hands it
 out: `store.Store.Stats()` returns a snapshot of the throughput of the
-business, of the log of the slow statements and of the capture of the
-driver.
+business, of the latencies of the business, of the log of the slow statements
+and of the capture of the driver.
 
 | Field | Meaning |
 |---|---|
 | `Uptime` | the time since the store was opened |
-| `Writes` | the write transactions the writer dispatched |
+| `Transactions` | the write transactions the writer dispatched |
+| `TransactionRate` | the write transactions of the window per second |
+| `TransactionPeak` | the highest number of write transactions per second the window saw |
+| `Ops` | the write operations the business ran |
+| `OpRate` | the write operations of the window per second |
+| `OpPeak` | the highest number of write operations per second the window saw |
 | `Reads` | the queries the business ran on the read pool |
-| `WriteRate` | the write transactions of the window per second |
 | `ReadRate` | the queries of the window per second |
-| `Interval` | the length of the window the rates were measured over |
+| `ReadPeak` | the highest number of queries per second the window saw |
+| `Interval` | the span the rates and the peaks cover |
+| `WriteLatency` | the percentiles of the write operations of the window |
+| `ReadLatency` | the percentiles of the queries of the window |
 | `Batch` | the state of the batch writer |
 | `Driver` | the state of the driver of the primary database |
 | `Slow` | the state of the log of the slow statements |
+| `ReadPool` | the statistics of the read pool |
+
+The write transactions are the product of the merging of the writer: they say
+how often the database was written. The write operations are the load of the
+business: they say how many writes the business ran.
+
+The rates and the peaks are measured over a window: the span the last sixty
+samples cover. The samples are taken when the caller reads the statistics, so
+the window is as long as the caller polls the store. `Interval` reports the
+span the numbers cover. The first window is not established yet: the rates,
+the peaks and the percentiles are zero until the caller reads the statistics
+the second time.
+
+The peak is the highest rate between two samples of the window. A pair of
+samples that is much shorter than the window is measured over the resolution
+of the window: two reads of the statistics that happen right after each other
+would otherwise report millions of events per second.
+
+`WriteLatency` and `ReadLatency` hold the percentiles of the window: `Count`
+is the number of the operations, `P50`, `P95` and `P99` are the latencies the
+operations are under and `Max` is the largest latency of the window. The
+percentiles are the bounds of the buckets the latencies are in: the histogram
+knows the buckets and not the latencies themselves.
 
 `Slow` holds the counters of the log of the slow statements: `Count` is the
 number of the statements that took longer than the threshold, `Dropped` is
 the number of the statements that did not reach the log because the queue of
-the log could not take them, and `Max` is the time the slowest statement
-took. A store without the log holds no slow statement.
+the log could not take them, and `Max` is the time the slowest statement of
+the window took. A store without the log holds no slow statement.
 
-The rates are sampled lazily: they are recomputed when the window of a
-second is full, and the window stands until then. The store does no work
-when nobody reads the statistics, and the callers that read them see the
-same rate until the window is over. The first window covers the time the
-store has been open.
+The state of the driver comes out of the cache of the driver: the statistics
+run no pragma and take no lock of the capture. The numbers of the log are at
+most one scan interval old.
+
+The rates are sampled lazily: the store takes a sample of its counters
+when the caller reads the statistics, so it does no work when nobody reads
+them.
 
 The snapshot is read only: the store writes no file of its own and it starts
 no server of its own. The caller decides how to show it.
