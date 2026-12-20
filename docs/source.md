@@ -216,6 +216,39 @@ the snapshot and the drain that follows it have to see the same transactions.
 `Suspend` waits for the round that is running to end and it keeps the
 capture from starting a new one until the returned function is called.
 
+## The pause of the peers
+
+The runtime pauses the relay to every peer on the command of the operator.
+The peers that connect are refused and the reason of the refusal is part of
+the answer of the handshake: the peer sees that the source is paused and not
+broken.
+
+The pause is a hard pause. The runtime
+
+1. refuses the peers that connect and it produces no baseline,
+2. suspends the capture and closes it,
+3. resets the stream of the segments: the epoch is raised, the segments are
+   gone and the acknowledgements of the peers are of no use any more.
+
+The primary database works as if it had no peer: the driver does not wait for
+a capture acknowledgement and it writes the frames of the write-ahead log back
+on its own. The log of the primary database stays as small as the log of a
+database that nobody watches.
+
+The peers that are on the line see the epoch of the stream move and their
+session ends with a resync. They connect again and they are refused while the
+runtime is paused. The runtime does not kick them: it does not have to.
+
+`ResumePeers` lets the peers connect again. The capture stays closed until a
+peer that consumes the stream takes a new baseline: the stream of the segments
+has no anchor until then. The peers come back on their own, they take a
+baseline and the increments that follow it reach them.
+
+The pause does not survive a restart of the application. The runtime comes up
+without a baseline and the peers take one: the relay is running again.
+
+`Stats.Paused` reports that the runtime is paused.
+
 ## The acknowledgements
 
 A relay has two acknowledgements and they never stand for each other.
@@ -489,6 +522,7 @@ losses within one generation of the log.
 | `SpoolFull` | the spool reached its limit and the capture stands still |
 | `TxTooLargeBytes` | the size of the transaction that did not fit into the spool, the stream was given up because of it |
 | `Capturing` | the runtime captures the increments of the primary database |
+| `Paused` | the relay to the peers is paused by the operator |
 | `SnapshotRequired` | the stream is broken and the peers need a new baseline |
 | `SnapshotReason` | why the stream is broken |
 | `Abandons` | the number of the streams the runtime gave up |

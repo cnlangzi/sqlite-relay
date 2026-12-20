@@ -397,7 +397,7 @@ The source checks the name of every peer of the file against
 `protocol.Config.AllowedPeers` as well: the `peer-id` of an entry has to be
 in the list when the list is not empty.
 
-### Pause and resume
+### Pause the backup
 
 The backup is paused before another program reads the file of the backup
 database. After `Pause` the file `<Root>/<DatabaseID>/backup.db` belongs to
@@ -413,6 +413,42 @@ if err := peer.Resume(ctx); err != nil {
     return err
 }
 ```
+
+### Pause the peers
+
+The primary side stops the relay to every peer on the command of the operator.
+The peers that connect are refused, the runtime captures nothing and the
+primary database works as if it had no peer: the write-ahead log of the
+primary database is given back to SQLite on its own.
+
+The application decides how the operator reaches the two methods: an HTTP
+endpoint, a signal, an interface of its own.
+
+```go
+mux.HandleFunc("/relay/pause", func(w http.ResponseWriter, r *http.Request) {
+    if err := peer.PausePeers(r.Context()); err != nil {
+        http.Error(w, err.Error(), http.StatusInternalServerError)
+        return
+    }
+    w.WriteHeader(http.StatusNoContent)
+})
+mux.HandleFunc("/relay/resume", func(w http.ResponseWriter, r *http.Request) {
+    if err := peer.ResumePeers(r.Context()); err != nil {
+        http.Error(w, err.Error(), http.StatusInternalServerError)
+        return
+    }
+    w.WriteHeader(http.StatusNoContent)
+})
+```
+
+The peers are not touched: they wait and they come back on their own. A peer
+that connects while the runtime is paused is refused and it sees why. The
+peers that were on the line get a resync, they connect again and they take a
+new baseline. The increments that follow the baseline reach them as they did
+before.
+
+The pause does not survive a restart of the application: the runtime comes up
+without a baseline and the peers take one.
 
 ## On-disk layout
 
@@ -464,6 +500,7 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `source.Peer.Stats()` | `SpoolFull` | the spool reached its limit and the capture stands still |
 | `source.Peer.Stats().Driver` (`driver.Stats`) | `WALUnackedBytes` | the bytes the log holds that the consumer did not acknowledge |
 | `source.Peer.Stats()` | `Capturing` | the runtime captures the increments of the primary database |
+| `source.Peer.Stats()` | `Paused` | the relay to the peers is paused by the operator |
 | `source.Peer.Stats()` | `SnapshotRequired` | the stream is broken and the peers need a new baseline |
 | `source.Peer.Stats()` | `SnapshotReason` | why the stream is broken |
 | `source.Peer.Stats()` | `Abandons` | the streams the runtime gave up |
