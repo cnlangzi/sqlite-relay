@@ -26,6 +26,11 @@ type snapshotProvider struct {
 // database and it comes back for the next one. Its copy is not the baseline
 // of the stream and the capture does not start for it.
 func (s *snapshotProvider) Snapshot(ctx context.Context) (protocol.SnapshotMeta, io.ReadCloser, error) {
+	// The runtime is paused: it produces no baseline. The peer asks again
+	// when the runtime is resumed.
+	if s.p.isPaused() {
+		return protocol.SnapshotMeta{}, nil, errPeersPaused
+	}
 	// The file of the cached baseline is of no use when the stream of the
 	// segments has no anchor: the database may have changed since it was
 	// written and the stream does not cover the changes in between. A full
@@ -40,8 +45,12 @@ func (s *snapshotProvider) Snapshot(ctx context.Context) (protocol.SnapshotMeta,
 		return meta, r, err
 	}
 	if s.p.consumesStream() {
-		s.p.drv.StartCapture()
-		s.p.clearSnapshotRequired()
+		// The capture may not be opened while the runtime is paused: the
+		// check and the opening of the capture happen under the same lock.
+		if err := s.p.armCapture(); err != nil {
+			_ = r.Close()
+			return protocol.SnapshotMeta{}, nil, err
+		}
 	}
 	return meta, r, nil
 }
