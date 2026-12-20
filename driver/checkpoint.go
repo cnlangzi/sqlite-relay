@@ -69,7 +69,7 @@ func (p *readPin) release() {
 func (d *Driver) runCheckpoint(ctx context.Context) (CheckpointStats, error) {
 	d.ckptMu.Lock()
 	defer d.ckptMu.Unlock()
-	if d.ckptPaused {
+	if d.ckptPaused > 0 {
 		return d.checkpointStats(), nil
 	}
 
@@ -357,7 +357,7 @@ func (d *Driver) reclaim(ctx context.Context, force bool) (reclaimResult, error)
 
 	d.ckptMu.Lock()
 	defer d.ckptMu.Unlock()
-	if d.ckptPaused {
+	if d.ckptPaused > 0 {
 		return reclaimResult{Reason: "the checkpoint manager is paused"}, nil
 	}
 
@@ -391,7 +391,7 @@ func (d *Driver) reclaim(ctx context.Context, force bool) (reclaimResult, error)
 	// lock holds the generation in place, before the reclaim writes them
 	// back, so that it can report the ones it did not capture.
 	if force {
-		d.noteWALBoundary(log)
+		d.noteReclaimBoundary(log)
 	}
 	if !force {
 		if err := d.waitForAck(ctx, uint64(log), time.Now().Add(d.stallBudget()), time.Millisecond); err != nil {
@@ -466,7 +466,7 @@ func (d *Driver) Abandon(ctx context.Context) error {
 
 	d.ckptMu.Lock()
 	defer d.ckptMu.Unlock()
-	if d.ckptPaused {
+	if d.ckptPaused > 0 {
 		return errors.New("driver: the checkpoint manager is paused")
 	}
 
@@ -535,7 +535,7 @@ func (d *Driver) Abandon(ctx context.Context) error {
 	// in.
 	d.mu.Lock()
 	d.clearAck()
-	d.walBoundary = 0
+	d.walBoundary = walBoundary{}
 	d.commitFrames = 0
 	d.startFrames = 0
 	d.mu.Unlock()

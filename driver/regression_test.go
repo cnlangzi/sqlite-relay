@@ -208,9 +208,7 @@ func TestTheFramesOfAnotherGenerationAreNotLost(t *testing.T) {
 	scanAll(t, d)
 
 	// The driver captured every frame of the generation the cursor is in.
-	d.mu.Lock()
-	d.walBoundary = d.cursor.Frame
-	d.mu.Unlock()
+	setBoundary(d, d.cursor.Frame)
 
 	// The log on the disk names another generation: the frames the periodic
 	// scan counts belong to that generation.
@@ -236,7 +234,15 @@ func TestTheFramesOfAnotherGenerationAreNotLost(t *testing.T) {
 		t.Fatalf("write the header of the log: %v", err)
 	}
 
-	d.noteBoundary(1000)
+	d.noteBoundary(context.Background())
+
+	// The count of the other generation did not enter the boundary.
+	d.mu.Lock()
+	boundary := d.walBoundary
+	d.mu.Unlock()
+	if boundary.frames != d.cursorPosition().Frame {
+		t.Errorf("the boundary of the log is %d, want the %d frames the cursor captured", boundary.frames, d.cursorPosition().Frame)
+	}
 
 	hdr := wal.Header{Salt1: 1, Salt2: 2}
 	if err := d.handleGenerationChange(hdr); err != nil {
@@ -253,7 +259,7 @@ func waitForWALBoundary(t *testing.T, d *Driver) {
 		d.mu.Lock()
 		boundary := d.walBoundary
 		d.mu.Unlock()
-		if boundary > d.cursorPosition().Frame {
+		if boundary.frames > d.cursorPosition().Frame {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -449,9 +455,7 @@ func TestTheBoundaryOfTheLogFollowsTheGeneration(t *testing.T) {
 	scanAll(t, d)
 
 	// The log holds more frames than the cursor captured.
-	d.mu.Lock()
-	d.walBoundary = 100
-	d.mu.Unlock()
+	setBoundary(d, 100)
 
 	// A snapshot moves the cursor into the current generation of the log.
 	dir := t.TempDir()
@@ -462,8 +466,8 @@ func TestTheBoundaryOfTheLogFollowsTheGeneration(t *testing.T) {
 	d.mu.Lock()
 	boundary := d.walBoundary
 	d.mu.Unlock()
-	if boundary != snap.Pos.Frame {
-		t.Errorf("the boundary of the log is %d, want %d", boundary, snap.Pos.Frame)
+	if boundary.frames != snap.Pos.Frame {
+		t.Errorf("the boundary of the log is %d, want %d", boundary.frames, snap.Pos.Frame)
 	}
 
 	// A reset of the log that lost no frame does not ask for a new
@@ -491,7 +495,7 @@ func TestTheFramesThatPredateTheDriverAreNotLost(t *testing.T) {
 	d.cursor = Position{Salt1: 1, Salt2: 2, WALOffset: walOffset(0, d.pageSize)}
 	d.cursorSet = true
 	d.startFrames = 3
-	d.walBoundary = 3
+	d.walBoundary = walBoundary{salt1: 1, salt2: 2, frames: 3}
 	d.mu.Unlock()
 
 	// A reset of the log does not report the frames of the consumer.
@@ -504,13 +508,21 @@ func TestTheFramesThatPredateTheDriverAreNotLost(t *testing.T) {
 	d.cursor = Position{Salt1: 1, Salt2: 2, Frame: 1, WALOffset: walOffset(1, d.pageSize)}
 	d.cursorSet = true
 	d.startFrames = 0
-	d.walBoundary = 3
+	d.walBoundary = walBoundary{salt1: 1, salt2: 2, frames: 3}
 	d.mu.Unlock()
 
 	err := d.handleGenerationChange(wal.Header{Salt1: 5, Salt2: 6})
 	if !errors.Is(err, ErrSnapshotRequired) {
 		t.Errorf("the error %v does not ask for a new snapshot", err)
 	}
+}
+
+// setBoundary records the number of frames the log holds in the generation
+// the cursor is in.
+func setBoundary(d *Driver, frames uint64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.walBoundary = walBoundary{salt1: d.cursor.Salt1, salt2: d.cursor.Salt2, frames: frames}
 }
 
 // ackAll captures the increments of the driver and acknowledges them.

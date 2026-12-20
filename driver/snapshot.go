@@ -40,6 +40,23 @@ type baseline struct {
 	modTime time.Time
 }
 
+// snapshotMode says what a copy of the database does to the capture cursor of
+// the driver.
+type snapshotMode int
+
+const (
+	// snapshotCursor takes a copy that moves the capture cursor to its
+	// boundary: the increments that follow the boundary are handed out by
+	// the driver.
+	snapshotCursor snapshotMode = iota
+	// snapshotAnchor takes the anchor of the chain: the copy moves the
+	// capture cursor to its boundary and opens the capture.
+	snapshotAnchor
+	// snapshotCopy takes a copy for a peer that does not consume the chain:
+	// the capture cursor stays where it is.
+	snapshotCopy
+)
+
 // Snapshot writes a consistent copy of the database to dst.
 //
 // The snapshot is the state of the database at the capture position it
@@ -49,10 +66,52 @@ type baseline struct {
 // The snapshot does not block the business writes. It copies the database
 // file and overlays the frames of the WAL that are not in the file yet.
 func (d *Driver) Snapshot(ctx context.Context, dst string) (*Snapshot, error) {
+	return d.snapshot(ctx, dst, snapshotCursor)
+}
+
+// Anchor writes a consistent copy of the database to dst and opens the
+// capture.
+//
+// The anchor is the baseline of the chain: the capture continues after the
+// boundary of the copy. The capture opens in the same critical section that
+// fixes the capture cursor: the frames that were committed after the boundary
+// stay in the log until the capture took them.
+//
+// A driver that does not capture opens the capture: the chain has no
+// baseline and the frames of the log are of no use to anybody until the
+// anchor establishes a new boundary.
+func (d *Driver) Anchor(ctx context.Context, dst string) (*Snapshot, error) {
+	capturing := d.Capturing()
+	snap, err := d.snapshot(ctx, dst, snapshotAnchor)
+	if err != nil && !capturing {
+		// The anchor opened the capture and the anchor did not come out:
+		// the capture is closed again.
+		d.StopCapture()
+	}
+	return snap, err
+}
+
+// Copy writes a consistent copy of the database to dst.
+//
+// The copy is the database as it is now: it does not move the capture cursor
+// of the driver and it does not touch the boundary of the log. A peer that
+// only wants a copy of the database does not consume the chain: the copy is
+// not the anchor of the chain.
+//
+// The consistency of the copy is the one of a snapshot: the copy holds the
+// state of the database at the position it returns.
+func (d *Driver) Copy(ctx context.Context, dst string) (*Snapshot, error) {
+	return d.snapshot(ctx, dst, snapshotCopy)
+}
+
+// snapshot writes a consistent copy of the database to dst.
+//
+// The mode says what the copy does to the capture cursor of the driver.
+func (d *Driver) snapshot(ctx context.Context, dst string, mode snapshotMode) (*Snapshot, error) {
 	var err error
 	for attempt := 0; attempt < d.cfg.SnapshotRetries; attempt++ {
 		var snap *Snapshot
-		snap, err = d.snapshotOnce(ctx, dst)
+		snap, err = d.snapshotOnce(ctx, dst, mode)
 		if err == nil {
 			return snap, nil
 		}
@@ -62,7 +121,29 @@ func (d *Driver) Snapshot(ctx context.Context, dst string) (*Snapshot, error) {
 }
 
 // snapshotOnce assembles a single snapshot.
-func (d *Driver) snapshotOnce(ctx context.Context, dst string) (*Snapshot, error) {
+//
+// The integrity check reads the copy only: it runs after the pause of the
+// checkpoint manager is released.
+func (d *Driver) snapshotOnce(ctx context.Context, dst string, mode snapshotMode) (*Snapshot, error) {
+	snap, err := d.copyOnce(ctx, dst, mode)
+	if err != nil {
+		return nil, err
+	}
+	// The snapshot has to be a valid database. The check reads the copy
+	// only: the pause of the checkpoint manager is released before it
+	// runs.
+	if err := checkIntegrity(dst); err != nil {
+		return nil, err
+	}
+	return snap, nil
+}
+
+// copyOnce copies the database file and overlays the pages of the log.
+//
+// The pause of the checkpoint manager covers the read of the log, the copy of
+// the database file and the overlay of the frames. The anchor opens the
+// capture before the pause is released.
+func (d *Driver) copyOnce(ctx context.Context, dst string, mode snapshotMode) (*Snapshot, error) {
 	// Stop the checkpoint manager. While it is stopped the database file is
 	// not written back, so the copy cannot be torn by a checkpoint.
 	release := d.pauseCheckpoints()
@@ -81,7 +162,7 @@ func (d *Driver) snapshotOnce(ctx context.Context, dst string) (*Snapshot, error
 		}
 		// The log holds no frame: the database file holds every change
 		// that was committed. The snapshot is the file alone.
-		return d.snapshotOfFile(dst)
+		return d.copyOfFile(dst, mode)
 	}
 	defer func() { _ = reader.Close() }()
 	scan, err := reader.Scan()
@@ -142,49 +223,58 @@ func (d *Driver) snapshotOnce(ctx context.Context, dst string) (*Snapshot, error
 		return nil, err
 	}
 
-	// The snapshot has to be a valid database.
-	if err := checkIntegrity(dst); err != nil {
-		return nil, err
-	}
-
-	info, err := os.Stat(dst)
-	if err != nil {
-		return nil, err
-	}
-
 	pos := Position{
 		Salt1:     reader.Header().Salt1,
 		Salt2:     reader.Header().Salt2,
 		Frame:     boundary,
 		WALOffset: walOffset(boundary, d.pageSize),
 	}
-	d.advanceCursorTo(pos)
-	// The cursor is in the generation of the log that was read. The
-	// boundary of the generation before it says nothing about the frames
-	// of this one.
-	d.setWALBoundary(boundary)
+	switch mode {
+	case snapshotAnchor:
+		// The anchor opens the capture in the same critical section that
+		// fixes the capture cursor: the frames that were committed after
+		// the boundary stay in the log until the capture took them.
+		d.setCursor(pos, reader.Header().CheckpointSeq)
+		// The cursor is in the generation of the log that was read. The
+		// boundary of the generation before it says nothing about the
+		// frames of this one.
+		d.setWALBoundary(boundary, pos.Salt1, pos.Salt2)
+		d.openCapture()
+	case snapshotCursor:
+		d.setCursor(pos, reader.Header().CheckpointSeq)
+		// The cursor is in the generation of the log that was read. The
+		// boundary of the generation before it says nothing about the
+		// frames of this one.
+		d.setWALBoundary(boundary, pos.Salt1, pos.Salt2)
+	}
 
+	info, err := os.Stat(dst)
+	if err != nil {
+		return nil, err
+	}
 	return &Snapshot{Path: dst, Bytes: info.Size(), Pos: pos}, nil
 }
 
-// snapshotOfFile takes a snapshot of the database file alone.
+// copyOfFile copies the database file alone.
 //
 // The write-ahead log holds no frame: every committed change is in the
-// database file. The snapshot is not bound to a generation of the log: the
-// stream of the segments ends at the baseline of the snapshot.
+// database file. The copy is not bound to a generation of the log: the
+// stream of the segments ends at the baseline of the copy.
 //
 // The cursor stands at the boundary already: a log without a frame means
 // that every change the driver captured was written back into the file.
-func (d *Driver) snapshotOfFile(dst string) (*Snapshot, error) {
+func (d *Driver) copyOfFile(dst string, mode snapshotMode) (*Snapshot, error) {
 	if err := d.copyVerifiedFile(dst); err != nil {
-		return nil, err
-	}
-	if err := checkIntegrity(dst); err != nil {
 		return nil, err
 	}
 	info, err := os.Stat(dst)
 	if err != nil {
 		return nil, err
+	}
+	if mode == snapshotAnchor {
+		// The anchor opens the capture: the chain continues after the
+		// boundary of the copy.
+		d.openCapture()
 	}
 	return &Snapshot{Path: dst, Bytes: info.Size()}, nil
 }
@@ -213,14 +303,18 @@ func (d *Driver) copyVerifiedFile(dst string) error {
 
 // pauseCheckpoints stops the checkpoint manager until the returned function
 // is called.
+//
+// The pause is a counter: a copy of the database and an anchor of the chain
+// run at the same time and a flag would give the pause back while the other
+// one still copies the database file.
 func (d *Driver) pauseCheckpoints() func() {
 	d.ckptMu.Lock()
 	defer d.ckptMu.Unlock()
-	d.ckptPaused = true
+	d.ckptPaused++
 	return func() {
 		d.ckptMu.Lock()
 		defer d.ckptMu.Unlock()
-		d.ckptPaused = false
+		d.ckptPaused--
 	}
 }
 
