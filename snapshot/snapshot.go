@@ -172,7 +172,7 @@ func (p *Producer) Snapshot(ctx context.Context) (protocol.SnapshotMeta, io.Read
 		return protocol.SnapshotMeta{}, nil, fmt.Errorf("snapshot: open %s: %w", b.path, err)
 	}
 	b.readers++
-	return b.meta, &snapshotFile{producer: p, slot: b, file: file}, nil
+	return b.meta, &snapshotFile{slot: b, file: file}, nil
 }
 
 // Copy writes a copy of the primary database.
@@ -195,6 +195,9 @@ func (p *Producer) Copy(ctx context.Context) (protocol.SnapshotMeta, io.ReadClos
 	if p.copy == nil {
 		meta, path, err := p.produceCopy(ctx)
 		if err != nil {
+			if path != "" {
+				_ = os.Remove(path)
+			}
 			return protocol.SnapshotMeta{}, nil, err
 		}
 		p.copy = &slot{epoch: p.sp.Epoch(), path: path, meta: meta, release: p.releaseCopy}
@@ -207,7 +210,7 @@ func (p *Producer) Copy(ctx context.Context) (protocol.SnapshotMeta, io.ReadClos
 		return protocol.SnapshotMeta{}, nil, fmt.Errorf("snapshot: open %s: %w", c.path, err)
 	}
 	c.readers++
-	return c.meta, &snapshotFile{producer: p, slot: c, file: file}, nil
+	return c.meta, &snapshotFile{slot: c, file: file}, nil
 }
 
 // Release removes the files of the producer.
@@ -323,13 +326,15 @@ func (p *Producer) snapshotOnce(ctx context.Context) (meta protocol.SnapshotMeta
 	}
 	resumed := false
 	defer func() {
-		if !resumed {
-			resume()
-		}
 		if err != nil && !capturing {
 			// The anchor opened the capture and the anchor did not come
-			// out: the capture is closed again.
+			// out: the capture is closed again. It is closed before it
+			// continues: a capture round that runs in between would append
+			// the increments of a boundary the chain never drained.
 			p.drv.StopCapture()
+		}
+		if !resumed {
+			resume()
 		}
 	}()
 
@@ -411,16 +416,20 @@ func (p *Producer) anchor(ctx context.Context, epoch uint64) (spool.Ack, string,
 // peers that read it.
 func (p *Producer) produceCopy(ctx context.Context) (protocol.SnapshotMeta, string, error) {
 	epoch := p.sp.Epoch()
+	// The baseline of the copy is the sequence number the chain had before
+	// the copy was taken: the copy holds every transaction that was
+	// committed before it. A sequence number that is read afterwards names
+	// transactions the copy does not hold.
+	ack, err := p.sp.Durable()
+	if err != nil {
+		return protocol.SnapshotMeta{}, "", fmt.Errorf("snapshot: the durable acknowledgement of the spool: %w", err)
+	}
 	path, err := p.snapshotPath()
 	if err != nil {
 		return protocol.SnapshotMeta{}, "", err
 	}
 	if _, err := p.drv.Copy(ctx, path); err != nil {
 		return protocol.SnapshotMeta{}, path, fmt.Errorf("snapshot: take the copy: %w", err)
-	}
-	ack, err := p.sp.Durable()
-	if err != nil {
-		return protocol.SnapshotMeta{}, path, fmt.Errorf("snapshot: the durable acknowledgement of the spool: %w", err)
 	}
 	if p.sp.Epoch() != epoch {
 		// The chain was reset while the copy was taken: the copy does not
@@ -569,10 +578,9 @@ func (p *Producer) meta(ctx context.Context, path string, ack spool.Ack, epoch u
 //
 // The file is removed when the last reader of it is closed.
 type snapshotFile struct {
-	producer *Producer
-	slot     *slot
-	file     *os.File
-	once     sync.Once
+	slot *slot
+	file *os.File
+	once sync.Once
 }
 
 // Read reads a part of the file of the snapshot.

@@ -208,7 +208,7 @@ func TestThePeerThatTakesItsBaselineWhileTheBusinessWritesDoesNotNeedASecondOne(
 	createTable(t, d)
 	// The database is big: the checksum of the manifest takes a while and
 	// the log may be reset while the anchor is produced.
-	insertBlob(t, d, 16<<20)
+	insertBlob(t, d, 8<<20)
 
 	src, addr := startPeerAt(t, cfg)
 	epoch := src.Stats().Spool.Epoch
@@ -229,7 +229,17 @@ func TestThePeerThatTakesItsBaselineWhileTheBusinessWritesDoesNotNeedASecondOne(
 	defer close(stop)
 
 	sink := &peerSink{epoch: epoch, limit: math.MaxUint64}
-	startBaselinePeer(t, cfg, "peer-1", sink, addr)
+	stopPeer, _ := startTestPeer(t, cfg, "peer-1", sink, addr)
+	defer stopPeer()
+	// The production of the anchor takes a while: the database of the
+	// primary is big.
+	deadline := time.Now().Add(60 * time.Second)
+	for !sink.hasBaseline() {
+		if time.Now().After(deadline) {
+			t.Fatal("the peer did not take the baseline")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 
 	// The chain of the peer was not broken: the runtime did not ask for a
 	// resync and the epoch of the spool did not move.

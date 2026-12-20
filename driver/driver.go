@@ -568,7 +568,9 @@ func (d *Driver) CaptureAck(_ context.Context, pos Position) error {
 // again before the frames of the log are written back into the database file.
 //
 // A driver that captures already does nothing: the acknowledgement of the
-// capture is not given up.
+// capture is not given up. The anchor of the chain opens the capture another
+// way: it moves the cursor to its boundary and it gives the acknowledgement
+// up in every case.
 func (d *Driver) StartCapture() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -616,11 +618,69 @@ func (d *Driver) StopCapture() {
 func (d *Driver) openCapture() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.openCaptureLocked()
+}
+
+// openCaptureLocked opens the capture and forgets the acknowledged position.
+//
+// The caller holds the lock of the driver.
+func (d *Driver) openCaptureLocked() {
 	// A consumer takes the increments of the log from the driver: the frames
 	// of the log are of use to it.
 	d.consumerSeen = true
 	d.capturing = true
 	d.clearAck()
+}
+
+// openCaptureAt moves the capture cursor to the given position, records the
+// boundary of the log and opens the capture.
+//
+// The three happen together: a capture round that runs in between them would
+// hand out the increments that the anchor holds.
+func (d *Driver) openCaptureAt(pos Position, seq uint32, frames uint64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.cursor = pos
+	d.cursorSet = true
+	d.cursorSeq = seq
+	d.walBoundary = walBoundary{salt1: pos.Salt1, salt2: pos.Salt2, frames: frames}
+	d.openCaptureLocked()
+}
+
+// captureState is the state of the capture cursor of the driver.
+//
+// The anchor moves the cursor to its boundary: the state is remembered so
+// that an anchor that did not come out can give it back.
+type captureState struct {
+	cursor    Position
+	cursorSet bool
+	cursorSeq uint32
+	boundary  walBoundary
+}
+
+// captureStateOf returns the state of the capture cursor.
+func (d *Driver) captureStateOf() captureState {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return captureState{
+		cursor:    d.cursor,
+		cursorSet: d.cursorSet,
+		cursorSeq: d.cursorSeq,
+		boundary:  d.walBoundary,
+	}
+}
+
+// restoreCaptureState gives the capture cursor back.
+//
+// The increments between the old cursor and the boundary of an anchor that
+// did not come out are captured again.
+func (d *Driver) restoreCaptureState(state captureState) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.cursor = state.cursor
+	d.cursorSet = state.cursorSet
+	d.cursorSeq = state.cursorSeq
+	d.walBoundary = state.boundary
 }
 
 // Capturing reports whether the driver hands out the increments of the log.

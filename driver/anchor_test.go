@@ -3,7 +3,9 @@ package driver
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -93,5 +95,59 @@ func TestTheCopyDoesNotMoveTheCaptureCursor(t *testing.T) {
 	}
 	if got := d.cursorPosition(); got != before {
 		t.Errorf("the cursor is at %s, want %s", got, before)
+	}
+}
+
+// TestTheAnchorThatFailsGivesTheCursorBack checks that an anchor that did
+// not come out gives the capture cursor back.
+//
+// The anchor moves the cursor to its boundary before the copy is checked: an
+// anchor that fails and keeps the cursor would lose the increments between
+// the old cursor and the boundary of the anchor.
+func TestTheAnchorThatFailsGivesTheCursorBack(t *testing.T) {
+	d, db, path := newTestDriver(t)
+	createTable(t, db)
+	for range 40 {
+		insert(t, db, strings.Repeat("x", 2000))
+	}
+	scanAll(t, d)
+
+	// The frames of the log are written back into the database file and the
+	// log is emptied: the file holds every page of the database.
+	if err := d.Abandon(context.Background()); err != nil {
+		t.Fatalf("Abandon: %v", err)
+	}
+	// A page of the database file is garbage: the copy of the file is not a
+	// valid database.
+	corruptPage(t, path, int64(d.pageSize)*2, d.pageSize)
+
+	// The business writes: the log of the primary holds a frame again. The
+	// driver does not capture it: the cursor is behind the boundary of the
+	// anchor.
+	insert(t, db, "after")
+	before := d.cursorPosition()
+
+	dir := t.TempDir()
+	if _, err := d.Anchor(context.Background(), filepath.Join(dir, "anchor.db")); err == nil {
+		t.Fatal("the anchor of a corrupt database came out")
+	}
+	if got := d.cursorPosition(); got != before {
+		t.Errorf("the cursor is at %s, want %s", got, before)
+	}
+	if !d.Capturing() {
+		t.Error("the anchor closed the capture of a driver that was capturing")
+	}
+}
+
+// corruptPage writes garbage into a page of a database file.
+func corruptPage(t *testing.T, path string, offset int64, size int) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("open %s: %v", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	if _, err := f.WriteAt(make([]byte, size), offset); err != nil {
+		t.Fatalf("write %s: %v", path, err)
 	}
 }

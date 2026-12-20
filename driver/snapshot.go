@@ -82,13 +82,22 @@ func (d *Driver) Snapshot(ctx context.Context, dst string) (*Snapshot, error) {
 // anchor establishes a new boundary.
 func (d *Driver) Anchor(ctx context.Context, dst string) (*Snapshot, error) {
 	capturing := d.Capturing()
+	before := d.captureStateOf()
 	snap, err := d.snapshot(ctx, dst, snapshotAnchor)
-	if err != nil && !capturing {
+	if err == nil {
+		return snap, nil
+	}
+	if !capturing {
 		// The anchor opened the capture and the anchor did not come out:
 		// the capture is closed again.
 		d.StopCapture()
+		return nil, err
 	}
-	return snap, err
+	// The capture was open before the anchor: the cursor of the anchor is
+	// given back. The increments between the old cursor and the boundary of
+	// the anchor are captured again.
+	d.restoreCaptureState(before)
+	return nil, err
 }
 
 // Copy writes a consistent copy of the database to dst.
@@ -234,17 +243,13 @@ func (d *Driver) copyOnce(ctx context.Context, dst string, mode snapshotMode) (*
 		// The anchor opens the capture in the same critical section that
 		// fixes the capture cursor: the frames that were committed after
 		// the boundary stay in the log until the capture took them.
-		d.setCursor(pos, reader.Header().CheckpointSeq)
+		//
 		// The cursor is in the generation of the log that was read. The
 		// boundary of the generation before it says nothing about the
 		// frames of this one.
-		d.setWALBoundary(boundary, pos.Salt1, pos.Salt2)
-		d.openCapture()
+		d.openCaptureAt(pos, reader.Header().CheckpointSeq, boundary)
 	case snapshotCursor:
 		d.setCursor(pos, reader.Header().CheckpointSeq)
-		// The cursor is in the generation of the log that was read. The
-		// boundary of the generation before it says nothing about the
-		// frames of this one.
 		d.setWALBoundary(boundary, pos.Salt1, pos.Salt2)
 	}
 
