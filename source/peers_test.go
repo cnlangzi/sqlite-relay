@@ -36,6 +36,8 @@ type peerSink struct {
 	limit uint64
 	// baselineTaken reports that the sink holds the baseline of the stream.
 	baselineTaken bool
+	// commits counts the baselines the sink installed.
+	commits int
 	// meta is the manifest of the baseline the sink took.
 	meta protocol.SnapshotMeta
 	// data holds the bytes of the baseline the sink took.
@@ -87,6 +89,7 @@ func (s *peerSink) BeginSnapshot(ctx context.Context, meta protocol.SnapshotMeta
 func (s *peerSink) CommitSnapshot(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.commits++
 	s.baselineTaken = true
 	s.applied = s.meta.BaselineSeq
 	s.epoch = s.meta.Epoch

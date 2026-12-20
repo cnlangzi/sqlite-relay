@@ -124,6 +124,10 @@ type settings struct {
 	// Retention is the time a segment of the spool is kept after the
 	// backup acknowledged it. It is given in seconds.
 	Retention int64 `json:"retention"`
+	// TruncateOnReclaim lets the reclaim shrink the write-ahead log of the
+	// primary database. The log is reset then: the next write starts a new
+	// generation of it.
+	TruncateOnReclaim bool `json:"truncateOnReclaim"`
 	// ReclaimInterval is the interval of the reclaim of the write-ahead log
 	// of the primary database. It is given in seconds. Zero means the
 	// default of the driver.
@@ -661,6 +665,7 @@ func runPrimary() {
 		driver.WithReclaimInterval(reclaimInterval),
 		driver.WithReclaimTimeout(10*time.Second),
 		driver.WithWALMaxBytes(set.WALMaxBytes),
+		driver.WithTruncateOnReclaim(set.TruncateOnReclaim),
 	)
 	if err != nil {
 		fatal("open the driver: %v", err)

@@ -43,6 +43,20 @@ import (
 // follows it.
 var ErrSnapshotRequired = errors.New("driver: a new snapshot is required")
 
+// walBoundary is the number of frames the driver observed in a generation of
+// the write-ahead log.
+//
+// The frames of a generation start over when SQLite resets the log: a count of
+// one generation says nothing about the frames of another one. The boundary
+// names the generation it belongs to.
+type walBoundary struct {
+	// salt1 and salt2 identify the generation the count belongs to.
+	salt1 uint32
+	salt2 uint32
+	// frames is the number of frames the driver observed in the generation.
+	frames uint64
+}
+
 // config holds the values of the options of a driver.
 type config struct {
 	// DSN is the mattn DSN of the primary database.
@@ -276,7 +290,8 @@ type Driver struct {
 	mu            sync.Mutex
 	cursor        Position
 	cursorSet     bool
-	walBoundary   uint64
+	cursorSeq     uint32
+	walBoundary   walBoundary
 	startFrames   uint64
 	ack           Position
 	ackSet        bool
@@ -347,8 +362,12 @@ type Driver struct {
 	swallowedSeen uint64
 
 	// ckptMu guards the checkpoint manager.
-	ckptMu     sync.Mutex
-	ckptPaused bool
+	ckptMu sync.Mutex
+	// ckptPaused counts the callers that hold the checkpoint manager still.
+	// A copy of the database and an anchor of the chain run at the same
+	// time: a flag would give the pause back while the other one still
+	// copies the database file.
+	ckptPaused int
 	pin        *readPin
 
 	ctx       context.Context
@@ -549,7 +568,9 @@ func (d *Driver) CaptureAck(_ context.Context, pos Position) error {
 // again before the frames of the log are written back into the database file.
 //
 // A driver that captures already does nothing: the acknowledgement of the
-// capture is not given up.
+// capture is not given up. The anchor of the chain opens the capture another
+// way: it moves the cursor to its boundary and it gives the acknowledgement
+// up in every case.
 func (d *Driver) StartCapture() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -581,10 +602,85 @@ func (d *Driver) StopCapture() {
 	d.capturing = false
 	d.cursor = Position{}
 	d.cursorSet = false
-	d.walBoundary = 0
+	d.cursorSeq = 0
+	d.walBoundary = walBoundary{}
 	d.startFrames = 0
 	d.commitFrames = 0
 	d.clearAck()
+}
+
+// openCapture opens the capture and forgets the acknowledged position.
+//
+// The anchor of the chain opens the capture: the frames that were committed
+// after its boundary stay in the log until the capture took them. The
+// acknowledgement of the old boundary says nothing about the frames of the
+// new one.
+func (d *Driver) openCapture() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.openCaptureLocked()
+}
+
+// openCaptureLocked opens the capture and forgets the acknowledged position.
+//
+// The caller holds the lock of the driver.
+func (d *Driver) openCaptureLocked() {
+	// A consumer takes the increments of the log from the driver: the frames
+	// of the log are of use to it.
+	d.consumerSeen = true
+	d.capturing = true
+	d.clearAck()
+}
+
+// openCaptureAt moves the capture cursor to the given position, records the
+// boundary of the log and opens the capture.
+//
+// The three happen together: a capture round that runs in between them would
+// hand out the increments that the anchor holds.
+func (d *Driver) openCaptureAt(pos Position, seq uint32, frames uint64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.cursor = pos
+	d.cursorSet = true
+	d.cursorSeq = seq
+	d.walBoundary = walBoundary{salt1: pos.Salt1, salt2: pos.Salt2, frames: frames}
+	d.openCaptureLocked()
+}
+
+// captureState is the state of the capture cursor of the driver.
+//
+// The anchor moves the cursor to its boundary: the state is remembered so
+// that an anchor that did not come out can give it back.
+type captureState struct {
+	cursor    Position
+	cursorSet bool
+	cursorSeq uint32
+	boundary  walBoundary
+}
+
+// captureStateOf returns the state of the capture cursor.
+func (d *Driver) captureStateOf() captureState {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return captureState{
+		cursor:    d.cursor,
+		cursorSet: d.cursorSet,
+		cursorSeq: d.cursorSeq,
+		boundary:  d.walBoundary,
+	}
+}
+
+// restoreCaptureState gives the capture cursor back.
+//
+// The increments between the old cursor and the boundary of an anchor that
+// did not come out are captured again.
+func (d *Driver) restoreCaptureState(state captureState) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.cursor = state.cursor
+	d.cursorSet = state.cursorSet
+	d.cursorSeq = state.cursorSeq
+	d.walBoundary = state.boundary
 }
 
 // Capturing reports whether the driver hands out the increments of the log.
@@ -815,6 +911,7 @@ func (d *Driver) recover() error {
 		d.mu.Lock()
 		d.cursor = pos
 		d.cursorSet = true
+		d.cursorSeq = hdr.CheckpointSeq
 		// The position of the resume is the commit frame of the last
 		// transaction that was captured: the log holds at least that many
 		// committed frames.
@@ -838,6 +935,7 @@ func (d *Driver) recover() error {
 	d.mu.Lock()
 	d.cursor = Position{Salt1: hdr.Salt1, Salt2: hdr.Salt2, WALOffset: walOffset(0, d.pageSize)}
 	d.cursorSet = true
+	d.cursorSeq = hdr.CheckpointSeq
 	d.startFrames = frames
 	d.mu.Unlock()
 	return nil
@@ -953,7 +1051,6 @@ func (d *Driver) captureOnce(ctx context.Context) (Batch, bool, error) {
 	if err != nil {
 		return Batch{}, false, err
 	}
-	d.noteWALBoundary(after)
 	// The pragma reports a negative count when it could not read the state
 	// of the WAL. The generation check below covers that case.
 	if before >= 0 && after >= 0 {
@@ -979,6 +1076,9 @@ func (d *Driver) captureOnce(ctx context.Context) (Batch, bool, error) {
 		d.resetReader()
 		return Batch{}, true, nil
 	}
+	// The count belongs to the generation the reader worked with: the log on
+	// the disk still names it.
+	d.noteWALBoundary(after, hdr.Salt1, hdr.Salt2)
 
 	from := d.cursorPosition()
 	batch := d.batchOf(scan, from)
@@ -1059,7 +1159,8 @@ func (d *Driver) handleGenerationChange(hdr wal.Header) error {
 		// generation it sees is the one it captures from.
 		d.cursor = Position{Salt1: hdr.Salt1, Salt2: hdr.Salt2, WALOffset: walOffset(0, d.pageSize)}
 		d.cursorSet = true
-		d.walBoundary = 0
+		d.cursorSeq = hdr.CheckpointSeq
+		d.walBoundary = walBoundary{}
 		d.commitFrames = 0
 		d.clearAck()
 		return nil
@@ -1068,12 +1169,18 @@ func (d *Driver) handleGenerationChange(hdr wal.Header) error {
 	// business of the consumer: it holds the ones it has seen already.
 	// Only the frames that the driver had a chance to capture are lost
 	// when the log is reset.
-	reference := max(d.cursor.Frame, d.startFrames)
-	lost := uint64(0)
-	if d.walBoundary > reference {
-		lost = d.walBoundary - reference
-	}
+	cursor := d.cursor
+	reference := max(cursor.Frame, d.startFrames)
 	boundary := d.walBoundary
+	lost := uint64(0)
+	if boundary.salt1 == cursor.Salt1 && boundary.salt2 == cursor.Salt2 && boundary.frames > reference {
+		lost = boundary.frames - reference
+	}
+	// SQLite raises the checkpoint sequence number of the header by one at
+	// every reset of the log. A header that is more than one ahead of the
+	// generation of the cursor skipped a generation: the driver never saw
+	// its frames and they are lost.
+	skipped := hdr.CheckpointSeq > d.cursorSeq && hdr.CheckpointSeq-d.cursorSeq > 1
 	// The cursor moves to the new generation even when the frames are
 	// lost. The consumer needs a new baseline and the driver captures the
 	// frames of the new generation. A cursor that stays in the old
@@ -1081,14 +1188,44 @@ func (d *Driver) handleGenerationChange(hdr wal.Header) error {
 	// rebuilds its stream over and over.
 	d.cursor = Position{Salt1: hdr.Salt1, Salt2: hdr.Salt2, Frame: 0, WALOffset: walOffset(0, d.pageSize)}
 	d.cursorSet = true
-	d.walBoundary = 0
+	d.cursorSeq = hdr.CheckpointSeq
+	d.walBoundary = walBoundary{}
 	d.commitFrames = 0
 	d.startFrames = 0
 	d.clearAck()
-	if lost > 0 {
-		return fmt.Errorf("%w: the WAL was reset with %d of %d frames uncaptured", ErrSnapshotRequired, lost, boundary)
+	switch {
+	case skipped:
+		return skippedGenerationError(cursor, hdr)
+	case lost > 0:
+		return lostFramesError(cursor, boundary, hdr, lost)
 	}
 	return nil
+}
+
+// lostFramesError describes the frames of a generation of the log that are
+// gone.
+//
+// The error names the generations it compared: the one of the cursor, the one
+// of the boundary and the one of the header of the log.
+func lostFramesError(cursor Position, boundary walBoundary, hdr wal.Header, lost uint64) error {
+	return fmt.Errorf("%w: the WAL was reset from the generation %d/%d at frame %d to the generation %d/%d with %d of %d frames of the generation %d/%d uncaptured",
+		ErrSnapshotRequired,
+		cursor.Salt1, cursor.Salt2, cursor.Frame,
+		hdr.Salt1, hdr.Salt2,
+		lost, boundary.frames,
+		boundary.salt1, boundary.salt2)
+}
+
+// skippedGenerationError describes a generation of the log that the capture
+// never saw.
+//
+// The error names the generations it compared: the one of the cursor and the
+// one of the header of the log.
+func skippedGenerationError(cursor Position, hdr wal.Header) error {
+	return fmt.Errorf("%w: the WAL was reset from the generation %d/%d at frame %d to the generation %d/%d, a generation of the log was skipped",
+		ErrSnapshotRequired,
+		cursor.Salt1, cursor.Salt2, cursor.Frame,
+		hdr.Salt1, hdr.Salt2)
 }
 
 // clearAck forgets the acknowledged position.
@@ -1106,17 +1243,23 @@ func (d *Driver) clearAck() {
 
 // noteWALBoundary records the number of frames the WAL holds.
 //
-// The boundary of a generation is the last frame that was committed in it.
-// The driver needs it to find out whether a reset of the WAL lost frames
-// that it had not captured yet.
-func (d *Driver) noteWALBoundary(frames int) {
+// The count belongs to the generation of the header it was read with. The
+// boundary of a generation is the last frame that was committed in it. The
+// driver needs it to find out whether a reset of the WAL lost frames that it
+// had not captured yet.
+func (d *Driver) noteWALBoundary(frames int, salt1, salt2 uint32) {
 	if frames < 0 {
 		return
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if uint64(frames) > d.walBoundary {
-		d.walBoundary = uint64(frames)
+	if !d.cursorSet || salt1 != d.cursor.Salt1 || salt2 != d.cursor.Salt2 {
+		// The count belongs to another generation than the one the cursor
+		// is in: it says nothing about the frames of this one.
+		return
+	}
+	if uint64(frames) > d.walBoundary.frames {
+		d.walBoundary = walBoundary{salt1: salt1, salt2: salt2, frames: uint64(frames)}
 	}
 }
 
@@ -1133,14 +1276,38 @@ func (d *Driver) noteCommitFrame(frame uint64) {
 	}
 }
 
-// noteBoundary records the number of committed frames of the generation the
-// cursor is in.
+// noteBoundary records the number of frames the log holds.
 //
-// The frames of a generation start over when SQLite resets the log: the count
-// of another generation says nothing about the frames of the generation that
-// is reset. The header of the log on the disk names the generation the count
-// belongs to.
-func (d *Driver) noteBoundary(frames int) {
+// The count belongs to the generation of the log on the disk. The header is
+// read before and after the count: a count that was read while the log was
+// reset belongs to no generation at all.
+func (d *Driver) noteBoundary(ctx context.Context) int {
+	before, err := wal.ReadHeader(d.walPath)
+	if err != nil {
+		return -1
+	}
+	log, _, err := d.walFrames(ctx)
+	if err != nil || log < 0 {
+		return -1
+	}
+	after, err := wal.ReadHeader(d.walPath)
+	if err != nil {
+		return -1
+	}
+	if before.Salt1 != after.Salt1 || before.Salt2 != after.Salt2 {
+		// The log was reset while the count was read: the count belongs to
+		// no generation.
+		return log
+	}
+	d.noteWALBoundary(log, after.Salt1, after.Salt2)
+	return log
+}
+
+// noteReclaimBoundary records the number of frames the log holds.
+//
+// The reclaim holds the write lock: the generation of the log cannot change
+// while it reads the header and the count.
+func (d *Driver) noteReclaimBoundary(frames int) {
 	if frames < 0 {
 		return
 	}
@@ -1148,16 +1315,7 @@ func (d *Driver) noteBoundary(frames int) {
 	if err != nil {
 		return
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if hdr.Salt1 != d.cursor.Salt1 || hdr.Salt2 != d.cursor.Salt2 {
-		// The log on the disk is another generation than the one the cursor
-		// is in: the count belongs to that generation.
-		return
-	}
-	if uint64(frames) > d.walBoundary {
-		d.walBoundary = uint64(frames)
-	}
+	d.noteWALBoundary(frames, hdr.Salt1, hdr.Salt2)
 }
 
 // setWALBoundary records the number of frames the WAL holds.
@@ -1165,10 +1323,15 @@ func (d *Driver) noteBoundary(frames int) {
 // The boundary belongs to the generation of the log that is read now. A
 // generation that is left behind does not say anything about the frames of
 // the current one.
-func (d *Driver) setWALBoundary(frames uint64) {
+func (d *Driver) setWALBoundary(frames uint64, salt1, salt2 uint32) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.walBoundary = frames
+	if !d.cursorSet || salt1 != d.cursor.Salt1 || salt2 != d.cursor.Salt2 {
+		// The count belongs to another generation than the one the cursor
+		// is in: it says nothing about the frames of this one.
+		return
+	}
+	d.walBoundary = walBoundary{salt1: salt1, salt2: salt2, frames: frames}
 }
 
 // cursorPosition returns the position the cursor is at.
@@ -1184,6 +1347,19 @@ func (d *Driver) advanceCursorTo(pos Position) {
 	defer d.mu.Unlock()
 	d.cursor = pos
 	d.cursorSet = true
+}
+
+// setCursor moves the cursor to the given position of the generation with the
+// given checkpoint sequence number.
+//
+// The sequence number tells the driver whether a generation of the log was
+// skipped: SQLite raises it by one at every reset of the log.
+func (d *Driver) setCursor(pos Position, seq uint32) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.cursor = pos
+	d.cursorSet = true
+	d.cursorSeq = seq
 }
 
 // nextSeq returns the next number of the change counter.
@@ -1243,8 +1419,7 @@ func (d *Driver) tick() {
 	if err := d.checkInvariants(); err != nil {
 		d.recordError(err)
 	}
-	if log, _, err := d.walFrames(ctx); err == nil && log >= 0 {
-		d.noteBoundary(log)
+	if log := d.noteBoundary(ctx); log >= 0 {
 		if d.Capturing() && uint64(log) > d.cursorPosition().Frame {
 			d.notify(Notification{DBName: "main", Frames: log})
 		}

@@ -454,13 +454,16 @@ type resetCapture struct {
 	mu       sync.Mutex
 	suspends int
 	reset    bool
+	// every resets the stream on every suspension and not only on the
+	// first one.
+	every bool
 }
 
 // Suspend stops the capture and resets the stream the first time.
 func (c *resetCapture) Suspend(ctx context.Context) (func(), error) {
 	c.mu.Lock()
 	c.suspends++
-	reset := !c.reset
+	reset := !c.reset || c.every
 	c.reset = true
 	c.mu.Unlock()
 

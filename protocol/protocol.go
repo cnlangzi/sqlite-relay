@@ -73,6 +73,26 @@ func (m Mode) String() string {
 	return fmt.Sprintf("Mode(%d)", uint8(m))
 }
 
+// snapshotModeKey is the key of the mode of the peer in the context.
+type snapshotModeKey struct{}
+
+// WithSnapshotMode puts the mode of the peer into the context.
+//
+// The provider of the snapshots needs the mode of the peer: a peer that
+// consumes the stream takes the anchor of the chain, a peer that only wants a
+// copy of the primary database takes a copy.
+func WithSnapshotMode(ctx context.Context, mode Mode) context.Context {
+	return context.WithValue(ctx, snapshotModeKey{}, mode)
+}
+
+// SnapshotMode returns the mode of the peer the context belongs to.
+//
+// A context without a mode is the context of a peer that consumes the stream.
+func SnapshotMode(ctx context.Context) Mode {
+	mode, _ := ctx.Value(snapshotModeKey{}).(Mode)
+	return mode
+}
+
 // MaxSegmentsPerBatch is the number of segments one batch may hold.
 const MaxSegmentsPerBatch = 64
 

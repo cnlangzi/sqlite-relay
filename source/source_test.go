@@ -704,9 +704,14 @@ func TestTheRuntimeRepairsABrokenStream(t *testing.T) {
 	if !waitFor(t, func() bool { return p.Stats().Capturing }) {
 		t.Fatal("the runtime does not capture after the baseline")
 	}
-	// The peers do not need a new baseline any more.
-	if st := p.Stats(); st.SnapshotRequired || st.SnapshotReason != "" {
-		t.Errorf("the runtime still asks for a new baseline: %+v", st)
+	// The peers do not need a new baseline any more. The capture opens
+	// while the anchor is produced: the runtime forgets that the peers
+	// need a new baseline when the anchor is complete.
+	if !waitFor(t, func() bool {
+		st := p.Stats()
+		return !st.SnapshotRequired && st.SnapshotReason == ""
+	}) {
+		t.Errorf("the runtime still asks for a new baseline: %+v", p.Stats())
 	}
 	insert(t, d, "b")
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq >= 1 }) {

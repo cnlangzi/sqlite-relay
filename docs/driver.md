@@ -262,6 +262,18 @@ consumer holds the increments it has seen already. Only the frames of the
 generation that is reset count: the frames of the new generation start
 over and they are not lost.
 
+The driver counts the frames of a generation with the generation they belong
+to: a count of another generation says nothing about the frames of the
+generation that is reset. The capture round, the periodic scan, the forced
+reclaim and the anchor record a count only when the header they read names
+the generation of the capture cursor. The error of a loss names the
+generations it compared and the frame of the cursor and of the boundary.
+
+SQLite raises the checkpoint sequence number of the header by one at every
+reset of the log. A header that is more than one ahead of the generation of
+the cursor skipped a generation: the driver never saw its frames and they
+are lost. The driver reports the loss of a skipped generation as well.
+
 The driver reports the loss once and it continues in the new generation: it
 captures the frames of the new generation from its first frame. The consumer
 rebuilds its stream and takes a new baseline, the frames of the new generation
@@ -426,6 +438,46 @@ the snapshot and are not handed out again.
 The driver retries a snapshot when the database file moved while it was
 copied or when the result is not a valid database. A snapshot that does not
 come out after `SnapshotRetries` attempts is an error.
+
+### The anchor of the chain
+
+```go
+snap, err := d.Anchor(ctx, "/var/lib/relay/snapshots/app.db")
+if err != nil {
+    return err
+}
+```
+
+The anchor is the baseline of the chain: the capture continues after the
+boundary of the copy. The anchor is a snapshot that opens the capture of the
+driver.
+
+The capture opens in the same critical section that fixes the capture cursor:
+the frames that were committed after the boundary stay in the log until the
+capture took them. The checkpoint manager writes the log back only when the
+consumer acknowledged the frames, so the reset of the log cannot take the
+frames of the anchor away.
+
+The pause of the checkpoint manager covers the read of the log, the copy of
+the database file and the overlay of the frames. The integrity check reads the
+copy alone: it runs after the pause is released.
+
+### The copy of the database
+
+```go
+snap, err := d.Copy(ctx, "/var/lib/relay/snapshots/app.db")
+if err != nil {
+    return err
+}
+```
+
+The copy is the database as it is now. It does not move the capture cursor of
+the driver and it does not touch the boundary of the log: a peer that only
+wants a copy of the database does not consume the chain of the spool. The
+consistency of the copy is the one of a snapshot.
+
+The pause of the checkpoint manager is a counter: a copy and an anchor run at
+the same time and the pause is given back when the last of them is done.
 
 ### The quiesce
 

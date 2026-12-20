@@ -808,7 +808,7 @@ func (sess *sourceSession) sendSnapshot(ctx context.Context) error {
 		sess.sendError(CodeProtocol, "the source cannot produce a snapshot")
 		return errors.New("protocol: the source cannot produce a snapshot")
 	}
-	meta, r, err := provider.Snapshot(ctx)
+	meta, r, err := provider.Snapshot(WithSnapshotMode(ctx, sess.modeLocked()))
 	if err != nil {
 		sess.sendError(CodeProtocol, "the snapshot failed")
 		return fmt.Errorf("protocol: the snapshot failed: %w", err)
