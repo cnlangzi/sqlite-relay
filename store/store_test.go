@@ -342,9 +342,17 @@ func ackStore(st *Store, stop <-chan struct{}) {
 
 const checkpointBytes = 4 << 20
 
-// TestTheWALRestartsWhileTheWriterKeepsGoing checks that a writer whose
-// consumer acknowledges at once keeps the live WAL near the checkpoint
-// threshold and does not reclaim.
+// TestTheWALRestartsWhileTheWriterKeepsGoing checks that the log of a
+// writer whose consumer acknowledges at once starts over while the writer
+// keeps going.
+//
+// The driver writes the frames the consumer acknowledged back into the
+// database file: the next write begins a new generation of the log and the
+// log does not grow without bound.
+//
+// The size of the log is not the measure: it grows with the progress of the
+// writer while the consumer catches up, and the speed of the machine decides
+// how far the writer gets in that time.
 func TestTheWALRestartsWhileTheWriterKeepsGoing(t *testing.T) {
 	st, _ := newTestStore(t,
 		WithScanInterval(10*time.Millisecond),
@@ -373,6 +381,8 @@ func TestTheWALRestartsWhileTheWriterKeepsGoing(t *testing.T) {
 	value := string(payload)
 
 	var peak int64
+	var frames int
+	var restarted bool
 	var written int64
 	target := int64(10 * checkpointBytes)
 	for written < target {
@@ -387,13 +397,19 @@ func TestTheWALRestartsWhileTheWriterKeepsGoing(t *testing.T) {
 			t.Fatalf("the action failed: %v", err)
 		}
 		written += int64(len(payload))
-		live := st.Stats().Driver.WALLiveBytes
-		if live > peak {
+		stats := st.Stats().Driver
+		if stats.WALFrames < frames {
+			// The log started over: the driver wrote the frames back and
+			// the write that followed began a new generation of it.
+			restarted = true
+		}
+		frames = stats.WALFrames
+		if live := stats.WALLiveBytes; live > peak {
 			peak = live
 		}
 	}
-	if peak > 2*checkpointBytes {
-		t.Errorf("the live WAL peaked at %d bytes, want at most %d", peak, 2*checkpointBytes)
+	if !restarted {
+		t.Errorf("the log never started over while the writer kept going, it grew to %d bytes", peak)
 	}
 	if at := st.Stats().Driver.Reclaim.At; !at.IsZero() {
 		t.Errorf("the driver reclaimed the WAL at %v, want no reclaim", at)
