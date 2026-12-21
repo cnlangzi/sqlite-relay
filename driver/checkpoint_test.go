@@ -318,6 +318,47 @@ func TestTheWritePathCheckpointRunsAgainAfterTheReaderLeaves(t *testing.T) {
 	}
 }
 
+// TestTheWritePathCheckpointTriesAgainAfterTheWALRestarts checks that the
+// write path tries again in the generation that follows a restart of the WAL.
+//
+// The frames of the last try are gone with the generation they belonged to:
+// the try that follows the restart has no baseline.
+func TestTheWritePathCheckpointTriesAgainAfterTheWALRestarts(t *testing.T) {
+	d, db, _ := newTestDriver(t,
+		WithScanInterval(time.Hour),
+		WithReclaimBytes(1<<30),
+		WithReclaimInterval(time.Hour),
+	)
+	createTable(t, db)
+
+	// The log grows past the threshold. The consumer does not acknowledge
+	// it: the try waits for the acknowledgement and gives up.
+	fillWAL(t, d, db, defaultCheckpointBytes)
+	d.CheckpointAfterCommit(context.Background())
+	gone := d.Stats().WALFrames
+
+	// The frames go back into the database file and the next write starts
+	// a new generation of the log.
+	ackAll(t, d)
+	if _, err := d.Checkpoint(context.Background()); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	insert(t, db, "restart")
+	// The write path sees the log of the new generation: the baseline of
+	// the last try is gone with the generation it belonged to.
+	d.CheckpointAfterCommit(context.Background())
+
+	// The new generation grows past the size of the old one, by less than
+	// a checkpoint threshold.
+	growWALFrames(t, d, db, gone+10)
+	ackAll(t, d)
+	d.CheckpointAfterCommit(context.Background())
+	st := d.Stats()
+	if st.BackfillFrames < st.WALFrames {
+		t.Fatalf("the write-path checkpoint wrote back %d of %d frames", st.BackfillFrames, st.WALFrames)
+	}
+}
+
 // fillWAL writes rows until the live WAL of the driver grew by the given
 // size.
 func fillWAL(t *testing.T, d *Driver, db *sql.DB, size int64) {
@@ -329,6 +370,20 @@ func fillWAL(t *testing.T, d *Driver, db *sql.DB, size int64) {
 	value := string(payload)
 	from := d.Stats().WALLiveBytes
 	for d.Stats().WALLiveBytes < from+size {
+		insert(t, db, value)
+	}
+}
+
+// growWALFrames writes rows until the WAL of the driver holds at least the
+// given number of frames.
+func growWALFrames(t *testing.T, d *Driver, db *sql.DB, frames int) {
+	t.Helper()
+	payload := make([]byte, 8<<10)
+	for i := range payload {
+		payload[i] = 'x'
+	}
+	value := string(payload)
+	for d.Stats().WALFrames < frames {
 		insert(t, db, value)
 	}
 }

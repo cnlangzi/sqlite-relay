@@ -328,10 +328,8 @@ type Driver struct {
 	ckptAckMissed     bool
 	ckptAckMissAck    Position
 	ckptAckMissAckSet bool
-	// ckptAttempt holds the state of the WAL when the write-path checkpoint
-	// tried the last time.
-	ckptAttempt  ckptAttempt
-	commitFrames uint64
+	ckptAttempt       ckptAttempt
+	commitFrames      uint64
 	// capturing reports that the driver hands out the increments of the
 	// log to a consumer.
 	capturing bool
