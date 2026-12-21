@@ -594,9 +594,15 @@ func readRows(t *testing.T, path string) []string {
 		t.Fatalf("open %s: %v", path, err)
 	}
 	defer db.Close()
+	return queryRows(t, db)
+}
+
+// queryRows reads the rows of the table of a database.
+func queryRows(t *testing.T, db *sql.DB) []string {
+	t.Helper()
 	rows, err := db.Query("SELECT v FROM t ORDER BY id")
 	if err != nil {
-		t.Fatalf("query %s: %v", path, err)
+		t.Fatalf("query: %v", err)
 	}
 	defer rows.Close()
 	var out []string

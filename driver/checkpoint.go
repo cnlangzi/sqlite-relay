@@ -72,9 +72,6 @@ func (p *readPin) release() {
 func (d *Driver) runCheckpoint(ctx context.Context) (CheckpointStats, error) {
 	d.ckptMu.Lock()
 	defer d.ckptMu.Unlock()
-	if d.ckptPaused > 0 {
-		return d.checkpointStats(), nil
-	}
 
 	if !d.Capturing() {
 		d.releasePin()
@@ -131,10 +128,9 @@ func (d *Driver) runCheckpoint(ctx context.Context) (CheckpointStats, error) {
 // the writer, the reads of the business are not held back.
 //
 // The live frames of the WAL have to reach the checkpoint threshold. A
-// checkpoint manager that is paused skips the checkpoint. A reader that
-// holds a read mark makes the checkpoint partial: the driver does not
-// retry and does not hold the readers, the next commit that meets the
-// conditions tries again.
+// reader that holds a read mark makes the checkpoint partial: the driver
+// does not retry and does not hold the readers, the next commit that meets
+// the conditions tries again.
 func (d *Driver) CheckpointAfterCommit(ctx context.Context) {
 	if err := d.fatal(); err != nil {
 		return
@@ -163,9 +159,6 @@ func (d *Driver) CheckpointAfterCommit(ctx context.Context) {
 
 	d.ckptMu.Lock()
 	defer d.ckptMu.Unlock()
-	if d.ckptPaused > 0 {
-		return
-	}
 	// The pin holds a read mark: it would keep the checkpoint from writing
 	// back the frames the consumer just acknowledged.
 	d.releasePin()
@@ -427,9 +420,6 @@ func (d *Driver) reclaim(ctx context.Context, force bool) (reclaimResult, error)
 
 	d.ckptMu.Lock()
 	defer d.ckptMu.Unlock()
-	if d.ckptPaused > 0 {
-		return reclaimResult{Reason: "the checkpoint manager is paused"}, nil
-	}
 
 	// SQLite does not let a truncate run while the write lock is held. The
 	// business is held across the unlock and the shrink: a write that runs
@@ -551,8 +541,11 @@ func (d *Driver) Abandon(ctx context.Context) error {
 
 	d.ckptMu.Lock()
 	defer d.ckptMu.Unlock()
-	if d.ckptPaused > 0 {
-		return errors.New("driver: the checkpoint manager is paused")
+
+	// A snapshot holds a read mark of the log: the shrink of the log waits
+	// for it and the business would stand still while it waits.
+	if d.marks > 0 {
+		return errors.New("driver: a snapshot holds the write-ahead log")
 	}
 
 	start := time.Now()
@@ -761,9 +754,13 @@ func (d *Driver) truncate(ctx context.Context, acknowledged uint64, salt1, salt2
 // shrink shrinks the WAL file.
 //
 // The read pin has to be released before, because truncating waits for the
-// readers of the WAL.
+// readers of the WAL. The same holds for the read marks of the snapshots:
+// they hold the log and the business may not stand still while it waits.
 func (d *Driver) shrink(ctx context.Context) (bool, error) {
 	d.releasePin()
+	if d.marks > 0 {
+		return false, errors.New("driver: a snapshot holds the write-ahead log")
+	}
 
 	st, err := d.checkpoint(ctx, "TRUNCATE")
 	if err != nil {

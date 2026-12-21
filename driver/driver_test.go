@@ -65,6 +65,29 @@ func scanAll(t *testing.T, d *Driver) []Change {
 	}
 }
 
+// applyPages writes the pages of a change over the copy of a database and
+// cuts the file to the size of the database after the commit.
+//
+// A page that the database grew into and that is not in the change is taken
+// from the database file itself.
+func applyPages(path, source string, pages map[uint32][]byte, commitPages uint32, pageSize int) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("driver: open snapshot: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	for pgno, data := range pages {
+		if err := writePage(f, pgno, data, pageSize); err != nil {
+			return err
+		}
+	}
+	size := int64(commitPages) * int64(pageSize)
+	if err := fillMissing(f, source, size, pageSize); err != nil {
+		return err
+	}
+	return trim(f, commitPages, pageSize)
+}
+
 func TestScanReturnsCommittedTransactions(t *testing.T) {
 	d, db, _ := newTestDriver(t)
 	createTable(t, db)

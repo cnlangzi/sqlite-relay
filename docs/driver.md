@@ -450,6 +450,26 @@ The snapshot copies the database file and overlays the pages of the WAL that
 are not in the file yet. It does not stop the business writes and it does
 not wait for the WAL to be written back.
 
+The snapshot holds a read mark of its boundary: a read transaction on a
+connection of its own. SQLite writes the frames of the log back only up to
+the read mark of a reader, so the database file cannot hold a change that was
+committed after the boundary of the snapshot. The checkpoint manager keeps
+running while the snapshot copies the database file: the frames that are older
+than the boundary go back into the database file.
+
+The snapshot reads the frames of the log one at a time and lays the pages it
+needs over the copy: the memory it takes does not depend on the size of the
+log.
+
+Four snapshots run at the same time: every snapshot holds the read mark of
+its boundary on a connection of its own. A snapshot that waits for a
+connection waits for the duration of the snapshots that run before it, and
+the context of its caller ends that wait.
+
+The read mark of a snapshot belongs to the driver: a caller that gives up
+while the copy runs does not take the mark back. The copy stays the state of
+the database at its boundary.
+
 The snapshot is bound to a capture position. The increments that follow that
 position bring the database up to date without a gap and without a repeat.
 The consumer persists the position of the snapshot and hands it to the driver
@@ -459,9 +479,8 @@ A snapshot moves the capture cursor of the driver to the position of the
 snapshot. The transactions between the cursor and the snapshot are part of
 the snapshot and are not handed out again.
 
-The driver retries a snapshot when the database file moved while it was
-copied or when the result is not a valid database. A snapshot that does not
-come out after `SnapshotRetries` attempts is an error.
+The driver retries a snapshot when the result is not a valid database. A
+snapshot that does not come out after `SnapshotRetries` attempts is an error.
 
 ### The anchor of the chain
 
@@ -482,9 +501,10 @@ capture took them. The checkpoint manager writes the log back only when the
 consumer acknowledged the frames, so the reset of the log cannot take the
 frames of the anchor away.
 
-The pause of the checkpoint manager covers the read of the log, the copy of
-the database file and the overlay of the frames. The integrity check reads the
-copy alone: it runs after the pause is released.
+The anchor holds its read mark until the capture opens: the frames that were
+committed after the boundary are not written back into the database file
+before the capture took them. The integrity check reads the copy alone: it
+runs after the read mark is given back.
 
 ### The copy of the database
 
@@ -500,8 +520,8 @@ the driver and it does not touch the boundary of the log: a peer that only
 wants a copy of the database does not consume the chain of the spool. The
 consistency of the copy is the one of a snapshot.
 
-The pause of the checkpoint manager is a counter: a copy and an anchor run at
-the same time and the pause is given back when the last of them is done.
+The copy holds a read mark of its own: a copy and an anchor run at the same
+time and each of them holds its own mark.
 
 ### The quiesce
 

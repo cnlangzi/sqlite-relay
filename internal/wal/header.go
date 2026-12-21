@@ -99,3 +99,9 @@ func (h Header) wordOrder() wordOrder {
 func (h Header) FrameSize() int64 {
 	return int64(FrameHeaderSize) + int64(h.PageSize)
 }
+
+// frameOffset returns the offset of the page image of the frame with the
+// given index.
+func (h Header) frameOffset(index uint64) int64 {
+	return int64(HeaderSize) + int64(index-1)*h.FrameSize() + FrameHeaderSize
+}
