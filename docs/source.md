@@ -244,6 +244,11 @@ peer that consumes the stream takes a new baseline: the stream of the segments
 has no anchor until then. The peers come back on their own, they take a
 baseline and the increments that follow it reach them.
 
+A pause that could not break the stream holds: the peers stay refused and the
+runtime reports the failure. The stream of the segments is intact then and
+the peers that are on the line keep receiving it. The pause may be tried
+again.
+
 The pause does not survive a restart of the application. The runtime comes up
 without a baseline and the peers take one: the relay is running again.
 

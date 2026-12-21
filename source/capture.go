@@ -413,6 +413,16 @@ func (p *Peer) setTxTooLarge(size int64) {
 
 // breakStream ends the stream of the segments.
 //
+// The stream is broken once: the lock of the abandon keeps the capture and the
+// collection from breaking it at the same time.
+func (p *Peer) breakStream(ctx context.Context, cause error) error {
+	p.abandonMu.Lock()
+	defer p.abandonMu.Unlock()
+	return p.breakStreamLocked(ctx, cause)
+}
+
+// breakStreamLocked ends the stream of the segments.
+//
 // The stream of the segments is gone: the spool is reset, the epoch is raised
 // and the sequence numbers start over. The capture is closed: the stream has
 // no baseline and the increments that follow would be covered by the
@@ -420,7 +430,9 @@ func (p *Peer) setTxTooLarge(size int64) {
 //
 // The peers need a new baseline. They ask for it when they connect: the
 // baseline is produced then and the capture continues after its boundary.
-func (p *Peer) breakStream(ctx context.Context, cause error) error {
+//
+// The caller holds the lock of the abandon.
+func (p *Peer) breakStreamLocked(ctx context.Context, cause error) error {
 	if err := p.resetStream(ctx); err != nil {
 		return err
 	}
@@ -512,7 +524,7 @@ func (p *Peer) giveUpStream(ctx context.Context, cause error) error {
 
 	// The stream of the segments is gone: the spool is reset, the epoch is
 	// raised and the peers get a new baseline.
-	if err := p.breakStream(ctx, cause); err != nil {
+	if err := p.breakStreamLocked(ctx, cause); err != nil {
 		return err
 	}
 

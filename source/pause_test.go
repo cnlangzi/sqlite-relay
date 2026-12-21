@@ -2,6 +2,7 @@ package source
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -9,6 +10,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cnlangzi/sqlite-relay/protocol"
+	"github.com/cnlangzi/sqlite-relay/spool"
 )
 
 // pauseConfig returns the configuration of a runtime whose peers come back
@@ -331,6 +335,11 @@ func TestTheRuntimeHoldsThePauseWhenTheStreamDoesNotBreak(t *testing.T) {
 	if src.Stats().LastError == "" {
 		t.Error("the runtime does not report the failure of the reset")
 	}
+	// The stream of the segments is intact: the peers that are on the line
+	// keep receiving it and the capture keeps running.
+	if !src.Stats().Capturing {
+		t.Error("the runtime stopped the capture although the stream is intact")
+	}
 }
 
 // TestTheRuntimeRefusesThePauseWhenItIsClosed checks that a runtime that is
@@ -349,5 +358,90 @@ func TestTheRuntimeRefusesThePauseWhenItIsClosed(t *testing.T) {
 	}
 	if err := src.ResumePeers(context.Background()); err == nil {
 		t.Error("the runtime resumed the peers after it was closed")
+	}
+}
+
+// TestTheRuntimeKeepsTheReasonOfTheHookOnThisSide checks that the reason of
+// the refusal of the hook of the caller does not reach the peer.
+//
+// The peer is told that the source is not ready and nothing more: the reason
+// of the refusal stays in the statistics of the runtime.
+func TestTheRuntimeKeepsTheReasonOfTheHookOnThisSide(t *testing.T) {
+	dir := t.TempDir()
+	cfg := pauseConfig(t, dir)
+	cfg.Protocol.OnPeerConnected = func(ctx context.Context, peerID string, mode protocol.Mode) error {
+		return errors.New("the spool of /var/lib/relay/spool is not readable")
+	}
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+
+	src, addr := startPeerAt(t, cfg)
+	bp := startBackup(t, filepath.Join(dir, "backups"), cfg, addr)
+
+	if !waitFor(t, func() bool { return bp.Stats().LastError != "" }) {
+		t.Fatal("the peer did not see the refusal of the source")
+	}
+	if err := bp.Stats().LastError; strings.Contains(err, "/var/lib/relay/spool") {
+		t.Errorf("the peer saw the reason of the refusal: %q", err)
+	}
+	if !strings.Contains(bp.Stats().LastError, "not ready") {
+		t.Errorf("the peer saw %q, want the refusal of the source", bp.Stats().LastError)
+	}
+	// The operator sees the reason of the refusal.
+	if !strings.Contains(src.Stats().LastError, "/var/lib/relay/spool") {
+		t.Errorf("the runtime reports %q, want the reason of the refusal", src.Stats().LastError)
+	}
+}
+
+// TestThePauseDropsTheTransactionsThatDidNotFitIntoTheSpool checks that the
+// transactions that did not fit into the spool do not enter the stream that
+// the pause starts.
+//
+// The pending transactions belong to the stream that the pause breaks: they
+// are older than the baseline that the peers take and they may not be applied
+// over it.
+func TestThePauseDropsTheTransactionsThatDidNotFitIntoTheSpool(t *testing.T) {
+	dir := t.TempDir()
+	cfg := pauseConfig(t, dir)
+	// The capture round runs when the driver reports a commit: the pending
+	// transactions wait for the pause.
+	cfg.ScanInterval = time.Hour
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+
+	src, addr := startPeerAt(t, cfg)
+	// The peer takes the baseline: the capture starts.
+	startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: streamEpoch(src), limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool { return src.Stats().Capturing }) {
+		t.Fatal("the peer did not start the capture")
+	}
+
+	// The spool is full: the transactions that did not fit into it wait for
+	// the space to come back.
+	src.setPending([]spool.Tx{testTx(1, 32)}, spool.ErrSpoolFull)
+
+	if err := src.PausePeers(context.Background()); err != nil {
+		t.Fatalf("PausePeers: %v", err)
+	}
+	if src.hasPending() {
+		t.Error("the runtime holds the transactions that did not fit into the spool after the pause")
+	}
+	if err := src.ResumePeers(context.Background()); err != nil {
+		t.Fatalf("ResumePeers: %v", err)
+	}
+
+	// A peer takes a new baseline: the capture starts again and the
+	// transactions that follow the baseline enter the new stream.
+	startBaselinePeer(t, cfg, "peer-2", &peerSink{epoch: src.Stats().Spool.Epoch, limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool { return src.Stats().Capturing }) {
+		t.Fatal("the peer did not start the capture")
+	}
+	insert(t, d, "a")
+	if !waitFor(t, func() bool { return src.Stats().CapturedSeq > 0 }) {
+		t.Fatal("the runtime did not capture the transaction")
+	}
+	if got := src.Stats().CapturedSeq; got != 1 {
+		t.Errorf("the runtime captured %d transactions, want 1: the transactions that did not fit into the spool entered the new stream", got)
 	}
 }

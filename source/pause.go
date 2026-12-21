@@ -14,6 +14,13 @@ import (
 // status of the peer that the source is paused and not broken.
 var errPeersPaused = errors.New("source: the peers are paused by the operator")
 
+// errNotReady reports that the runtime does not serve a peer.
+//
+// The reason of the refusal of the hook of the caller stays on this side: the
+// peer is told that the source is not ready and the operator sees the reason
+// in the statistics of the runtime.
+var errNotReady = errors.New("source: the runtime is not ready")
+
 // PausePeers stops the relay to every peer.
 //
 // The runtime refuses the peers that connect, it produces no baseline and it
@@ -26,15 +33,29 @@ var errPeersPaused = errors.New("source: the peers are paused by the operator")
 // that are on the line get a resync and they come back for a new baseline when
 // the runtime is resumed.
 //
-// A pause that could not break the stream holds anyway: the peers are refused
-// and the error is reported. The runtime stays paused until it is resumed.
+// A pause that could not break the stream holds: the peers stay refused and
+// the error is reported. The stream of the segments is intact then and the
+// peers that are on the line keep receiving it. The runtime stays paused
+// until it is resumed.
 //
 // The pause does not survive a restart of the application: the runtime comes
 // up without a baseline and the peers take one.
 func (p *Peer) PausePeers(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("source: the pause was cancelled: %w", err)
+	}
 	if err := p.ctx.Err(); err != nil {
 		return fmt.Errorf("source: the runtime is closed: %w", err)
 	}
+	// The operations of the operator do not interleave: the resume waits for
+	// the pause that is in flight.
+	p.pauseOpMu.Lock()
+	defer p.pauseOpMu.Unlock()
+	// The lock of the abandon keeps the collection from giving the stream up
+	// while it is broken.
+	p.abandonMu.Lock()
+	defer p.abandonMu.Unlock()
+
 	// The flag comes first: the peers that connect while the runtime is
 	// paused are refused and no baseline is produced. The capture may not be
 	// opened again while the pause holds.
@@ -50,10 +71,13 @@ func (p *Peer) PausePeers(ctx context.Context) error {
 
 	// The stream of the segments is gone: the epoch is raised, the segments
 	// are gone and the capture is closed. The peers need a new baseline.
-	if err := p.breakStream(ctx, errPeersPaused); err != nil {
+	if err := p.breakStreamLocked(ctx, errPeersPaused); err != nil {
 		p.setError(err)
 		return err
 	}
+	// The transactions that did not fit into the spool belong to the stream
+	// that is gone: they may not enter the new one.
+	p.setPending(nil, nil)
 	return nil
 }
 
@@ -64,9 +88,16 @@ func (p *Peer) PausePeers(ctx context.Context) error {
 // has no anchor until then and the increments that follow the baseline are
 // the ones the peers need.
 func (p *Peer) ResumePeers(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("source: the resume was cancelled: %w", err)
+	}
 	if err := p.ctx.Err(); err != nil {
 		return fmt.Errorf("source: the runtime is closed: %w", err)
 	}
+	// The operations of the operator do not interleave: the resume waits for
+	// the pause that is in flight.
+	p.pauseOpMu.Lock()
+	defer p.pauseOpMu.Unlock()
 	p.setPaused(false)
 	return nil
 }
@@ -97,7 +128,14 @@ func (p *Peer) refuseWhenPaused(hook func(context.Context, string, protocol.Mode
 		if hook == nil {
 			return nil
 		}
-		return hook(ctx, peerID, mode)
+		if err := hook(ctx, peerID, mode); err != nil {
+			// The reason of the refusal of the hook stays on this side: the
+			// peer is told that the source is not ready and the operator sees
+			// the reason in the statistics of the runtime.
+			p.setError(err)
+			return errNotReady
+		}
+		return nil
 	}
 }
 
@@ -105,8 +143,8 @@ func (p *Peer) refuseWhenPaused(hook func(context.Context, string, protocol.Mode
 // baseline.
 //
 // The runtime may not capture while it is paused: the check, the opening of
-// the capture and the clearing of the flag happen under the lock of the pause.
-// The lock of the pause comes before the lock of the runtime.
+// the capture and the clearing of the flag happen under the lock of the
+// pause. The lock of the pause comes before the lock of the runtime.
 func (p *Peer) armCapture() error {
 	p.pauseMu.Lock()
 	defer p.pauseMu.Unlock()
