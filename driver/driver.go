@@ -104,6 +104,15 @@ const (
 	defaultReclaimTimeout  = 5 * time.Second
 	defaultSnapshotRetries = 3
 	defaultEventBuffer     = 64
+	// defaultCheckpointBytes is the size of the live WAL above which a
+	// commit of the writer asks the driver to write the acknowledged
+	// frames back. It is the same order of magnitude as the 1000 pages of
+	// the automatic checkpoint of SQLite.
+	defaultCheckpointBytes = 4 << 20
+	// defaultCheckpointWait is the time a write-path checkpoint waits for
+	// the consumer to acknowledge the frames of the commit. The capture
+	// delay of the driver is far below it.
+	defaultCheckpointWait = 5 * time.Millisecond
 )
 
 func (c config) withDefaults() config {
@@ -219,9 +228,8 @@ func WithTruncateOnReclaim(b bool) Option {
 
 // WithQuiescer sets the quiescer of the business connections.
 //
-// The reclaim of the driver stops the reads for the time of its checkpoint.
-// A nil quiescer leaves the reads alone: a reclaim cannot write the whole
-// log back while a reader holds it.
+// The abandon of the driver stops the reads for the time of its checkpoint.
+// A nil quiescer leaves the reads alone.
 func WithQuiescer(q Quiescer) Option {
 	return func(c *config) {
 		c.Quiescer = q
@@ -1193,6 +1201,10 @@ func (d *Driver) handleGenerationChange(hdr wal.Header) error {
 	d.commitFrames = 0
 	d.startFrames = 0
 	d.clearAck()
+	// The backfill and the checkpoint of the generation that is gone say
+	// nothing about the frames of the new one.
+	d.walBackfillFrames = 0
+	d.ckptStats = CheckpointStats{}
 	switch {
 	case skipped:
 		return skippedGenerationError(cursor, hdr)
@@ -1432,21 +1444,43 @@ func (d *Driver) tick() {
 
 // maybeReclaim gives the WAL space back when it grew too much.
 //
-// The reclaim waits for the capture position to be acknowledged. A driver
-// that does not capture does not reclaim: nobody acknowledges the capture and
-// the checkpoint writes the frames back on its own.
+// The reclaim looks at the live frames of the WAL, not at the size of the
+// file: the file keeps the high water mark of the log. The reclaim waits
+// for the capture position to be acknowledged. A driver that does not
+// capture does not reclaim: nobody acknowledges the capture and the
+// checkpoint writes the frames back on its own.
 func (d *Driver) maybeReclaim(ctx context.Context) {
 	if !d.Capturing() {
 		return
 	}
-	info, err := os.Stat(d.walPath)
-	if err != nil {
+	log, ckpt, err := d.walFrames(ctx)
+	if err != nil || log < 0 {
 		return
 	}
+	// The frames of the generation are already in the database file: the
+	// next write restarts the WAL. A reclaim would take the write lock
+	// for nothing, unless the caller asked to shrink the file.
+	if ckpt >= log {
+		if !d.cfg.TruncateOnReclaim {
+			return
+		}
+		info, err := os.Stat(d.walPath)
+		if err != nil || info.Size() == 0 {
+			return
+		}
+	}
+	size := int64(log) * int64(d.pageSize)
 	d.mu.Lock()
 	last := d.lastReclaim
+	done := d.reclaimStats.Done
+	attempted := !d.reclaimStats.At.IsZero()
 	d.mu.Unlock()
-	if info.Size() < d.cfg.ReclaimBytes && time.Since(last) < d.cfg.ReclaimInterval {
+	if size < d.cfg.ReclaimBytes && time.Since(last) < d.cfg.ReclaimInterval {
+		return
+	}
+	// A reader held the log: the next attempt waits for the reclaim
+	// interval, the writers are not blocked over and over again.
+	if attempted && !done && time.Since(last) < d.cfg.ReclaimInterval {
 		return
 	}
 	res, err := d.reclaim(ctx, false)

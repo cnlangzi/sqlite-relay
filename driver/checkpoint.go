@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/cnlangzi/sqlite-relay/internal/wal"
 )
 
 // readPin keeps a read transaction open on a dedicated connection.
@@ -80,14 +82,17 @@ func (d *Driver) runCheckpoint(ctx context.Context) (CheckpointStats, error) {
 		return st, err
 	}
 
-	if d.pin == nil {
+	if d.pin == nil || d.pin.mark == 0 {
+		// A pin taken on an empty log does not hold a read mark of the
+		// frames that arrive afterwards.
+		d.releasePin()
 		pin, err := d.acquirePin(ctx)
 		if err != nil {
 			return d.checkpointStats(), err
 		}
 		d.pin = pin
 	}
-	if d.ackFrames() < d.pin.mark {
+	if d.pin.mark == 0 || d.ackFrames() < d.pin.mark {
 		// The consumer has not acknowledged the frames the pin holds back
 		// yet. Writing them back would take the WAL ahead of the consumer.
 		return d.checkpointStats(), nil
@@ -104,6 +109,54 @@ func (d *Driver) runCheckpoint(ctx context.Context) (CheckpointStats, error) {
 	d.releasePin()
 	d.setCheckpointStats(st)
 	return st, nil
+}
+
+// CheckpointAfterCommit writes the acknowledged frames of the WAL back
+// after a commit of the writer.
+//
+// The writer is idle: no new frame arrives while the checkpoint runs. The
+// driver waits until the consumer has acknowledged the frames of the WAL,
+// at most a few milliseconds, and skips the checkpoint when the
+// acknowledgement does not come. The wait runs on the writer, the reads of
+// the business are not held back.
+//
+// The live frames of the WAL have to reach the checkpoint threshold. A
+// checkpoint manager that is paused skips the checkpoint. A reader that
+// holds a read mark makes the checkpoint partial: the driver does not
+// retry and does not hold the readers, the next commit that meets the
+// conditions tries again.
+func (d *Driver) CheckpointAfterCommit(ctx context.Context) {
+	if err := d.fatal(); err != nil {
+		return
+	}
+	size, err := d.walBytes(ctx)
+	if err != nil || size < defaultCheckpointBytes {
+		return
+	}
+
+	if d.Capturing() {
+		log, err := d.walFrameCount(ctx)
+		if err != nil {
+			return
+		}
+		if err := d.waitForAck(ctx, uint64(log), time.Now().Add(defaultCheckpointWait), 200*time.Microsecond); err != nil {
+			return
+		}
+	}
+
+	d.ckptMu.Lock()
+	defer d.ckptMu.Unlock()
+	if d.ckptPaused > 0 {
+		return
+	}
+	// The pin holds a read mark: it would keep the checkpoint from writing
+	// back the frames the consumer just acknowledged.
+	d.releasePin()
+	st, err := d.checkpoint(ctx, "PASSIVE")
+	d.setCheckpointStats(st)
+	if err != nil {
+		d.recordError(err)
+	}
 }
 
 // checkpoint runs a checkpoint of the given mode on the control connection.
@@ -303,18 +356,16 @@ type reclaimResult struct {
 //  1. Wait until the consumer has acknowledged every frame of the WAL. This
 //     happens without the write lock, so the business writers are not held
 //     back while the consumer catches up.
-//  2. Hold the business. A reader holds a read mark on the log, and a
-//     checkpoint cannot write the frames of a reader back into the database
-//     file.
-//  3. Take the write lock, which freezes the frame count and blocks the
-//     business writers.
-//  4. Wait until the consumer has acknowledged the frames of the frozen
+//  2. Take the write lock, which freezes the frame count and blocks the
+//     business writers. The readers keep running: a reader that holds a
+//     read mark keeps the checkpoint from writing the whole log back.
+//  3. Wait until the consumer has acknowledged the frames of the frozen
 //     WAL.
-//  5. Write the whole WAL back into the database file.
-//  6. Give the write lock back.
+//  4. Write the whole WAL back into the database file.
+//  5. Give the write lock back.
 //
 // SQLite resets the WAL on the next write, which reuses the space of the
-// WAL file. The wait in step 4 is bounded by the busy timeout of the
+// WAL file. The wait in step 3 is bounded by the busy timeout of the
 // connections: a business writer has to wait for the write lock, and it may
 // not fail because of the reclaim.
 //
@@ -322,14 +373,13 @@ type reclaimResult struct {
 // catch up, the reclaim is given up and the WAL keeps growing until it does.
 //
 // A forced reclaim does not wait for the acknowledgement of the consumer: it
-// skips the waits of step 1 and step 4. The frames that the consumer did
+// skips the waits of step 1 and step 3. The frames that the consumer did
 // not acknowledge are lost and the consumer needs a new baseline. A driver
 // writes them back when no consumer holds them: the frames of the log are of
 // use to a consumer that takes them from the driver.
 //
-// The business is held for the time of the reclaim. The wait for the readers
-// that are in flight is bounded by the stall budget: a reclaim that cannot
-// hold the business in time gives up and gives the hold back.
+// A reader that holds the log makes the checkpoint busy: the reclaim
+// returns Done=false and the next attempt waits for the reclaim interval.
 func (d *Driver) reclaim(ctx context.Context, force bool) (reclaimResult, error) {
 	start := time.Now()
 
@@ -360,14 +410,6 @@ func (d *Driver) reclaim(ctx context.Context, force bool) (reclaimResult, error)
 	if d.ckptPaused > 0 {
 		return reclaimResult{Reason: "the checkpoint manager is paused"}, nil
 	}
-
-	// The readers hold a read mark on the log: they have to be gone before
-	// the checkpoint writes the log back.
-	release, err := d.holdBusiness(ctx)
-	if err != nil {
-		return reclaimResult{Reason: "the business could not be held in time", Stall: time.Since(start)}, nil
-	}
-	defer release()
 
 	if _, err := d.sealConn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return reclaimResult{Reason: "the write lock could not be taken"}, fmt.Errorf("driver: seal: %w", err)
@@ -422,8 +464,8 @@ func (d *Driver) reclaim(ctx context.Context, force bool) (reclaimResult, error)
 	}
 	sealed = false
 
-	res := reclaimResult{Done: !st.Busy, Stall: time.Since(start), Frames: st.Checkpointed}
-	if st.Busy {
+	res := reclaimResult{Done: !st.Busy && st.Checkpointed >= st.LogFrames, Stall: time.Since(start), Frames: st.Checkpointed}
+	if !res.Done {
 		res.Reason = "the checkpoint could not write the whole WAL back"
 	}
 
@@ -650,14 +692,25 @@ func (d *Driver) shrink(ctx context.Context) (bool, error) {
 // the current WAL generation.
 //
 // An acknowledgement of an older generation says nothing about the frames of
-// the current one, so it counts as nothing.
+// the current one, so it counts as nothing. The generation of the log on
+// disk is the measure: SQLite restarts the WAL on a write, and the capture
+// cursor sees that restart only on the next scan.
 func (d *Driver) ackFrames() uint64 {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if !d.ack.sameGeneration(d.cursor) {
+	ack := d.ack
+	ackSet := d.ackSet
+	d.mu.Unlock()
+	if !ackSet {
 		return 0
 	}
-	return d.ack.Frame
+	hdr, err := wal.ReadHeader(d.walPath)
+	if err != nil {
+		return 0
+	}
+	if ack.Salt1 != hdr.Salt1 || ack.Salt2 != hdr.Salt2 {
+		return 0
+	}
+	return ack.Frame
 }
 
 // unackedFrames returns the number of frames the log holds that the consumer

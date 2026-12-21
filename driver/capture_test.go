@@ -287,6 +287,9 @@ func TestTheDriverReportsTheLogThatItCannotReclaim(t *testing.T) {
 		t.Fatalf("query: %v", err)
 	}
 	defer rows.Close()
+	if !rows.Next() {
+		t.Fatal("the query returned no row")
+	}
 
 	for range 20 {
 		insert(t, db, "a")

@@ -16,7 +16,7 @@ import (
 // The quiescer counts the transactions and the rows that are in flight: a
 // quiesce waits for them to drain.
 //
-// The reclaim of the driver holds the business for the time of its checkpoint.
+// The abandon of the driver holds the business for the time of its checkpoint.
 // The hold belongs to the driver: a business that is quiesced keeps its gate
 // closed when the hold is given back.
 type Quiescer = conn.Quiescer

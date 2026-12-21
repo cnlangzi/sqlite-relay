@@ -139,6 +139,45 @@ func TestCheckpointStaysBehindTheAck(t *testing.T) {
 	t.Fatal("the acknowledged frames were never written back")
 }
 
+// TestCheckpointStaysBehindTheAckAfterTheWALRestarts checks that a restart
+// of the WAL does not let a checkpoint write back frames of the new
+// generation before the consumer acknowledges them.
+//
+// The capture cursor sees the restart on the next scan. Until then the
+// acknowledgement of the generation that is gone still names a high frame.
+func TestCheckpointStaysBehindTheAckAfterTheWALRestarts(t *testing.T) {
+	d, db, _ := newTestDriver(t,
+		WithScanInterval(time.Hour),
+		WithReclaimBytes(1<<30),
+		WithReclaimInterval(time.Hour),
+	)
+	createTable(t, db)
+	insert(t, db, "a")
+	ackAll(t, d)
+	if _, err := d.Checkpoint(context.Background()); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	insert(t, db, "restart")
+	if d.Stats().WALFrames == 0 {
+		t.Fatal("the WAL did not restart")
+	}
+	for range 5 {
+		if _, err := d.Checkpoint(context.Background()); err != nil {
+			t.Fatalf("Checkpoint: %v", err)
+		}
+	}
+	st := d.Stats()
+	if st.BackfillFrames > 0 {
+		t.Fatalf("the checkpoint wrote back %d frames of the new generation before the consumer acknowledged them", st.BackfillFrames)
+	}
+
+	d.CheckpointAfterCommit(context.Background())
+	if got := d.Stats().BackfillFrames; got > 0 {
+		t.Fatalf("the write-path checkpoint wrote back %d frames of the new generation before the consumer acknowledged them", got)
+	}
+}
+
 // TestReclaimKeepsTheWALBounded checks that the WAL space is given back to
 // SQLite while the consumer keeps up.
 func TestReclaimKeepsTheWALBounded(t *testing.T) {
@@ -558,12 +597,9 @@ func (q *countingQuiescer) counts() (int, int) {
 	return q.holds, q.released
 }
 
-// TestTheReclaimStopsTheReads checks that the reclaim holds the reads of
-// the business back while it writes the log back.
-//
-// A reader holds a read mark on the log: a checkpoint that runs while a
-// reader is there cannot write the whole log back.
-func TestTheReclaimStopsTheReads(t *testing.T) {
+// TestTheReclaimDoesNotStopTheReads checks that the reclaim leaves the
+// reads of the business alone while it writes the log back.
+func TestTheReclaimDoesNotStopTheReads(t *testing.T) {
 	gate := &countingQuiescer{Quiescer: conn.NewGate()}
 	d, db, _ := newTestDriver(t,
 		WithQuiescer(gate),
@@ -580,12 +616,9 @@ func TestTheReclaimStopsTheReads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reclaim: %v", err)
 	}
-	holds, released := gate.counts()
-	if holds == 0 {
-		t.Fatal("the reclaim did not hold the business")
-	}
-	if released != holds {
-		t.Errorf("the reclaim gave the hold back %d times, want %d", released, holds)
+	holds, _ := gate.counts()
+	if holds != 0 {
+		t.Errorf("the reclaim held the business %d times, want none", holds)
 	}
 	if !res.Done {
 		t.Errorf("the reclaim did not write the log back: %+v", res)
@@ -658,31 +691,30 @@ func TestTheQuiesceDoesNotWaitForTheReadPin(t *testing.T) {
 	}
 }
 
-// TestTheReclaimGivesTheHoldBackWhenItGivesUp checks that a reclaim that
-// cannot hold the business in time does not leave the gate closed.
-//
-// A reader that holds its rows open longer than the stall budget blocks the
-// hold: the reclaim gives up and the business continues.
-func TestTheReclaimGivesTheHoldBackWhenItGivesUp(t *testing.T) {
+// TestTheReclaimGivesUpWhenAReaderHoldsTheLog checks that a reclaim that
+// cannot write the whole log back because a reader holds it does not close
+// the gate.
+func TestTheReclaimGivesUpWhenAReaderHoldsTheLog(t *testing.T) {
 	gate := &countingQuiescer{Quiescer: conn.NewGate()}
 	d, db, _ := newTestDriver(t,
 		WithQuiescer(gate),
 		WithScanInterval(time.Hour),
 		WithReclaimBytes(32<<10),
 		WithReclaimInterval(time.Hour),
-		// The stall budget is half of the busy timeout.
 		WithBusyTimeout(200*time.Millisecond),
 	)
 	createTable(t, db)
-	insert(t, db, "a")
-	ackAll(t, d)
 
-	// A reader that holds its rows open: the hold cannot drain.
 	rows, err := db.Query("SELECT count(*) FROM t")
 	if err != nil {
 		t.Fatalf("query: %v", err)
 	}
 	defer rows.Close()
+	if !rows.Next() {
+		t.Fatal("the query returned no row")
+	}
+	insert(t, db, "a")
+	ackAll(t, d)
 
 	res, err := d.reclaim(context.Background(), false)
 	if err != nil {
@@ -693,6 +725,10 @@ func TestTheReclaimGivesTheHoldBackWhenItGivesUp(t *testing.T) {
 	}
 	if gate.Quiesced() {
 		t.Error("the reclaim left the gate closed")
+	}
+	holds, _ := gate.counts()
+	if holds != 0 {
+		t.Errorf("the reclaim held the business %d times, want none", holds)
 	}
 }
 
@@ -708,27 +744,29 @@ func TestTheReclaimThatGaveUpIsNotTheErrorOfTheDriver(t *testing.T) {
 		WithScanInterval(time.Hour),
 		// The reclaim runs on every round: the test drives it.
 		WithReclaimBytes(1),
-		// The stall budget is half of the busy timeout.
+		WithReclaimInterval(time.Millisecond),
 		WithBusyTimeout(200*time.Millisecond),
 	)
 	createTable(t, db)
-	insert(t, db, "a")
-	ackAll(t, d)
 
-	// A reader that holds its rows open: the hold cannot drain.
 	rows, err := db.Query("SELECT count(*) FROM t")
 	if err != nil {
 		t.Fatalf("query: %v", err)
 	}
 	defer rows.Close()
+	if !rows.Next() {
+		t.Fatal("the query returned no row")
+	}
+	insert(t, db, "a")
+	ackAll(t, d)
 
 	d.maybeReclaim(context.Background())
 	st := d.Stats()
 	if st.Reclaim.Done {
 		t.Errorf("the reclaim wrote the log back while a reader held it: %+v", st.Reclaim)
 	}
-	if !strings.Contains(st.Reclaim.Reason, "the business could not be held in time") {
-		t.Errorf("the reclaim does not explain that the business was busy: %+v", st.Reclaim)
+	if !strings.Contains(st.Reclaim.Reason, "the checkpoint could not write the whole WAL back") {
+		t.Errorf("the reclaim does not explain that a reader holds the log: %+v", st.Reclaim)
 	}
 	if st.LastError != "" {
 		t.Errorf("the driver holds the error %q of a reclaim that gave up", st.LastError)
@@ -737,6 +775,7 @@ func TestTheReclaimThatGaveUpIsNotTheErrorOfTheDriver(t *testing.T) {
 	// The reader is gone: the reclaim writes the log back and the driver is
 	// still not in trouble.
 	rows.Close()
+	time.Sleep(2 * time.Millisecond)
 	d.maybeReclaim(context.Background())
 	st = d.Stats()
 	if !st.Reclaim.Done {
@@ -744,5 +783,135 @@ func TestTheReclaimThatGaveUpIsNotTheErrorOfTheDriver(t *testing.T) {
 	}
 	if st.LastError != "" {
 		t.Errorf("the driver holds the error %q after a reclaim that worked", st.LastError)
+	}
+}
+
+// TestTheReclaimIgnoresTheHighWaterOfTheWALFile checks that a WAL file that
+// stayed large after the live frames dropped does not trigger a reclaim on
+// every tick.
+func TestTheReclaimIgnoresTheHighWaterOfTheWALFile(t *testing.T) {
+	d, db, path := newTestDriver(t,
+		WithScanInterval(20*time.Millisecond),
+		WithReclaimBytes(32<<10),
+		WithReclaimInterval(time.Hour),
+		WithReclaimTimeout(5*time.Second),
+	)
+	createTable(t, db)
+
+	payload := make([]byte, 4096)
+	for i := range payload {
+		payload[i] = 'x'
+	}
+	for range 40 {
+		if _, err := db.Exec("INSERT INTO t(v) VALUES(?)", string(payload)); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+	ackAll(t, d)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		info, err := os.Stat(path + "-wal")
+		if err == nil && info.Size() > 32<<10 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	info, err := os.Stat(path + "-wal")
+	if err != nil {
+		t.Fatalf("stat the WAL: %v", err)
+	}
+	if info.Size() <= 32<<10 {
+		t.Fatalf("the WAL file holds %d bytes, want more than the reclaim threshold", info.Size())
+	}
+
+	// A write after the frames were acknowledged lets SQLite restart the
+	// WAL: the file keeps its high water mark, the live frames drop.
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		ackAll(t, d)
+		if _, err := d.Checkpoint(context.Background()); err != nil {
+			t.Fatalf("Checkpoint: %v", err)
+		}
+		insert(t, db, "restart")
+		ackAll(t, d)
+		st := d.Stats()
+		info, err = os.Stat(path + "-wal")
+		if err != nil {
+			t.Fatalf("stat the WAL: %v", err)
+		}
+		if info.Size() > 32<<10 && st.WALLiveBytes < 32<<10 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	st := d.Stats()
+	info, err = os.Stat(path + "-wal")
+	if err != nil {
+		t.Fatalf("stat the WAL: %v", err)
+	}
+	if info.Size() <= 32<<10 {
+		t.Fatalf("the WAL file holds %d bytes, want more than the reclaim threshold", info.Size())
+	}
+	if st.WALLiveBytes >= 32<<10 {
+		t.Fatalf("the live WAL holds %d bytes, want less than the reclaim threshold", st.WALLiveBytes)
+	}
+
+	at := d.Stats().Reclaim.At
+	time.Sleep(20 * 20 * time.Millisecond)
+	if got := d.Stats().Reclaim.At; !got.Equal(at) {
+		t.Errorf("the reclaim ran while the live WAL was small: %v then %v", at, got)
+	}
+}
+
+// TestAReadRunsWhileTheReclaimWritesTheLogBack checks that a new read does
+// not wait for the gate while a reclaim runs and another reader holds the
+// log.
+func TestAReadRunsWhileTheReclaimWritesTheLogBack(t *testing.T) {
+	gate := conn.NewGate()
+	d, db, _ := newTestDriver(t,
+		WithQuiescer(gate),
+		WithScanInterval(time.Hour),
+		WithReclaimBytes(1),
+		WithReclaimInterval(time.Hour),
+		WithBusyTimeout(2*time.Second),
+	)
+	createTable(t, db)
+
+	held, err := db.Query("SELECT count(*) FROM t")
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	defer held.Close()
+	if !held.Next() {
+		t.Fatal("the query returned no row")
+	}
+	insert(t, db, "a")
+	ackAll(t, d)
+
+	done := make(chan reclaimResult, 1)
+	go func() {
+		res, err := d.reclaim(context.Background(), false)
+		if err != nil {
+			t.Errorf("reclaim: %v", err)
+		}
+		done <- res
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	rows, err := db.QueryContext(ctx, "SELECT count(*) FROM t")
+	if err != nil {
+		t.Fatalf("the read waited for the reclaim: %v", err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("close the rows: %v", err)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the reclaim did not return")
 	}
 }
