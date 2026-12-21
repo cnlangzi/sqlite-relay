@@ -361,7 +361,7 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 	}
 	p.prod = prod
 
-	src, err := protocol.NewSourceWithSnapshot(cfg.Protocol, protocol.NewSpoolSource(sp), &snapshotProvider{inner: prod, p: p})
+	src, err := protocol.NewSourceWithSnapshot(cfg.Protocol, protocol.NewSpoolSource(sp), &snapshotProvider{p: p})
 	if err != nil {
 		_ = sp.Close()
 		return nil, err
@@ -768,52 +768,6 @@ func (p *Peer) resumeCapture(ch chan struct{}) {
 	}
 	close(ch)
 	p.resumed = nil
-}
-
-// connectedModes returns the modes of the peers that are on the line.
-//
-// A peer that is on the line has finished its handshake: its mode is known.
-// A peer whose mode is not known consumes the stream: the mode of a peer that
-// is not known is the mode of the protocol.
-func (p *Peer) connectedModes() []protocol.Mode {
-	modes := map[string]protocol.Mode{}
-	for _, ack := range p.proto.PeerAcks() {
-		modes[ack.ID] = ack.Mode
-	}
-	out := make([]protocol.Mode, 0, len(modes))
-	for _, id := range p.proto.ConnectedPeers() {
-		out = append(out, modes[id])
-	}
-	return out
-}
-
-// consumesStream reports whether a peer that consumes the stream is on the line.
-//
-// A full peer does not consume the stream: it takes a copy of the primary
-// database and it comes back for the next one. A peer that went away does
-// not consume the stream either: the stream belongs to the peers that are on
-// the line.
-func (p *Peer) consumesStream() bool {
-	for _, mode := range p.connectedModes() {
-		if mode != protocol.ModeFull {
-			return true
-		}
-	}
-	return false
-}
-
-// fullPeerConnected reports whether a peer that only wants a copy of the
-// primary database is on the line.
-//
-// A full peer wants the database as it is now: the baseline of the stream is
-// not a copy of it.
-func (p *Peer) fullPeerConnected() bool {
-	for _, mode := range p.connectedModes() {
-		if mode == protocol.ModeFull {
-			return true
-		}
-	}
-	return false
 }
 
 // clearSnapshotRequired forgets that the peers need a new baseline.

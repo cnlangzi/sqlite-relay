@@ -14,22 +14,35 @@
 //
 // An action runs inside the transaction of its batch. The transaction
 // belongs to the writer: the statements that take it over are refused, and
-// an action that ends the transaction voids the whole batch. It must read
-// through the transaction it is given, a read on another connection sees the
-// state before the batch. It must not keep the transaction, the writer
-// commits it when the action is done.
+// the action that tried it fails. It must read through the transaction it
+// is given, a read on another connection sees the state before the batch.
+// It must not keep the transaction, the writer commits it when the action
+// is done.
 //
-// The batch of an action is one transaction: an action that fails rolls the
-// whole batch back, and no write of the batch lands in the database. The
-// caller can hand the actions of the batch to the writer again, the
-// database holds none of them. An action that did not run at all reports
+// Each action of a batch runs behind a SAVEPOINT. An action that fails or
+// panics rolls back to its savepoint: only that action gets its error, the
+// other actions of the batch continue and the writes that succeeded land
+// when the batch commits. An action that did not run at all reports
 // ErrNotExecuted: it never ran and it had no effect outside the database.
 //
-// The writer takes the actions of a batch in one go: while it runs a batch,
-// it takes no new action, the callers wait for the commit. The memory of the
-// writer holds one batch. An action of the batch must not hand an action to
-// the writer that runs it: the writer takes no new action while it runs a
-// batch, so the action would wait for a commit that waits for the action.
+// Some errors roll the whole transaction back, not only the current
+// statement: sqlite3_interrupt when the context of an action is cancelled,
+// INSERT/UPDATE OR ROLLBACK, RAISE(ROLLBACK) in a trigger, and errors such
+// as SQLITE_FULL, SQLITE_IOERR and SQLITE_NOMEM. When the connection is back
+// in autocommit after an action, the writes of the batch are gone: the
+// actions that ran get ErrBatchFailed, the ones that did not run get
+// ErrNotExecuted. A commit that fails is the same: every action of the
+// batch gets ErrBatchFailed.
+//
+// The writer takes the actions of the next batch while it runs the current
+// one. The queue holds maxBatchSize actions; a caller waits when it is full.
+// The linger of the writer is zero: an idle writer starts a batch as soon as
+// the first action arrives, and the actions that arrive while a batch runs
+// form the next one. WithMaxLinger adds an extra wait after the first
+// action of a batch.
+//
+// An action of the batch must not hand an action to the writer that runs
+// it: the action would wait for a commit that waits for the action.
 //
 // Every write of the process belongs on the writer. A write that goes
 // directly to the pool fights the batch for the write lock of SQLite.
@@ -78,6 +91,9 @@ var errBatchTimeout = errors.New("batch: the batch took too long")
 // The writer owns the transaction: an action that ends it voids the batch.
 var errTxEnded = errors.New("batch: the action must not end the transaction of its batch")
 
+// savepoint is the name of the savepoint of an action.
+const savepoint = "batch_action"
+
 // config holds the values of the options of a writer.
 type config struct {
 	// maxBatchSize is the number of actions a batch holds at most. It is the
@@ -93,12 +109,14 @@ type config struct {
 	maxTxDuration time.Duration
 	// latencyObservers watch the latencies of the actions that ran.
 	latencyObservers []func(time.Duration)
+	// afterCommit runs on the goroutine of the writer after a batch
+	// committed and before the next batch begins.
+	afterCommit func(context.Context)
 }
 
 // The defaults of the configuration.
 const (
 	defaultMaxBatchSize  = 128
-	defaultMaxLinger     = 500 * time.Millisecond
 	defaultMaxTxDuration = 500 * time.Millisecond
 )
 
@@ -106,9 +124,6 @@ const (
 func (c config) withDefaults() config {
 	if c.maxBatchSize <= 0 {
 		c.maxBatchSize = defaultMaxBatchSize
-	}
-	if c.maxLinger <= 0 {
-		c.maxLinger = defaultMaxLinger
 	}
 	if c.maxTxDuration <= 0 {
 		c.maxTxDuration = defaultMaxTxDuration
@@ -130,6 +145,9 @@ func WithMaxBatchSize(n int) Option {
 
 // WithMaxLinger sets the time the writer waits for more actions after the
 // first one of a batch arrived.
+//
+// The default is zero: the writer starts a batch as soon as the first
+// action arrives.
 func WithMaxLinger(d time.Duration) Option {
 	return func(c *config) {
 		c.maxLinger = d
@@ -164,6 +182,29 @@ func WithMaxTxDuration(d time.Duration) Option {
 func WithLatencyObserver(f func(time.Duration)) Option {
 	return func(c *config) {
 		c.latencyObservers = append(c.latencyObservers, f)
+	}
+}
+
+// WithAfterCommit sets the callback the writer runs after a batch committed.
+//
+// The callback runs on the goroutine of the writer, after the commit of a
+// batch and before the next batch begins. It must not panic. A batch that
+// did not commit does not call it.
+//
+// Several callbacks may be added: every one of them is called, in the order
+// they were set.
+func WithAfterCommit(f func(context.Context)) Option {
+	return func(c *config) {
+		if f == nil {
+			return
+		}
+		prev := c.afterCommit
+		c.afterCommit = func(ctx context.Context) {
+			if prev != nil {
+				prev(ctx)
+			}
+			f(ctx)
+		}
 	}
 }
 
@@ -287,7 +328,6 @@ type Writer struct {
 
 	mu        sync.Mutex
 	queue     []*pending
-	accepting bool
 	closing   bool
 	draining  bool
 	changed   chan struct{}
@@ -326,7 +366,9 @@ type pending struct {
 // the write pool of the caller.
 //
 // The options that the caller does not set keep their default. A value that
-// is not greater than zero is a value that was not set.
+// is not greater than zero is a value that was not set, except the linger:
+// a linger of zero is the default and starts a batch as soon as the first
+// action arrives.
 func New(db *sql.DB, opts ...Option) (*Writer, error) {
 	if db == nil {
 		return nil, errors.New("batch: the database is nil")
@@ -338,12 +380,11 @@ func New(db *sql.DB, opts ...Option) (*Writer, error) {
 	cfg = cfg.withDefaults()
 	ctx, cancel := context.WithCancel(context.Background())
 	w := &Writer{
-		db:        db,
-		cfg:       cfg,
-		accepting: true,
-		changed:   make(chan struct{}),
-		ctx:       ctx,
-		cancel:    cancel,
+		db:      db,
+		cfg:     cfg,
+		changed: make(chan struct{}),
+		ctx:     ctx,
+		cancel:  cancel,
 	}
 	w.wg.Add(1)
 	go w.run()
@@ -357,9 +398,9 @@ func New(db *sql.DB, opts ...Option) (*Writer, error) {
 // action when the context is done before the action runs.
 //
 // The writer runs the actions of a batch one after the other in one
-// transaction. While it runs a batch, it takes no new action: the callers
-// wait for the commit of the batch. An action of the batch must not call
-// Exec: it would wait for a commit that waits for the action.
+// transaction. While it runs a batch, it takes the actions of the next one
+// into the queue. An action of the batch must not call Exec: it would wait
+// for a commit that waits for the action.
 func (w *Writer) Exec(ctx context.Context, action func(*Tx) error) (*Ticket, error) {
 	if action == nil {
 		return nil, errors.New("batch: the action is nil")
@@ -385,7 +426,11 @@ func (w *Writer) Exec(ctx context.Context, action func(*Tx) error) (*Ticket, err
 
 	for {
 		w.mu.Lock()
-		if w.accepting && len(w.queue) < w.cfg.maxBatchSize {
+		if w.closing {
+			w.mu.Unlock()
+			return nil, ErrClosed
+		}
+		if len(w.queue) < w.cfg.maxBatchSize {
 			w.queue = append(w.queue, p)
 			w.notifyLocked()
 			w.mu.Unlock()
@@ -394,8 +439,7 @@ func (w *Writer) Exec(ctx context.Context, action func(*Tx) error) (*Ticket, err
 		ch := w.changed
 		w.mu.Unlock()
 
-		// The writer runs a batch or the queue is full: the caller waits
-		// for room until it gives up.
+		// The queue is full: the caller waits for room until it gives up.
 		select {
 		case <-ch:
 		case <-ctx.Done():
@@ -476,26 +520,25 @@ func (w *Writer) nextBatch() ([]*pending, bool) {
 	if !w.waitFirst() {
 		return nil, false
 	}
-	// The batch is complete when it holds maxBatchSize actions or when the
-	// linger is over.
-	deadline := time.Now().Add(w.cfg.maxLinger)
-	for {
-		w.mu.Lock()
-		full := len(w.queue) >= w.cfg.maxBatchSize
-		draining := w.draining
-		ch := w.changed
-		w.mu.Unlock()
-		if full || draining || !time.Now().Before(deadline) {
-			break
+	if w.cfg.maxLinger > 0 {
+		// The batch is complete when it holds maxBatchSize actions or when
+		// the linger is over.
+		deadline := time.Now().Add(w.cfg.maxLinger)
+		for {
+			w.mu.Lock()
+			full := len(w.queue) >= w.cfg.maxBatchSize
+			draining := w.draining
+			ch := w.changed
+			w.mu.Unlock()
+			if full || draining || !time.Now().Before(deadline) {
+				break
+			}
+			w.waitChange(ch, deadline)
 		}
-		w.waitChange(ch, deadline)
 	}
 	w.mu.Lock()
 	batch := w.queue
 	w.queue = nil
-	// The gate is closed while the batch runs: the callers wait for the
-	// commit, the writer holds no action of the next batch.
-	w.accepting = false
 	w.notifyLocked()
 	w.mu.Unlock()
 	return batch, true
@@ -541,15 +584,23 @@ func (w *Writer) waitChange(ch <-chan struct{}, deadline time.Time) {
 
 // dispatch runs the actions of a batch in one transaction.
 //
-// The batch is one transaction: an action that fails rolls the whole batch
-// back, so that no write of the batch lands in the database.
+// Each action runs behind a SAVEPOINT. An action that fails rolls back to
+// its savepoint and the rest of the batch continues. An error that rolls
+// the whole transaction back takes every write of the batch with it.
 func (w *Writer) dispatch(batch []*pending) {
-	// The gate opens after the commit: the callers wait for the whole
-	// batch.
-	defer w.openGate()
 	w.batches.Add(1)
 
-	tx, err := w.db.BeginTx(w.ctx, nil)
+	conn, err := w.db.Conn(w.ctx)
+	if err != nil {
+		for _, op := range batch {
+			op.err = &actionError{err: err}
+		}
+		w.settle(batch)
+		return
+	}
+	defer func() { _ = conn.Close() }()
+
+	tx, err := conn.BeginTx(w.ctx, nil)
 	if err != nil {
 		// The batch never ran: every action of it is not executed.
 		for _, op := range batch {
@@ -564,6 +615,7 @@ func (w *Writer) dispatch(batch []*pending) {
 	// failed is the place of the action that failed in the batch, -1 when
 	// the failure is not the fault of an action.
 	failed := -1
+	rolledBack := false
 	for i, op := range batch {
 		if err := op.ctx.Err(); err != nil {
 			// The caller gave up before the action ran: the action is
@@ -578,36 +630,89 @@ func (w *Writer) dispatch(batch []*pending) {
 			}
 			break
 		}
+		if _, err := tx.ExecContext(w.ctx, "SAVEPOINT "+savepoint); err != nil {
+			failure = err
+			failed = i
+			rolledBack = true
+			op.started = true
+			w.ops.Add(1)
+			op.err = err
+			break
+		}
 		op.started = true
 		w.ops.Add(1)
 		btx := &Tx{tx: tx, ctx: op.ctx}
-		if err := call(op.action, btx); err != nil {
-			// The action failed: the whole batch goes down with it.
+		err := call(op.action, btx)
+		if err == nil && btx.ended {
+			err = errTxEnded
+		}
+		if err != nil {
+			op.err = err
+			if auto, aerr := connAutoCommit(conn); aerr != nil || auto {
+				// The error rolled the whole transaction back.
+				failure = err
+				failed = i
+				rolledBack = true
+				break
+			}
+			if _, rerr := tx.ExecContext(w.ctx, "ROLLBACK TO "+savepoint); rerr != nil {
+				failure = rerr
+				failed = i
+				rolledBack = true
+				break
+			}
+			if _, rerr := tx.ExecContext(w.ctx, "RELEASE "+savepoint); rerr != nil {
+				failure = rerr
+				failed = i
+				rolledBack = true
+				break
+			}
+			continue
+		}
+		if _, err := tx.ExecContext(w.ctx, "RELEASE "+savepoint); err != nil {
+			op.err = err
 			failure = err
 			failed = i
-			break
-		}
-		if btx.ended {
-			// The action tried to take over the transaction: the batch is
-			// void.
-			failure = errTxEnded
-			failed = i
+			rolledBack = true
 			break
 		}
 	}
 
-	if failure == nil {
+	if !rolledBack && failure == nil {
 		if err := tx.Commit(); err != nil {
 			failure = err
+			failed = -1
+			rolledBack = true
 		}
 	} else {
 		_ = tx.Rollback()
 	}
+	if !rolledBack && failure == nil && w.cfg.afterCommit != nil {
+		w.cfg.afterCommit(w.ctx)
+	}
 	w.reportLatencies(batch)
-	if failure != nil {
+	if rolledBack {
 		w.settleFailure(batch, failure, failed)
 	}
 	w.settle(batch)
+}
+
+// connAutoCommit reports whether the connection of the batch is back in
+// autocommit.
+func connAutoCommit(conn *sql.Conn) (bool, error) {
+	var auto bool
+	err := conn.Raw(func(dc any) error {
+		c, ok := dc.(interface{ AutoCommit() bool })
+		if !ok {
+			return fmt.Errorf("batch: the connection does not report autocommit")
+		}
+		auto = c.AutoCommit()
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return auto, nil
 }
 
 // reportLatencies tells the observers how long the actions of a batch took.
@@ -648,21 +753,15 @@ func (w *Writer) settleFailure(batch []*pending, failure error, failed int) {
 		case !op.started:
 			op.err = &actionError{err: batchErr}
 		case i == failed:
-			op.err = failure
+			if op.err == nil {
+				op.err = failure
+			}
 		default:
-			op.err = batchErr
+			if op.err == nil {
+				op.err = batchErr
+			}
 		}
 	}
-}
-
-// openGate takes the actions of the callers again.
-//
-// The gate is closed while the writer runs a batch.
-func (w *Writer) openGate() {
-	w.mu.Lock()
-	w.accepting = true
-	w.notifyLocked()
-	w.mu.Unlock()
 }
 
 // settle hands the result of the actions of a batch to their tickets.
@@ -682,7 +781,7 @@ func (w *Writer) settle(batch []*pending) {
 // call runs the action of a batch.
 //
 // A panic of the action is caught and turned into an error, so that the
-// batch goes down with it instead of the writer.
+// action fails instead of the writer.
 func call(action func(*Tx) error, tx *Tx) (err error) {
 	defer func() {
 		if r := recover(); r != nil {

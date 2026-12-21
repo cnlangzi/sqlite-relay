@@ -163,18 +163,41 @@ watches.
 The capture starts when a peer that consumes the stream takes its baseline:
 
 1. The capture is suspended and the round that is running ends.
-2. The driver takes the snapshot of the primary database. It moves the capture
-   cursor of the driver to the boundary of the snapshot.
-3. The stream is drained to the boundary of the snapshot: the transactions that
+2. The driver takes the anchor of the chain. It moves the capture cursor of
+   the driver to the boundary of the anchor and it opens the capture.
+3. The stream is drained to the boundary of the anchor: the transactions that
    were committed after the stream ended enter it.
 4. The capture continues after the boundary.
 5. The runtime reports that the peers do not need a new baseline any more.
+
+The anchor opens the capture of the driver before the pause of the checkpoint
+manager is released: the frames that were committed after the boundary stay
+in the log until the capture took them and the chain of the peers is not
+broken. The checksum of the manifest and the integrity check of the anchor
+read the file of the anchor alone: they run outside of the pause.
 
 The epoch of the stream is raised when the stream is reset. A peer that holds
 the baseline of the old stream gets a resync and takes a new one.
 
 The stream holds one baseline: the peers that ask for one share the file of
 it. The file is removed when the last peer that reads it is done.
+
+### The two lanes of the producer
+
+The producer of the snapshots has two lanes. The anchor lane produces the
+baseline of the chain and the copy lane produces a copy of the primary
+database for a peer of the full mode.
+
+The mode of the peer travels in the context of the request: a peer that
+consumes the stream takes the anchor, a peer that only wants a copy of the
+database takes the copy. The copy lane does not wait for the anchor lane, it
+does not suspend the capture, it does not drain the chain and it does not
+move the capture cursor of the driver. Only the anchor lane opens the capture
+and forgets that the peers need a new baseline.
+
+The peers that ask for an anchor while one is produced join it: the anchor is
+written once and the peers share the file of it. Two peers that ask for a copy
+at the same time share the file of the copy.
 
 `Stats` reports whether the runtime captures.
 
@@ -211,10 +234,11 @@ runtime.
 
 ### The capture that stands still
 
-The producer of the snapshots suspends the capture while it takes a snapshot:
-the snapshot and the drain that follows it have to see the same transactions.
-`Suspend` waits for the round that is running to end and it keeps the
-capture from starting a new one until the returned function is called.
+The producer of the snapshots suspends the capture while it takes the anchor
+of the chain: the anchor and the drain that follows it have to see the same
+transactions. `Suspend` waits for the round that is running to end and it
+keeps the capture from starting a new one until the returned function is
+called. The copy lane does not suspend the capture.
 
 ## The pause of the peers
 
@@ -240,9 +264,9 @@ session ends with a resync. They connect again and they are refused while the
 runtime is paused. The runtime does not kick them: it does not have to.
 
 `ResumePeers` lets the peers connect again. The capture stays closed until a
-peer that consumes the stream takes a new baseline: the stream of the segments
-has no anchor until then. The peers come back on their own, they take a
-baseline and the increments that follow it reach them.
+peer that consumes the stream takes the anchor of the chain: the anchor opens
+the capture and the increments that follow it reach the peers. The peers come
+back on their own, they take the anchor and they receive the stream again.
 
 A pause that could not break the stream holds: the peers stay refused and the
 runtime reports the failure. The stream of the segments is intact then and

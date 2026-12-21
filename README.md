@@ -187,6 +187,9 @@ if err := ticket.Await(ctx); err != nil {
 rows, err := st.Query(ctx, "SELECT name, balance FROM accounts WHERE name = ?", name)
 ```
 
+The writer starts a batch as soon as the first action arrives. An action
+that fails does not roll back the other actions of its batch.
+
 The store holds the state of the primary database in memory and hands it
 out: `st.Stats()` returns a snapshot of the throughput of the business, of
 the latencies of the business, of the slow statements and of the capture of

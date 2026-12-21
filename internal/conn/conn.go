@@ -72,6 +72,52 @@ func (c *Conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, e
 	return &Stmt{stmt: stmt, conn: c, query: query}, nil
 }
 
+// QueryContext implements driver.QueryerContext.
+//
+// The gate is taken once: database/sql does not prepare a statement of its
+// own when the connection answers the query itself.
+func (c *Conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	counted, err := c.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	start := c.start()
+	rows, err := c.conn.QueryContext(ctx, query, args)
+	if err != nil {
+		if counted {
+			c.release()
+		}
+		c.report(start, KindQuery, query, err)
+		return nil, err
+	}
+	return c.rows(rows, counted, start, query), nil
+}
+
+// ExecContext implements driver.ExecerContext.
+//
+// The gate is taken once: database/sql does not prepare a statement of its
+// own when the connection answers the statement itself.
+func (c *Conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	counted, err := c.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if counted {
+		defer c.release()
+	}
+	start := c.start()
+	res, err := c.conn.ExecContext(ctx, query, args)
+	c.report(start, KindExec, query, err)
+	return res, err
+}
+
+// AutoCommit reports whether the connection is outside of a transaction.
+func (c *Conn) AutoCommit() bool {
+	c.useMu.RLock()
+	defer c.useMu.RUnlock()
+	return c.conn.AutoCommit()
+}
+
 // Close implements driver.Conn.
 func (c *Conn) Close() error {
 	c.useMu.Lock()

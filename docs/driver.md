@@ -94,12 +94,25 @@ batch. The action runs in the transaction of its batch: it reads through the
 transaction it is given, and it must not end the transaction. `Await` waits
 for the commit of the batch.
 
+The writer starts a batch as soon as the first action arrives. While a batch
+runs, the actions that arrive form the next batch. An action that fails
+rolls back to its savepoint: the other actions of the batch continue. An
+error that rolls the whole transaction back takes every write of the batch
+with it.
+
+After a commit, the driver writes the acknowledged frames of the WAL back
+when the live log has reached 4 MiB. The writer waits a few milliseconds
+for the acknowledgement of the consumer and skips the checkpoint when it
+does not come. After a wait that timed out, later commits skip the wait
+until the acknowledgement moves. The tick of the driver still checkpoints
+when the writer is idle.
+
 The read pool holds no transaction and writes nothing. A statement that
 changes the database fails with the error of SQLite.
 
 The rows of a query hold a read mark on the log until they are closed. A
-quiesce and the reclaim of the driver wait for them, so the caller closes the
-rows as soon as it has them.
+quiesce waits for them, so the caller closes the rows as soon as it has
+them.
 
 The store opens the driver and hands it out: `st.Driver()` is the driver of
 the primary database, the consumer of the relay takes it.
@@ -262,6 +275,18 @@ consumer holds the increments it has seen already. Only the frames of the
 generation that is reset count: the frames of the new generation start
 over and they are not lost.
 
+The driver counts the frames of a generation with the generation they belong
+to: a count of another generation says nothing about the frames of the
+generation that is reset. The capture round, the periodic scan, the forced
+reclaim and the anchor record a count only when the header they read names
+the generation of the capture cursor. The error of a loss names the
+generations it compared and the frame of the cursor and of the boundary.
+
+SQLite raises the checkpoint sequence number of the header by one at every
+reset of the log. A header that is more than one ahead of the generation of
+the cursor skipped a generation: the driver never saw its frames and they
+are lost. The driver reports the loss of a skipped generation as well.
+
 The driver reports the loss once and it continues in the new generation: it
 captures the frames of the new generation from its first frame. The consumer
 rebuilds its stream and takes a new baseline, the frames of the new generation
@@ -296,12 +321,22 @@ the WAL when the whole log has been written back. The driver holds the
 frames back until the consumer has acknowledged them, so the WAL grows while
 the consumer is behind.
 
-The driver gives the space back when the WAL is bigger than `ReclaimBytes`
-or when `ReclaimInterval` has passed. It waits for the consumer to
-acknowledge the frames of the WAL, takes the write lock and writes the whole
-log back. The write lock stops the business writers for the time the
-checkpoint takes. The stall stays below the busy timeout of the connections,
-so a business write waits instead of failing.
+The driver writes the acknowledged frames back after a commit of the
+writer when the live WAL has reached 4 MiB. The writer is idle at that
+moment, so SQLite can restart the WAL on the next write. The pin and the
+tick of the driver remain the fallback when nobody writes.
+
+The driver gives the space back when the live frames of the WAL are bigger
+than `ReclaimBytes` or when `ReclaimInterval` has passed. The size of the
+WAL file is not the measure: the file keeps the high water mark of the
+log. The reclaim waits for the consumer to acknowledge the frames of the
+WAL, takes the write lock and writes the whole log back. The write lock
+stops the business writers for the time the checkpoint takes. The readers
+keep running. A reader that holds a read mark keeps the checkpoint from
+writing the whole log back: the reclaim gives up and the next attempt
+runs on the next round. A consumer that did not acknowledge the frames in
+time waits for the reclaim interval. The stall stays below the busy
+timeout of the connections, so a business write waits instead of failing.
 
 `Stats` reports the stall and the outcome of the last reclaim. A reclaim that
 gave up is not a failure of the driver: the business was busy, the log is
@@ -309,10 +344,12 @@ given back on the next round and the reason of the attempt is reported in
 `Stats.Reclaim`.
 
 `TruncateOnReclaim` lets the reclaim shrink the WAL file. SQLite does not
-let a truncate run while the write lock is held, so a transaction that is
-committed between the write lock being given back and the truncate is
-written back without being acknowledged. The driver reads the frame count of
-the WAL right before the truncate and gives up when the WAL holds more than
+let a truncate run while the write lock is held, so the write lock is given
+back before the file is shrunk. The statements of the business wait for
+that shrink: a write that runs in between restarts the WAL, and a truncate
+of the new generation drops frames the consumer has not captured. The
+driver reads the salts and the frame count of the WAL right before the
+truncate and gives up when the generation moved or the WAL holds more than
 the acknowledged frames. The feature is off by default.
 
 The consumer may also give the log up itself:
@@ -333,12 +370,11 @@ file and the space of the log is reused. The capture continues in the new
 generation of the log when the log was shrunk, and in the generation the log
 is in when it was not.
 
-The business is held for the time of the checkpoint, the same way the reclaim
-holds it, and the wait for the readers that are in flight is bounded by the
-same stall budget. The stall of the backfill is proportional to the size of
-the log: a log that grew past a limit is a big log and the business waits
-while it is written back. The result of the attempt is reported in
-`Stats.Reclaim`.
+The business is held for the time of the checkpoint, and the wait for the
+readers that are in flight is bounded by the stall budget. The stall of the
+backfill is proportional to the size of the log: a log that grew past a
+limit is a big log and the business waits while it is written back. The
+result of the attempt is reported in `Stats.Reclaim`.
 
 ### The capture of the driver
 
@@ -394,8 +430,8 @@ increments: the frames that cannot be trusted may not keep the database from
 taking them back.
 
 When a reader holds the log, SQLite does not let the driver write the frames
-back. The driver does not take the write lock over and over again: it waits
-for the reclaim interval and it reports the situation in `Stats.LastError`.
+back. The reclaim gives up, the next attempt runs on the next round and the
+driver reports the situation in `Stats.LastError`.
 
 ### Snapshots
 
@@ -427,6 +463,46 @@ The driver retries a snapshot when the database file moved while it was
 copied or when the result is not a valid database. A snapshot that does not
 come out after `SnapshotRetries` attempts is an error.
 
+### The anchor of the chain
+
+```go
+snap, err := d.Anchor(ctx, "/var/lib/relay/snapshots/app.db")
+if err != nil {
+    return err
+}
+```
+
+The anchor is the baseline of the chain: the capture continues after the
+boundary of the copy. The anchor is a snapshot that opens the capture of the
+driver.
+
+The capture opens in the same critical section that fixes the capture cursor:
+the frames that were committed after the boundary stay in the log until the
+capture took them. The checkpoint manager writes the log back only when the
+consumer acknowledged the frames, so the reset of the log cannot take the
+frames of the anchor away.
+
+The pause of the checkpoint manager covers the read of the log, the copy of
+the database file and the overlay of the frames. The integrity check reads the
+copy alone: it runs after the pause is released.
+
+### The copy of the database
+
+```go
+snap, err := d.Copy(ctx, "/var/lib/relay/snapshots/app.db")
+if err != nil {
+    return err
+}
+```
+
+The copy is the database as it is now. It does not move the capture cursor of
+the driver and it does not touch the boundary of the log: a peer that only
+wants a copy of the database does not consume the chain of the spool. The
+consistency of the copy is the one of a snapshot.
+
+The pause of the checkpoint manager is a counter: a copy and an anchor run at
+the same time and the pause is given back when the last of them is done.
+
 ### The quiesce
 
 ```go
@@ -453,10 +529,11 @@ When the context is done before the work in flight drained, the call returns
 the error of the context and the gate stays closed: the caller has to resume
 it.
 
-The reclaim of the driver holds the business for the time of its checkpoint: a
+The abandon of the driver holds the business for the time of its checkpoint: a
 reader holds a read mark on the log and a checkpoint cannot write the log
 back while a reader is there. The hold belongs to the driver: a business that
-is quiesced keeps its gate closed when the reclaim gives the hold back.
+is quiesced keeps its gate closed when the abandon gives the hold back. The
+reclaim of the driver does not hold the readers.
 
 The snapshot path does not need the quiesce.
 
@@ -496,11 +573,11 @@ state of the driver and not the history of every failure it ran into: a
 failure of the business that is over does not go there. It is empty while the
 driver has no such failure.
 
-A reclaim that gave up is a failure of the business that is over. The driver
-tried to hold the business and could not do it in time, the log is given back
-on the next round and the outcome of the attempt is reported in
-`Stats.Reclaim` with `Done`, `Reason`, `Stall` and `At`. A reclaim that works
-does not clear `LastError`.
+A reclaim that gave up is a failure of the business that is over. A reader
+held the log, or the consumer did not acknowledge the frames in time. The
+log is given back on the next round and the outcome of the attempt is
+reported in `Stats.Reclaim` with `Done`, `Reason`, `Stall` and `At`. A
+reclaim that works does not clear `LastError`.
 
 ## Not supported
 
@@ -534,8 +611,8 @@ given back when the reader is gone.
 
 The read pool of the store is such a connection: it opens the database read
 only, it holds no WAL hook and it is not part of the patrol of the driver.
-The reclaim of the driver stops the reads of the store for the time of its
-checkpoint, so that it can write the whole log back.
+A reader that holds the log keeps the reclaim from writing the whole log
+back until the reader is gone.
 
 ### Another process on the same database file
 
@@ -653,14 +730,14 @@ closed.
 
 The capture throughput of 9502 transactions per second and the WAL growth of
 4140 bytes per transaction give the size of the WAL between two
-checkpoints: the WAL grows by 35 MB per second, so the default threshold of
-64 MiB is reached after about two seconds.
+checkpoints: the WAL grows by 35 MB per second, so the write-path
+checkpoint threshold of 4 MiB is reached after about a tenth of a second.
 
 The thresholds of the driver follow from these numbers:
 
 | Setting | Default | Why |
 |---|---|---|
 | `ScanInterval` | 1s | the capture delay of 66 us is far below the interval, the scan is not the bottleneck |
-| `ReclaimBytes` | 64 MiB | at 35 MB per second the WAL is written back after about two seconds |
+| `ReclaimBytes` | 64 MiB | the live WAL is given back when the write-path checkpoint cannot restart it |
 | `ReclaimInterval` | 5m | the lower bound for the space that is given back |
 | `ReclaimTimeout` | 5s | the time the consumer has to acknowledge the frames that are held back |

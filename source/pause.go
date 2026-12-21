@@ -139,19 +139,23 @@ func (p *Peer) refuseWhenPaused(hook func(context.Context, string, protocol.Mode
 	}
 }
 
-// armCapture opens the capture and forgets that the peers need a new
-// baseline.
+// afterAnchor settles the capture after the anchor of the chain.
 //
-// The runtime may not capture while it is paused: the check, the opening of
-// the capture and the clearing of the flag happen under the lock of the
-// pause. The lock of the pause comes before the lock of the runtime.
-func (p *Peer) armCapture() error {
+// The anchor opens the capture of the driver: the runtime may not capture
+// while it is paused. The check, the closing of the capture and the clearing
+// of the flag happen under the lock of the pause. The lock of the pause comes
+// before the lock of the runtime.
+func (p *Peer) afterAnchor() error {
 	p.pauseMu.Lock()
 	defer p.pauseMu.Unlock()
 	if p.paused {
+		// The anchor opened the capture: the runtime closes it again and the
+		// peers ask for a new anchor when the runtime is resumed.
+		p.drv.StopCapture()
 		return errPeersPaused
 	}
-	p.drv.StartCapture()
+	// The anchor is the baseline of the chain: the peers do not need a new
+	// one.
 	p.clearSnapshotRequired()
 	return nil
 }

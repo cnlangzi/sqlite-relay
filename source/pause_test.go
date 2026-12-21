@@ -125,7 +125,7 @@ func TestTheRuntimeProducesNoBaselineWhileItIsPaused(t *testing.T) {
 		t.Fatalf("PausePeers: %v", err)
 	}
 
-	provider := &snapshotProvider{inner: src.prod, p: src}
+	provider := &snapshotProvider{p: src}
 	if _, _, err := provider.Snapshot(context.Background()); err == nil {
 		t.Fatal("the runtime produced a baseline while it is paused")
 	}
