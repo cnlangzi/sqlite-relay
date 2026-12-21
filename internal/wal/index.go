@@ -1,10 +1,5 @@
 package wal
 
-import (
-	"errors"
-	"io"
-)
-
 // Index is the state of the pages of a write-ahead log at a commit frame.
 type Index struct {
 	// CommitFrame is the index of the last valid commit frame.
@@ -35,19 +30,12 @@ func (r *Reader) Index(after uint64) (*Index, error) {
 	idx := &Index{Pages: make(map[uint32]int64)}
 	var pending []pageOffset
 
-	for {
-		f, err := r.readFrame()
-		if err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, ErrInvalidFrame) {
-				break
-			}
-			return nil, err
-		}
+	_, err := r.scanFrames(func(f *Frame) error {
 		if f.Index > after {
-			pending = append(pending, pageOffset{pgno: f.Pgno, offset: r.hdr.FrameOffset(f.Index)})
+			pending = append(pending, pageOffset{pgno: f.Pgno, offset: r.hdr.frameOffset(f.Index)})
 		}
 		if !f.IsCommit() {
-			continue
+			return nil
 		}
 		// The frames of the transaction are committed: the pages they hold
 		// are the pages of the database at this commit.
@@ -57,18 +45,9 @@ func (r *Reader) Index(after uint64) (*Index, error) {
 		pending = pending[:0]
 		idx.CommitFrame = f.Index
 		idx.CommitPages = f.CommitPages
-		r.commitFrame = f.Index
-		r.commitOff = r.off
-		r.commitSeed = r.seed
-	}
-
-	// The reader resumes at the last commit frame, the same way a scan
-	// does: the frames that follow it are read again once they are
-	// rewritten.
-	r.next = r.commitFrame + 1
-	r.off = r.commitOff
-	r.seed = r.commitSeed
-	if err := r.seek(r.off); err != nil {
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	return idx, nil

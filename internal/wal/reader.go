@@ -181,29 +181,16 @@ func (r *Reader) RewindTo(frame uint64) error {
 		return nil
 	}
 	for r.next < frame {
-		if _, err := r.nextFrame(); err != nil {
+		if _, err := r.readFrame(); err != nil {
 			return fmt.Errorf("wal: cannot rewind to frame %d: %w", frame, err)
 		}
 	}
 	return nil
 }
 
-// nextFrame reads and validates the frame at the current position. It
+// readFrame reads and validates the frame at the current position. It
 // returns io.EOF at the end of the file and ErrInvalidFrame for a frame that
 // fails validation.
-//
-// The page image of the frame is a copy of its own: the buffer of the reader
-// is reused by the next frame.
-func (r *Reader) nextFrame() (*Frame, error) {
-	f, err := r.readFrame()
-	if err != nil {
-		return nil, err
-	}
-	f.Data = append([]byte(nil), f.Data...)
-	return f, nil
-}
-
-// readFrame reads and validates the frame at the current position.
 //
 // The page image of the frame is the buffer of the reader: the next frame
 // overwrites it.
@@ -248,21 +235,13 @@ func (r *Reader) Scan() (*Scan, error) {
 	scan := &Scan{Header: r.hdr}
 	var pending []Frame
 
-	for {
-		f, err := r.nextFrame()
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			if !errors.Is(err, ErrInvalidFrame) {
-				return nil, err
-			}
-			scan.Truncated = true
-			break
-		}
+	truncated, err := r.scanFrames(func(f *Frame) error {
+		// The page image of the frame is the buffer of the reader: the
+		// scan keeps it.
+		f.Data = append([]byte(nil), f.Data...)
 		pending = append(pending, *f)
 		if !f.IsCommit() {
-			continue
+			return nil
 		}
 		scan.Transactions = append(scan.Transactions, Transaction{
 			CommitFrame: f.Index,
@@ -270,16 +249,52 @@ func (r *Reader) Scan() (*Scan, error) {
 			Frames:      pending,
 		})
 		pending = nil
-		r.commitFrame = f.Index
-		r.commitOff = r.off
-		r.commitSeed = r.seed
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
+	scan.Truncated = truncated
 
 	scan.CommitFrame = r.commitFrame
 	if len(scan.Transactions) > 0 {
 		scan.CommitPages = scan.Transactions[len(scan.Transactions)-1].CommitPages
 	}
 	scan.Offset = r.commitOff
+	return scan, nil
+}
+
+// scanFrames reads the frames of the WAL from the current position and calls
+// the given function for every frame.
+//
+// The scan stops at the first frame that fails validation: the frames that
+// follow it are not read. The reader is left positioned just past the last
+// commit frame, so that a later scan re-reads the uncommitted tail.
+//
+// The page image of the frame is the buffer of the reader: the function has
+// to keep it if it needs it.
+func (r *Reader) scanFrames(fn func(f *Frame) error) (truncated bool, err error) {
+	for {
+		f, e := r.readFrame()
+		if e != nil {
+			if errors.Is(e, io.EOF) {
+				break
+			}
+			if !errors.Is(e, ErrInvalidFrame) {
+				return false, e
+			}
+			truncated = true
+			break
+		}
+		if f.IsCommit() {
+			r.commitFrame = f.Index
+			r.commitOff = r.off
+			r.commitSeed = r.seed
+		}
+		if err := fn(f); err != nil {
+			return false, err
+		}
+	}
 
 	// Rewind to the last commit frame so that the uncommitted tail is read
 	// again on the next scan. The file cursor has to follow.
@@ -287,7 +302,7 @@ func (r *Reader) Scan() (*Scan, error) {
 	r.off = r.commitOff
 	r.seed = r.commitSeed
 	if err := r.seek(r.off); err != nil {
-		return nil, err
+		return false, err
 	}
-	return scan, nil
+	return truncated, nil
 }
