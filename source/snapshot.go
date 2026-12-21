@@ -31,7 +31,15 @@ type snapshotProvider struct {
 // database and it comes back for the next one. Its copy is not the baseline
 // of the chain, the capture does not start for it and the chain of the peers
 // does not need a new baseline.
+//
+// A paused runtime produces no anchor: the peer asks again when the runtime
+// is resumed.
 func (s *snapshotProvider) Snapshot(ctx context.Context) (protocol.SnapshotMeta, io.ReadCloser, error) {
+	// The runtime is paused: it produces no anchor. The peer asks again
+	// when the runtime is resumed.
+	if s.p.isPaused() {
+		return protocol.SnapshotMeta{}, nil, errPeersPaused
+	}
 	if protocol.SnapshotMode(ctx) == protocol.ModeFull {
 		meta, r, err := s.p.prod.Copy(ctx)
 		if err != nil {
@@ -45,8 +53,11 @@ func (s *snapshotProvider) Snapshot(ctx context.Context) (protocol.SnapshotMeta,
 		s.p.setError(err)
 		return meta, r, err
 	}
-	// The anchor is the baseline of the chain: the peers do not need a new
-	// one.
-	s.p.clearSnapshotRequired()
+	// The anchor opened the capture of the driver: the runtime may not
+	// capture while it is paused.
+	if err := s.p.afterAnchor(); err != nil {
+		_ = r.Close()
+		return protocol.SnapshotMeta{}, nil, err
+	}
 	return meta, r, nil
 }

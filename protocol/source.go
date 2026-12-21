@@ -562,7 +562,7 @@ func (sess *sourceSession) handshake(ctx context.Context) error {
 	// callback left behind.
 	if cb := sess.src.cfg.OnPeerConnected; cb != nil {
 		if err := cb(ctx, hello.PeerID, hello.Mode); err != nil {
-			sess.sendError(CodeProtocol, "the source is not ready to serve the peer")
+			sess.sendError(CodeProtocol, fmt.Sprintf("the source is not ready to serve the peer: %v", err))
 			return fmt.Errorf("protocol: the source is not ready to serve the peer: %w", err)
 		}
 	}

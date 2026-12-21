@@ -27,6 +27,8 @@ func startBackup(t *testing.T, root string, cfg Config, addr string) *backup.Pee
 			DatabaseID: cfg.Protocol.DatabaseID,
 			StreamID:   cfg.Protocol.StreamID,
 			PeerID:     "peer-1",
+			BackoffMin: cfg.Protocol.BackoffMin,
+			BackoffMax: cfg.Protocol.BackoffMax,
 		},
 	})
 	if err != nil {

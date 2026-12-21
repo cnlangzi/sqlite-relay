@@ -711,12 +711,13 @@ func runPrimary() {
 	// The driver does not own the business connections: the primary opens
 	// the pool of them with the connector of the driver.
 	db := sql.OpenDB(drv.Connector())
-	p := &primary{drv: drv, db: db, peer: peer}
+	p := &primary{ctx: ctx, drv: drv, db: db, peer: peer}
 	p.serve()
 }
 
 // primary is the primary side of the relay inside a process.
 type primary struct {
+	ctx  context.Context
 	drv  *driver.Driver
 	db   *sql.DB
 	peer *source.Peer
@@ -857,6 +858,14 @@ func (p *primary) handle(line string) string {
 			return fmt.Sprintf("err %v", err)
 		}
 		return "ok " + string(out)
+	case "pause-peers":
+		if err := p.peer.PausePeers(p.ctx); err != nil {
+			return fmt.Sprintf("err %v", err)
+		}
+	case "resume-peers":
+		if err := p.peer.ResumePeers(p.ctx); err != nil {
+			return fmt.Sprintf("err %v", err)
+		}
 	default:
 		return "err the command is not known"
 	}

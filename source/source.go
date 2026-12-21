@@ -171,6 +171,13 @@ type Stats struct {
 	// segments has no baseline: the primary database is on its own and the
 	// driver writes the frames of the log back into the database file.
 	Capturing bool
+	// Paused reports that the runtime refuses the peers that connect: the
+	// relay to the peers is paused by the operator.
+	//
+	// A successful pause captures nothing and the primary database works as
+	// if it had no peer. A pause that could not break the stream holds: the
+	// peers stay refused and the runtime reports the failure.
+	Paused bool
 	// SnapshotRequired reports that the stream is broken and that the peers
 	// need a new baseline.
 	SnapshotRequired bool
@@ -209,10 +216,20 @@ type Peer struct {
 	// nil while no round is running.
 	roundEnd chan struct{}
 
-	// abandonMu serializes the abandon of the stream. The capture and the
-	// collection may give the stream up at the same time: the stream is given
-	// up once.
+	// abandonMu serializes the operations that break the stream of the
+	// segments. The capture and the collection may give the stream up at the
+	// same time: the stream is given up once. The pause of the peers breaks
+	// the stream as well.
 	abandonMu sync.Mutex
+
+	// pauseMu guards the state of the pause.
+	pauseMu sync.Mutex
+	// paused reports that the runtime refuses the peers: they are refused at
+	// the handshake and no baseline is produced for them.
+	paused bool
+	// pauseOpMu serializes the pause and the resume of the peers: the two
+	// operations of the operator do not interleave.
+	pauseOpMu sync.Mutex
 
 	// mu guards the state below.
 	mu sync.Mutex
@@ -322,13 +339,17 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 	}
 
 	p := &Peer{
-		cfg:      cfg,
 		drv:      cfg.Driver,
 		sp:       sp,
 		spoolMax: spoolMax,
 		ackSeq:   map[string]uint64{},
 		released: map[string]releasedPeer{},
 	}
+	// The runtime refuses the peers while it is paused: the reason of the
+	// refusal is part of the answer of the handshake.
+	cfg.Protocol.OnPeerConnected = p.refuseWhenPaused(cfg.Protocol.OnPeerConnected)
+	p.cfg = cfg
+
 	prod, err := snapshot.New(snapshot.Config{
 		Dir:        cfg.SnapshotDir,
 		DatabaseID: cfg.Protocol.DatabaseID,
@@ -452,6 +473,10 @@ func (p *Peer) Stats() Stats {
 		st.LastError = p.lastErr.Error()
 	}
 	p.mu.Unlock()
+
+	// The state of the pause is read outside of the lock of the runtime: the
+	// lock of the pause comes before the lock of the runtime.
+	st.Paused = p.isPaused()
 
 	st.Driver = p.drv.Stats()
 	st.Spool = p.sp.Stats()
