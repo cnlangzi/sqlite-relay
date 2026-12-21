@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -313,5 +315,161 @@ func TestTheDriverTrustsTheReads(t *testing.T) {
 	}
 	if _, err := st.Driver().Scan(ctx); err != nil {
 		t.Fatalf("Scan: %v", err)
+	}
+}
+
+// ackStore captures the increments of the store and acknowledges them until
+// stop is closed.
+func ackStore(st *Store, stop <-chan struct{}) {
+	d := st.Driver()
+	for {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		batch, err := d.Scan(context.Background())
+		if err != nil {
+			return
+		}
+		if len(batch.Changes) > 0 {
+			_ = d.CaptureAck(context.Background(), batch.To)
+		} else {
+			time.Sleep(time.Millisecond)
+		}
+	}
+}
+
+const checkpointBytes = 4 << 20
+
+// TestTheWALRestartsWhileTheWriterKeepsGoing checks that a writer whose
+// consumer acknowledges at once keeps the live WAL near the checkpoint
+// threshold and does not reclaim.
+func TestTheWALRestartsWhileTheWriterKeepsGoing(t *testing.T) {
+	st, _ := newTestStore(t,
+		WithScanInterval(10*time.Millisecond),
+		WithReclaimBytes(64<<20),
+		WithBatch(batch.WithMaxLinger(0)),
+	)
+	createTable(t, st)
+	ctx := context.Background()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ackStore(st, stop)
+	}()
+	defer func() {
+		close(stop)
+		wg.Wait()
+	}()
+
+	payload := make([]byte, 8<<10)
+	for i := range payload {
+		payload[i] = 'x'
+	}
+	value := string(payload)
+
+	var peak int64
+	var written int64
+	target := int64(10 * checkpointBytes)
+	for written < target {
+		ticket, err := st.Write(ctx, func(tx *batch.Tx) error {
+			_, err := tx.Exec("INSERT INTO t(v) VALUES(?)", value)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if err := ticket.Await(ctx); err != nil {
+			t.Fatalf("the action failed: %v", err)
+		}
+		written += int64(len(payload))
+		live := st.Stats().Driver.WALLiveBytes
+		if live > peak {
+			peak = live
+		}
+	}
+	if peak > 2*checkpointBytes {
+		t.Errorf("the live WAL peaked at %d bytes, want at most %d", peak, 2*checkpointBytes)
+	}
+	if at := st.Stats().Driver.Reclaim.At; !at.IsZero() {
+		t.Errorf("the driver reclaimed the WAL at %v, want no reclaim", at)
+	}
+}
+
+// TestTheWritePathCheckpointStaysBehindTheAck checks that a writer whose
+// consumer stopped acknowledging does not write unacknowledged frames back
+// and does not wait longer than the checkpoint wait plus a commit.
+func TestTheWritePathCheckpointStaysBehindTheAck(t *testing.T) {
+	st, _ := newTestStore(t,
+		WithScanInterval(10*time.Millisecond),
+		WithReclaimBytes(1<<30),
+		WithReclaimInterval(time.Hour),
+		WithBatch(batch.WithMaxLinger(0)),
+	)
+	createTable(t, st)
+	ctx := context.Background()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ackStore(st, stop)
+	}()
+
+	write := func(v string) time.Duration {
+		start := time.Now()
+		ticket, err := st.Write(ctx, func(tx *batch.Tx) error {
+			_, err := tx.Exec("INSERT INTO t(v) VALUES(?)", v)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if err := ticket.Await(ctx); err != nil {
+			t.Fatalf("the action failed: %v", err)
+		}
+		return time.Since(start)
+	}
+
+	var commit time.Duration
+	for i := range 8 {
+		d := write(fmt.Sprintf("warm-%d", i))
+		if d > commit {
+			commit = d
+		}
+	}
+
+	close(stop)
+	wg.Wait()
+	ack := st.Stats().Driver.AckPosition
+
+	payload := make([]byte, 8<<10)
+	for i := range payload {
+		payload[i] = 'y'
+	}
+	value := string(payload)
+	bound := 5*time.Millisecond + commit
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		elapsed := write(value)
+		if elapsed > bound+20*time.Millisecond {
+			t.Errorf("a write took %v, want at most %v", elapsed, bound)
+		}
+		stt := st.Stats().Driver
+		if stt.BackfillFrames >= 0 &&
+			stt.AckPosition.Salt1 == stt.CaptureCursor.Salt1 &&
+			stt.AckPosition.Salt2 == stt.CaptureCursor.Salt2 &&
+			uint64(stt.BackfillFrames) > stt.AckPosition.Frame {
+			t.Fatalf("nBackfill %d is ahead of the acknowledged frame %d", stt.BackfillFrames, stt.AckPosition.Frame)
+		}
+		if stt.AckPosition.Salt1 == ack.Salt1 && stt.AckPosition.Salt2 == ack.Salt2 &&
+			stt.AckPosition.Frame != ack.Frame {
+			t.Fatalf("the acknowledgement moved after the consumer stopped")
+		}
 	}
 }
