@@ -416,9 +416,13 @@ func TestTheWALRestartsWhileTheWriterKeepsGoing(t *testing.T) {
 	}
 }
 
-// TestTheWritePathCheckpointStaysBehindTheAck checks that a writer whose
-// consumer stopped acknowledging does not write unacknowledged frames back
-// and does not wait longer than the checkpoint wait plus a commit.
+// TestTheWritePathCheckpointStaysBehindTheAck checks that the write path
+// checkpoint of a writer whose consumer stopped acknowledging does not write
+// the frames the consumer did not acknowledge back into the database.
+//
+// The wait of the checkpoint for the acknowledgement is measured in the
+// driver package: the write path of the store holds the fsync of the commit
+// as well, and the file system decides how long that takes.
 func TestTheWritePathCheckpointStaysBehindTheAck(t *testing.T) {
 	st, _ := newTestStore(t,
 		WithScanInterval(10*time.Millisecond),
@@ -437,8 +441,7 @@ func TestTheWritePathCheckpointStaysBehindTheAck(t *testing.T) {
 		ackStore(st, stop)
 	}()
 
-	write := func(v string) time.Duration {
-		start := time.Now()
+	write := func(v string) {
 		ticket, err := st.Write(ctx, func(tx *batch.Tx) error {
 			_, err := tx.Exec("INSERT INTO t(v) VALUES(?)", v)
 			return err
@@ -449,15 +452,21 @@ func TestTheWritePathCheckpointStaysBehindTheAck(t *testing.T) {
 		if err := ticket.Await(ctx); err != nil {
 			t.Fatalf("the action failed: %v", err)
 		}
-		return time.Since(start)
 	}
 
-	var commit time.Duration
 	for i := range 8 {
-		d := write(fmt.Sprintf("warm-%d", i))
-		if d > commit {
-			commit = d
+		write(fmt.Sprintf("warm-%d", i))
+	}
+
+	// The consumer has to acknowledge before it stops: the invariants below
+	// compare the frames the driver wrote back with the frames the consumer
+	// acknowledged.
+	deadline := time.Now().Add(5 * time.Second)
+	for st.Stats().Driver.AckPosition.Frame == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the consumer did not acknowledge the writes")
 		}
+		time.Sleep(time.Millisecond)
 	}
 
 	close(stop)
@@ -469,24 +478,40 @@ func TestTheWritePathCheckpointStaysBehindTheAck(t *testing.T) {
 		payload[i] = 'y'
 	}
 	value := string(payload)
-	bound := 5*time.Millisecond + commit
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		elapsed := write(value)
-		if elapsed > bound+20*time.Millisecond {
-			t.Errorf("a write took %v, want at most %v", elapsed, bound)
-		}
+
+	// The invariants of the write path: the frames the driver wrote back
+	// never pass the frames the consumer acknowledged, and the
+	// acknowledgement does not move once the consumer stopped.
+	checkInvariants := func() {
 		stt := st.Stats().Driver
 		if stt.BackfillFrames >= 0 &&
 			stt.AckPosition.Salt1 == stt.CaptureCursor.Salt1 &&
 			stt.AckPosition.Salt2 == stt.CaptureCursor.Salt2 &&
 			uint64(stt.BackfillFrames) > stt.AckPosition.Frame {
-			t.Fatalf("nBackfill %d is ahead of the acknowledged frame %d", stt.BackfillFrames, stt.AckPosition.Frame)
+			t.Fatalf("the backfill %d is ahead of the acknowledged frame %d", stt.BackfillFrames, stt.AckPosition.Frame)
 		}
 		if stt.AckPosition.Salt1 == ack.Salt1 && stt.AckPosition.Salt2 == ack.Salt2 &&
 			stt.AckPosition.Frame != ack.Frame {
 			t.Fatalf("the acknowledgement moved after the consumer stopped")
 		}
+	}
+
+	// The log has to grow past the threshold of the write path checkpoint,
+	// otherwise the checkpoint does not run at all and the invariants hold
+	// for nothing. They are checked after every write: the checkpoint that
+	// writes frames back runs on the write that crosses the threshold.
+	deadline = time.Now().Add(5 * time.Second)
+	for st.Stats().Driver.WALLiveBytes < checkpointBytes {
+		if time.Now().After(deadline) {
+			t.Fatal("the live WAL did not reach the checkpoint threshold")
+		}
+		write(value)
+		checkInvariants()
+	}
+
+	for range 20 {
+		write(value)
+		checkInvariants()
 	}
 }
 
