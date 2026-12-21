@@ -200,10 +200,53 @@ func (d *Driver) acquireMark(ctx context.Context) (*snapshotMark, error) {
 	return mark, nil
 }
 
+// walGeneration names the generation of the log that is on the disk.
+//
+// The log that does not exist belongs to no generation.
+type walGeneration struct {
+	// present reports that the log has a header on the disk.
+	present bool
+	// salt1 and salt2 identify the generation.
+	salt1 uint32
+	salt2 uint32
+	// seq is the checkpoint sequence number of the generation.
+	seq uint32
+}
+
+// sameGeneration reports whether two generations of the log are the same.
+func (g walGeneration) sameGeneration(o walGeneration) bool {
+	return g.present == o.present && g.salt1 == o.salt1 && g.salt2 == o.salt2
+}
+
+// readWALGeneration reads the generation of the log that is on the disk.
+//
+// The header of the log names its generation. A log that does not exist has
+// no header and belongs to no generation.
+func (d *Driver) readWALGeneration() (walGeneration, error) {
+	hdr, err := wal.ReadHeader(d.walPath)
+	if err != nil {
+		if errors.Is(err, wal.ErrNoWAL) {
+			return walGeneration{}, nil
+		}
+		return walGeneration{}, fmt.Errorf("driver: read the header of the WAL: %w", err)
+	}
+	return walGeneration{present: true, salt1: hdr.Salt1, salt2: hdr.Salt2, seq: hdr.CheckpointSeq}, nil
+}
+
 // markOn takes the read mark of a snapshot on the given connection.
+//
+// The mark belongs to one generation of the log: the header of the log is read
+// before the frame counts and after them, and a log that was reset while the
+// mark was taken voids the mark. The snapshot is taken again then, the
+// consumer does not need a new baseline.
 func (d *Driver) markOn(ctx context.Context, conn *sql.Conn) (*snapshotMark, error) {
 	d.ckptMu.Lock()
 	defer d.ckptMu.Unlock()
+
+	before, err := d.readWALGeneration()
+	if err != nil {
+		return nil, err
+	}
 
 	log, backfill, err := d.walFrames(ctx)
 	if err != nil {
@@ -235,6 +278,22 @@ func (d *Driver) markOn(ctx context.Context, conn *sql.Conn) (*snapshotMark, err
 		cancel()
 		return nil, err
 	}
+	// The tests write to the database while the mark is taken.
+	d.holdMark()
+
+	after, err := d.readWALGeneration()
+	if err != nil {
+		_ = tx.Rollback()
+		cancel()
+		return nil, err
+	}
+	if !before.sameGeneration(after) {
+		// The log was reset while the mark was taken: the mark belongs to
+		// no generation of the log.
+		_ = tx.Rollback()
+		cancel()
+		return nil, errors.New("driver: the WAL was reset while the read mark was taken")
+	}
 	mark := &snapshotMark{
 		conn:          conn,
 		tx:            tx,
@@ -251,15 +310,7 @@ func (d *Driver) markOn(ctx context.Context, conn *sql.Conn) (*snapshotMark, err
 	// otherwise the mark belongs to no state at all and the snapshot takes
 	// the frames of the log.
 	mark.frozen = log == afterLog && backfill == afterBackfill && backfill == log
-	hdr, err := wal.ReadHeader(d.walPath)
-	if err != nil && !errors.Is(err, wal.ErrNoWAL) {
-		_ = tx.Rollback()
-		cancel()
-		return nil, fmt.Errorf("driver: read the header of the WAL: %w", err)
-	}
-	if err == nil {
-		mark.salt1, mark.salt2, mark.seq = hdr.Salt1, hdr.Salt2, hdr.CheckpointSeq
-	}
+	mark.salt1, mark.salt2, mark.seq = after.salt1, after.salt2, after.seq
 	d.marks++
 	return mark, nil
 }
@@ -481,6 +532,16 @@ func (d *Driver) copyDatabase(dst string) error {
 func (d *Driver) holdCopy() {
 	if d.copyHook != nil {
 		d.copyHook()
+	}
+}
+
+// holdMark calls the hook of the driver.
+//
+// The tests write to the database while the read mark of a snapshot is
+// taken.
+func (d *Driver) holdMark() {
+	if d.markHook != nil {
+		d.markHook()
 	}
 }
 

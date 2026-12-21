@@ -396,6 +396,10 @@ type Driver struct {
 	// The tests hold the copy to write to the database while it runs.
 	copyHook func()
 
+	// markHook is called while a snapshot takes its read mark. The tests
+	// write to the database while the mark is taken.
+	markHook func()
+
 	ctx       context.Context
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup

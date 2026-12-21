@@ -457,6 +457,12 @@ committed after the boundary of the snapshot. The checkpoint manager keeps
 running while the snapshot copies the database file: the frames that are older
 than the boundary go back into the database file.
 
+The read mark belongs to one generation of the log. The reader of a log that
+was written back entirely ignores the log, and the reset of the log does not
+wait for it. A reset of the log while the mark is taken voids the snapshot:
+the driver takes the snapshot again. The chain is not broken, the consumer
+does not need a new baseline.
+
 The snapshot reads the frames of the log one at a time and lays the pages it
 needs over the copy: the memory it takes does not depend on the size of the
 log.
