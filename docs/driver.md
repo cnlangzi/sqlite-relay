@@ -461,6 +461,15 @@ The snapshot reads the frames of the log one at a time and lays the pages it
 needs over the copy: the memory it takes does not depend on the size of the
 log.
 
+Four snapshots run at the same time: every snapshot holds the read mark of
+its boundary on a connection of its own. A snapshot that waits for a
+connection waits for the duration of the snapshots that run before it, and
+the context of its caller ends that wait.
+
+The read mark of a snapshot belongs to the driver: a caller that gives up
+while the copy runs does not take the mark back. The copy stays the state of
+the database at its boundary.
+
 The snapshot is bound to a capture position. The increments that follow that
 position bring the database up to date without a gap and without a repeat.
 The consumer persists the position of the snapshot and hands it to the driver

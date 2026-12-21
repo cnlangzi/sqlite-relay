@@ -155,11 +155,16 @@ type snapshotMark struct {
 	conn *sql.Conn
 	// tx is the read transaction that holds the mark.
 	tx *sql.Tx
+	// cancel ends the context of the read transaction.
+	cancel context.CancelFunc
 	// frames is the number of frames the log held when the mark was taken.
 	frames int
 	// backfill is the number of frames SQLite had written back into the
 	// database file when the mark was taken.
 	backfill int
+	// backfillAfter is the number of frames SQLite had written back into the
+	// database file after the mark was taken.
+	backfillAfter int
 	// frozen reports that the log was written back entirely when the mark
 	// was taken: the reader ignores the log and the database file stands
 	// still while the mark is held.
@@ -169,15 +174,6 @@ type snapshotMark struct {
 	salt2 uint32
 	// seq is the checkpoint sequence number of the generation.
 	seq uint32
-}
-
-// release gives the read mark back.
-func (m *snapshotMark) release() {
-	if m == nil {
-		return
-	}
-	_ = m.tx.Rollback()
-	_ = m.conn.Close()
 }
 
 // acquireMark takes the read mark that pins the boundary of a snapshot.
@@ -216,27 +212,36 @@ func (d *Driver) markOn(ctx context.Context, conn *sql.Conn) (*snapshotMark, err
 	if log < 0 {
 		return nil, errors.New("driver: SQLite could not report the state of the WAL")
 	}
-	tx, err := conn.BeginTx(ctx, nil)
+	// The read transaction does not belong to the caller: a caller that
+	// gives up while the copy runs may not take the read mark back. The
+	// copy would be written while the checkpoint writes the log back.
+	markCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	tx, err := conn.BeginTx(markCtx, nil)
 	if err != nil {
+		cancel()
 		return nil, fmt.Errorf("driver: start the read mark: %w", err)
 	}
 	// The read has to touch the database: a connection that reads nothing
 	// takes no read mark at all.
 	var n int
-	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema").Scan(&n); err != nil {
+	if err := tx.QueryRowContext(markCtx, "SELECT count(*) FROM sqlite_schema").Scan(&n); err != nil {
 		_ = tx.Rollback()
+		cancel()
 		return nil, fmt.Errorf("driver: take the read mark: %w", err)
 	}
 	afterLog, afterBackfill, err := d.walFrames(ctx)
 	if err != nil {
 		_ = tx.Rollback()
+		cancel()
 		return nil, err
 	}
 	mark := &snapshotMark{
-		conn:     conn,
-		tx:       tx,
-		frames:   log,
-		backfill: backfill,
+		conn:          conn,
+		tx:            tx,
+		cancel:        cancel,
+		frames:        log,
+		backfill:      backfill,
+		backfillAfter: afterBackfill,
 	}
 	// The log stands still when it was written back entirely when the mark
 	// was taken: the reader ignores the log and the database file is frozen
@@ -246,10 +251,30 @@ func (d *Driver) markOn(ctx context.Context, conn *sql.Conn) (*snapshotMark, err
 	// otherwise the mark belongs to no state at all and the snapshot takes
 	// the frames of the log.
 	mark.frozen = log == afterLog && backfill == afterBackfill && backfill == log
-	if hdr, err := wal.ReadHeader(d.walPath); err == nil {
+	hdr, err := wal.ReadHeader(d.walPath)
+	if err != nil && !errors.Is(err, wal.ErrNoWAL) {
+		_ = tx.Rollback()
+		cancel()
+		return nil, fmt.Errorf("driver: read the header of the WAL: %w", err)
+	}
+	if err == nil {
 		mark.salt1, mark.salt2, mark.seq = hdr.Salt1, hdr.Salt2, hdr.CheckpointSeq
 	}
+	d.marks++
 	return mark, nil
+}
+
+// releaseMark gives the read mark of a snapshot back.
+func (d *Driver) releaseMark(mark *snapshotMark) {
+	if mark == nil {
+		return
+	}
+	_ = mark.tx.Rollback()
+	mark.cancel()
+	_ = mark.conn.Close()
+	d.ckptMu.Lock()
+	d.marks--
+	d.ckptMu.Unlock()
 }
 
 // copyOnce copies the database file and overlays the pages of the log.
@@ -264,7 +289,7 @@ func (d *Driver) copyOnce(ctx context.Context, dst string, mode snapshotMode) (*
 	if err != nil {
 		return nil, err
 	}
-	defer mark.release()
+	defer d.releaseMark(mark)
 
 	reader, err := wal.Open(d.walPath)
 	if err != nil {
@@ -284,9 +309,15 @@ func (d *Driver) copyOnce(ctx context.Context, dst string, mode snapshotMode) (*
 		return d.copyOfFrozenFile(dst, mode, mark)
 	}
 
+	// The mark and the reader have to work on the same generation of the
+	// log: a reset of the log between them leaves the mark behind.
+	if mark.salt1 != reader.Header().Salt1 || mark.salt2 != reader.Header().Salt2 {
+		return nil, errors.New("driver: the WAL was reset while the read mark was taken")
+	}
+
 	// The pages of the log that are not in the database file yet. A page
 	// that the log wrote more than once keeps its last version.
-	index, err := reader.Index(uint64(mark.backfill))
+	index, err := reader.Index(uint64(mark.backfillAfter))
 	if err != nil {
 		return nil, fmt.Errorf("driver: read WAL: %w", err)
 	}
@@ -534,7 +565,7 @@ func overlayLog(path, source, walPath string, pages map[uint32]int64, commitPage
 			return err
 		}
 	}
-	return cut(f, source, commitPages, pageSize)
+	return trim(f, commitPages, pageSize)
 }
 
 // writePage writes a page into the copy of the database file.
@@ -546,18 +577,13 @@ func writePage(f *os.File, pgno uint32, data []byte, pageSize int) error {
 	return nil
 }
 
-// cut trims the copy of the database file to the size the database has after
+// trim cuts the copy of the database file to the size the database has after
 // the commit.
 //
-// A copy that is shorter than the database is filled with the pages of the
-// database file: the checkpoint may have shrunk the file while it was
-// copied.
-func cut(f *os.File, source string, commitPages uint32, pageSize int) error {
-	size := int64(commitPages) * int64(pageSize)
-	if err := fillMissing(f, source, size, pageSize); err != nil {
-		return err
-	}
-	if err := f.Truncate(size); err != nil {
+// The copy is not filled: the caller fills the pages the copy is missing
+// before it writes the pages of the log over it.
+func trim(f *os.File, commitPages uint32, pageSize int) error {
+	if err := f.Truncate(int64(commitPages) * int64(pageSize)); err != nil {
 		return fmt.Errorf("driver: cut snapshot: %w", err)
 	}
 	return f.Sync()

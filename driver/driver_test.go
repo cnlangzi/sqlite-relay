@@ -81,7 +81,11 @@ func applyPages(path, source string, pages map[uint32][]byte, commitPages uint32
 			return err
 		}
 	}
-	return cut(f, source, commitPages, pageSize)
+	size := int64(commitPages) * int64(pageSize)
+	if err := fillMissing(f, source, size, pageSize); err != nil {
+		return err
+	}
+	return trim(f, commitPages, pageSize)
 }
 
 func TestScanReturnsCommittedTransactions(t *testing.T) {

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -19,13 +20,16 @@ import (
 type heldCopy struct {
 	held    chan struct{}
 	release chan struct{}
+	once    sync.Once
 }
 
 // holdCopy makes the next snapshot hold the copy of the database file.
 func holdCopy(d *Driver) *heldCopy {
 	h := &heldCopy{held: make(chan struct{}), release: make(chan struct{})}
 	d.copyHook = func() {
-		close(h.held)
+		// A snapshot that is tried again holds the copy a second time:
+		// the channel is closed once.
+		h.once.Do(func() { close(h.held) })
 		<-h.release
 	}
 	return h
@@ -271,6 +275,57 @@ func TestTheSnapshotOfALogThatWasWrittenBackEntirely(t *testing.T) {
 	}
 	if len(batch.Changes) == 0 {
 		t.Fatal("the increments after the snapshot were lost")
+	}
+}
+
+// TestTheSnapshotKeepsItsReadMarkWhenTheCallerGivesUp checks that a
+// snapshot that is given up stays the state of the database at its boundary.
+//
+// The read mark of the snapshot belongs to the driver: a caller that cancels
+// the context of its snapshot may not take the mark back. The checkpoint
+// would write the frames of the log back into the database file while the
+// copy runs and the copy would hold a change that was committed after the
+// boundary.
+func TestTheSnapshotKeepsItsReadMarkWhenTheCallerGivesUp(t *testing.T) {
+	d, db, _ := newTestDriver(t, WithScanInterval(10*time.Millisecond))
+	createTable(t, db)
+	insert(t, db, "a")
+	// The driver does not capture: the checkpoint manager writes the log
+	// back on its own.
+	d.StopCapture()
+	waitForBackfill(t, d, 1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	hold := holdCopy(d)
+	path := filepath.Join(t.TempDir(), "snapshot.db")
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.Copy(ctx, path)
+		done <- err
+	}()
+	hold.wait(t)
+
+	// The caller gives up while the copy waits.
+	cancel()
+	// The business writes and the checkpoint manager writes the log back:
+	// the frames that were committed after the boundary may not reach the
+	// database file.
+	insert(t, db, "b")
+	if _, err := d.Checkpoint(context.Background()); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	backfill := d.Stats().BackfillFrames
+
+	hold.resume()
+	if err := <-done; err != nil {
+		t.Fatalf("Copy: %v", err)
+	}
+	if backfill > 1 {
+		t.Errorf("the log was written back to frame %d, want the frame of the boundary", backfill)
+	}
+	rows := readRows(t, path)
+	if len(rows) != 1 {
+		t.Errorf("the snapshot holds %d rows (%v), want the row of the boundary", len(rows), rows)
 	}
 }
 

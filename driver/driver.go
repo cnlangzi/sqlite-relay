@@ -387,6 +387,10 @@ type Driver struct {
 	// ckptMu guards the checkpoint manager.
 	ckptMu sync.Mutex
 	pin    *readPin
+	// marks counts the read marks the snapshots hold. The log belongs to
+	// the snapshots that hold a mark: the abandon and the shrink of the log
+	// may not run while they hold it.
+	marks int
 
 	// copyHook is called before the database file of a snapshot is copied.
 	// The tests hold the copy to write to the database while it runs.
@@ -488,12 +492,16 @@ func Open(ctx context.Context, opts ...Option) (*Driver, error) {
 		return nil, err
 	}
 	d.snapDB = pool
+	conns := make([]*sql.Conn, 0, snapshotConns)
 	for range snapshotConns {
 		conn, err := pool.Conn(ctx)
 		if err != nil {
 			cleanup()
 			return nil, err
 		}
+		conns = append(conns, conn)
+	}
+	for _, conn := range conns {
 		_ = conn.Close()
 	}
 
