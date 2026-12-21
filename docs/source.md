@@ -170,11 +170,11 @@ The capture starts when a peer that consumes the stream takes its baseline:
 4. The capture continues after the boundary.
 5. The runtime reports that the peers do not need a new baseline any more.
 
-The anchor opens the capture of the driver before the pause of the checkpoint
-manager is released: the frames that were committed after the boundary stay
-in the log until the capture took them and the chain of the peers is not
-broken. The checksum of the manifest and the integrity check of the anchor
-read the file of the anchor alone: they run outside of the pause.
+The anchor opens the capture of the driver while the read mark of the anchor
+is held: the frames that were committed after the boundary stay in the log
+until the capture took them and the chain of the peers is not broken. The
+checksum of the manifest and the integrity check of the anchor read the file
+of the anchor alone: they run after the read mark is given back.
 
 The epoch of the stream is raised when the stream is reset. A peer that holds
 the baseline of the old stream gets a resync and takes a new one.

@@ -72,9 +72,6 @@ func (p *readPin) release() {
 func (d *Driver) runCheckpoint(ctx context.Context) (CheckpointStats, error) {
 	d.ckptMu.Lock()
 	defer d.ckptMu.Unlock()
-	if d.ckptPaused > 0 {
-		return d.checkpointStats(), nil
-	}
 
 	if !d.Capturing() {
 		d.releasePin()
@@ -163,9 +160,6 @@ func (d *Driver) CheckpointAfterCommit(ctx context.Context) {
 
 	d.ckptMu.Lock()
 	defer d.ckptMu.Unlock()
-	if d.ckptPaused > 0 {
-		return
-	}
 	// The pin holds a read mark: it would keep the checkpoint from writing
 	// back the frames the consumer just acknowledged.
 	d.releasePin()
@@ -427,9 +421,6 @@ func (d *Driver) reclaim(ctx context.Context, force bool) (reclaimResult, error)
 
 	d.ckptMu.Lock()
 	defer d.ckptMu.Unlock()
-	if d.ckptPaused > 0 {
-		return reclaimResult{Reason: "the checkpoint manager is paused"}, nil
-	}
 
 	// SQLite does not let a truncate run while the write lock is held. The
 	// business is held across the unlock and the shrink: a write that runs
@@ -551,9 +542,6 @@ func (d *Driver) Abandon(ctx context.Context) error {
 
 	d.ckptMu.Lock()
 	defer d.ckptMu.Unlock()
-	if d.ckptPaused > 0 {
-		return errors.New("driver: the checkpoint manager is paused")
-	}
 
 	start := time.Now()
 

@@ -115,6 +115,11 @@ const (
 	defaultCheckpointWait = 5 * time.Millisecond
 )
 
+// snapshotConns is the number of connections the driver keeps for the
+// snapshots. Every snapshot holds the read mark of its boundary on a
+// connection of its own.
+const snapshotConns = 4
+
 func (c config) withDefaults() config {
 	if c.BusyTimeout <= 0 {
 		c.BusyTimeout = defaultBusyTimeout
@@ -274,6 +279,7 @@ type Driver struct {
 	ctlDB    *sql.DB
 	pinDB    *sql.DB
 	sealDB   *sql.DB
+	snapDB   *sql.DB
 	ctlConn  *sql.Conn
 	pinConn  *sql.Conn
 	sealConn *sql.Conn
@@ -380,12 +386,11 @@ type Driver struct {
 
 	// ckptMu guards the checkpoint manager.
 	ckptMu sync.Mutex
-	// ckptPaused counts the callers that hold the checkpoint manager still.
-	// A copy of the database and an anchor of the chain run at the same
-	// time: a flag would give the pause back while the other one still
-	// copies the database file.
-	ckptPaused int
-	pin        *readPin
+	pin    *readPin
+
+	// copyHook is called before the database file of a snapshot is copied.
+	// The tests hold the copy to write to the database while it runs.
+	copyHook func()
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -467,6 +472,29 @@ func Open(ctx context.Context, opts ...Option) (*Driver, error) {
 			return nil, err
 		}
 		*spec.conn = conn
+	}
+
+	// The connections of the snapshots. A snapshot holds the read mark of
+	// its boundary on a connection of its own: the checkpoint manager
+	// releases the pin it holds and takes it again, the mark of a snapshot
+	// has to stand still. The pool has a connection for every snapshot that
+	// runs at the same time.
+	//
+	// The connections of the pool are opened right away: a connection that
+	// is opened later creates the database file again when it is gone.
+	pool, err := d.openPool(snapshotConns)
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	d.snapDB = pool
+	for range snapshotConns {
+		conn, err := pool.Conn(ctx)
+		if err != nil {
+			cleanup()
+			return nil, err
+		}
+		_ = conn.Close()
 	}
 
 	if err := d.resolvePaths(); err != nil {
@@ -857,7 +885,7 @@ func (d *Driver) closePools() {
 			_ = c.Close()
 		}
 	}
-	for _, p := range []*sql.DB{d.ctlDB, d.pinDB, d.sealDB} {
+	for _, p := range []*sql.DB{d.ctlDB, d.pinDB, d.sealDB, d.snapDB} {
 		if p != nil {
 			_ = p.Close()
 		}

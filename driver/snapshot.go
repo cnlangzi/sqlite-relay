@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"time"
 
@@ -131,39 +130,142 @@ func (d *Driver) snapshot(ctx context.Context, dst string, mode snapshotMode) (*
 
 // snapshotOnce assembles a single snapshot.
 //
-// The integrity check reads the copy only: it runs after the pause of the
-// checkpoint manager is released.
+// The integrity check reads the copy only: it runs after the read mark of the
+// snapshot is given back.
 func (d *Driver) snapshotOnce(ctx context.Context, dst string, mode snapshotMode) (*Snapshot, error) {
 	snap, err := d.copyOnce(ctx, dst, mode)
 	if err != nil {
 		return nil, err
 	}
 	// The snapshot has to be a valid database. The check reads the copy
-	// only: the pause of the checkpoint manager is released before it
-	// runs.
+	// only.
 	if err := checkIntegrity(dst); err != nil {
 		return nil, err
 	}
 	return snap, nil
 }
 
+// snapshotMark is the read mark that pins the boundary of a snapshot.
+//
+// The mark is a read transaction on a connection of its own: the checkpoint
+// manager releases the pin it holds and takes it again, the mark of a
+// snapshot may not be given back while the copy runs.
+type snapshotMark struct {
+	// conn is the connection the read transaction runs on.
+	conn *sql.Conn
+	// tx is the read transaction that holds the mark.
+	tx *sql.Tx
+	// frames is the number of frames the log held when the mark was taken.
+	frames int
+	// backfill is the number of frames SQLite had written back into the
+	// database file when the mark was taken.
+	backfill int
+	// frozen reports that the log was written back entirely when the mark
+	// was taken: the reader ignores the log and the database file stands
+	// still while the mark is held.
+	frozen bool
+	// salt1 and salt2 identify the generation of the log.
+	salt1 uint32
+	salt2 uint32
+	// seq is the checkpoint sequence number of the generation.
+	seq uint32
+}
+
+// release gives the read mark back.
+func (m *snapshotMark) release() {
+	if m == nil {
+		return
+	}
+	_ = m.tx.Rollback()
+	_ = m.conn.Close()
+}
+
+// acquireMark takes the read mark that pins the boundary of a snapshot.
+//
+// The mark is taken under the lock of the checkpoint manager: the driver does
+// not write the log back while the mark is taken.
+//
+// The read mark of the transaction is the number of frames the log held when
+// the mark was taken. A checkpoint writes the frames of the log back only up
+// to the read mark of a reader, so the database file cannot hold a change
+// that was committed after the boundary of the snapshot.
+func (d *Driver) acquireMark(ctx context.Context) (*snapshotMark, error) {
+	// The connection is taken before the lock of the checkpoint manager: a
+	// snapshot that waits for a connection may not hold the manager still.
+	conn, err := d.snapDB.Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("driver: take the read mark: %w", err)
+	}
+	mark, err := d.markOn(ctx, conn)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return mark, nil
+}
+
+// markOn takes the read mark of a snapshot on the given connection.
+func (d *Driver) markOn(ctx context.Context, conn *sql.Conn) (*snapshotMark, error) {
+	d.ckptMu.Lock()
+	defer d.ckptMu.Unlock()
+
+	log, backfill, err := d.walFrames(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if log < 0 {
+		return nil, errors.New("driver: SQLite could not report the state of the WAL")
+	}
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("driver: start the read mark: %w", err)
+	}
+	// The read has to touch the database: a connection that reads nothing
+	// takes no read mark at all.
+	var n int
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema").Scan(&n); err != nil {
+		_ = tx.Rollback()
+		return nil, fmt.Errorf("driver: take the read mark: %w", err)
+	}
+	afterLog, afterBackfill, err := d.walFrames(ctx)
+	if err != nil {
+		_ = tx.Rollback()
+		return nil, err
+	}
+	mark := &snapshotMark{
+		conn:     conn,
+		tx:       tx,
+		frames:   log,
+		backfill: backfill,
+	}
+	// The log stands still when it was written back entirely when the mark
+	// was taken: the reader ignores the log and the database file is frozen
+	// while the mark is held.
+	//
+	// The state of the log has to be the same on both sides of the mark,
+	// otherwise the mark belongs to no state at all and the snapshot takes
+	// the frames of the log.
+	mark.frozen = log == afterLog && backfill == afterBackfill && backfill == log
+	if hdr, err := wal.ReadHeader(d.walPath); err == nil {
+		mark.salt1, mark.salt2, mark.seq = hdr.Salt1, hdr.Salt2, hdr.CheckpointSeq
+	}
+	return mark, nil
+}
+
 // copyOnce copies the database file and overlays the pages of the log.
 //
-// The pause of the checkpoint manager covers the read of the log, the copy of
-// the database file and the overlay of the frames. The anchor opens the
-// capture before the pause is released.
+// The read mark of the snapshot pins the boundary of the copy: a checkpoint
+// writes the frames of the log back only up to the mark, so the database file
+// cannot hold a change that was committed after the boundary. The copy runs
+// while the mark is held, the anchor opens the capture before the mark is
+// given back.
 func (d *Driver) copyOnce(ctx context.Context, dst string, mode snapshotMode) (*Snapshot, error) {
-	// Stop the checkpoint manager. While it is stopped the database file is
-	// not written back, so the copy cannot be torn by a checkpoint.
-	release := d.pauseCheckpoints()
-	defer release()
+	mark, err := d.acquireMark(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer mark.release()
 
-	// The frames of the WAL and the boundary of the snapshot.
-	//
-	// The whole WAL is read, not only the frames that are not in the
-	// database file yet. Writing a frame that is already in the database
-	// file puts the same content back, so the result does not depend on
-	// where the backfill stands.
 	reader, err := wal.Open(d.walPath)
 	if err != nil {
 		if !errors.Is(err, wal.ErrNoWAL) {
@@ -174,25 +276,45 @@ func (d *Driver) copyOnce(ctx context.Context, dst string, mode snapshotMode) (*
 		return d.copyOfFile(dst, mode)
 	}
 	defer func() { _ = reader.Close() }()
-	scan, err := reader.Scan()
+
+	if mark.frozen {
+		// The log was written back entirely when the mark was taken: the
+		// reader ignores the log and the database file stands still while
+		// the mark is held. The snapshot is the file alone.
+		return d.copyOfFrozenFile(dst, mode, mark)
+	}
+
+	// The pages of the log that are not in the database file yet. A page
+	// that the log wrote more than once keeps its last version.
+	index, err := reader.Index(uint64(mark.backfill))
 	if err != nil {
 		return nil, fmt.Errorf("driver: read WAL: %w", err)
 	}
-	boundary := scan.CommitFrame
+	boundary := index.CommitFrame
+	if boundary == 0 {
+		return nil, errors.New("driver: the WAL holds no committed frame")
+	}
+	commitPages := index.CommitPages
 
 	// The boundary has to agree with the frame count SQLite reports. A
 	// boundary that is ahead of the frame count means the WAL was reset
-	// while it was read. A boundary that is behind it means a transaction
-	// was committed after the WAL was read, which is harmless: the
-	// increments continue from the boundary of the snapshot.
-	if log, err := d.walFrameCount(ctx); err == nil && log > 0 {
-		if boundary > uint64(log) {
-			return nil, fmt.Errorf("driver: the WAL holds %d committed frames, SQLite reports %d", boundary, log)
-		}
-		if boundary == 0 {
-			boundary = uint64(log)
-		}
+	// while it was read.
+	if log, err := d.walFrameCount(ctx); err == nil && log > 0 && boundary > uint64(log) {
+		return nil, fmt.Errorf("driver: the WAL holds %d committed frames, SQLite reports %d", boundary, log)
 	}
+
+	// Copy the database file. The checkpoint may write the file while it is
+	// copied: the pages it writes are the pages of the log that are laid
+	// over the copy afterwards.
+	if err := d.copyDatabase(dst); err != nil {
+		return nil, err
+	}
+	// Lay the pages of the log over the copy and cut it to the size the
+	// database has after the commit.
+	if err := overlayLog(dst, d.dbPath, d.walPath, index.Pages, commitPages, d.pageSize); err != nil {
+		return nil, err
+	}
+
 	// The header on disk has to be the one the reader worked with.
 	onDisk, err := wal.ReadHeader(d.walPath)
 	if err != nil && !errors.Is(err, wal.ErrNoWAL) {
@@ -200,36 +322,6 @@ func (d *Driver) copyOnce(ctx context.Context, dst string, mode snapshotMode) (*
 	}
 	if err == nil && (onDisk.Salt1 != reader.Header().Salt1 || onDisk.Salt2 != reader.Header().Salt2) {
 		return nil, fmt.Errorf("driver: the WAL was reset while it was read")
-	}
-
-	// The pages that are not in the database file yet. A page that the WAL
-	// wrote more than once keeps its last version.
-	pages := map[uint32][]byte{}
-	var commitPages uint32
-	for _, tx := range scan.Transactions {
-		if tx.CommitFrame > boundary {
-			continue
-		}
-		commitPages = tx.CommitPages
-		maps.Copy(pages, pagesOfTransaction(tx))
-	}
-
-	// Copy the database file and make sure it did not move while it was
-	// copied.
-	if err := d.copyVerifiedFile(dst); err != nil {
-		return nil, err
-	}
-
-	// Overlay the pages of the WAL and cut the file to the size the
-	// database has after the commit.
-	if commitPages == 0 {
-		commitPages, err = dbPageCount(dst)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if err := applyPages(dst, d.dbPath, pages, commitPages, d.pageSize); err != nil {
-		return nil, err
 	}
 
 	pos := Position{
@@ -284,11 +376,47 @@ func (d *Driver) copyOfFile(dst string, mode snapshotMode) (*Snapshot, error) {
 	return &Snapshot{Path: dst, Bytes: info.Size()}, nil
 }
 
+// copyOfFrozenFile copies the database file alone.
+//
+// The log was written back entirely when the read mark was taken: the reader
+// ignores the log and the database file stands still while the mark is
+// held. The copy is the file alone.
+//
+// The copy is bound to the generation of the log the mark was taken in: the
+// database file holds every change that was committed in it. The frames that
+// were committed after the boundary belong to the increments that follow the
+// snapshot.
+func (d *Driver) copyOfFrozenFile(dst string, mode snapshotMode, mark *snapshotMark) (*Snapshot, error) {
+	if err := d.copyVerifiedFile(dst); err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(dst)
+	if err != nil {
+		return nil, err
+	}
+	frames := uint64(mark.frames)
+	pos := Position{
+		Salt1:     mark.salt1,
+		Salt2:     mark.salt2,
+		Frame:     frames,
+		WALOffset: walOffset(frames, d.pageSize),
+	}
+	switch mode {
+	case snapshotAnchor:
+		d.openCaptureAt(pos, mark.seq, frames)
+	case snapshotCursor:
+		d.setCursor(pos, mark.seq)
+		d.setWALBoundary(frames, pos.Salt1, pos.Salt2)
+	}
+	return &Snapshot{Path: dst, Bytes: info.Size(), Pos: pos}, nil
+}
+
 // copyVerifiedFile copies the database file to dst.
 //
 // The copy has to be a file that did not move while it was copied: a
 // database that was written in the meantime is torn.
 func (d *Driver) copyVerifiedFile(dst string) error {
+	d.holdCopy()
 	before, err := readBaseline(d.dbPath)
 	if err != nil {
 		return err
@@ -306,20 +434,22 @@ func (d *Driver) copyVerifiedFile(dst string) error {
 	return nil
 }
 
-// pauseCheckpoints stops the checkpoint manager until the returned function
-// is called.
+// copyDatabase copies the database file to dst.
 //
-// The pause is a counter: a copy of the database and an anchor of the chain
-// run at the same time and a flag would give the pause back while the other
-// one still copies the database file.
-func (d *Driver) pauseCheckpoints() func() {
-	d.ckptMu.Lock()
-	defer d.ckptMu.Unlock()
-	d.ckptPaused++
-	return func() {
-		d.ckptMu.Lock()
-		defer d.ckptMu.Unlock()
-		d.ckptPaused--
+// The file may be written while it is copied: the pages the checkpoint writes
+// are the pages of the log that are laid over the copy afterwards.
+func (d *Driver) copyDatabase(dst string) error {
+	d.holdCopy()
+	return copyFile(d.dbPath, dst)
+}
+
+// holdCopy calls the hook of the driver.
+//
+// The tests hold the copy of the database file to write to the database while
+// it runs.
+func (d *Driver) holdCopy() {
+	if d.copyHook != nil {
+		d.copyHook()
 	}
 }
 
@@ -371,39 +501,79 @@ func copyFile(src, dst string) error {
 	return out.Sync()
 }
 
-// applyPages writes the pages of the WAL over the copy of the database file
-// and cuts the file to the size of the database.
+// overlayLog writes the pages of the WAL over the copy of the database file
+// and cuts the file to the size of the database after the commit.
 //
-// A page that the database grew into and that is not in the WAL is taken
-// from the database file itself.
-func applyPages(path, source string, pages map[uint32][]byte, commitPages uint32, pageSize int) error {
+// The pages are read from the log one at a time: the copy does not hold the
+// log in memory.
+func overlayLog(path, source, walPath string, pages map[uint32]int64, commitPages uint32, pageSize int) error {
 	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
 	if err != nil {
 		return fmt.Errorf("driver: open snapshot: %w", err)
 	}
 	defer func() { _ = f.Close() }()
-	for pgno, data := range pages {
-		offset := int64(pgno-1) * int64(pageSize)
-		if _, err := f.WriteAt(data, offset); err != nil {
-			return fmt.Errorf("driver: write page %d: %w", pgno, err)
-		}
+
+	// The copy can be shorter than the database: the checkpoint may have
+	// shrunk the file while it was copied. The pages that are missing are
+	// taken from the database file before the log is laid over them.
+	if err := fillMissing(f, source, int64(commitPages)*int64(pageSize), pageSize); err != nil {
+		return err
 	}
-	// The database has commitPages pages after the commit. Pages beyond that
-	// belong to a database that shrank.
-	size := int64(commitPages) * int64(pageSize)
-	info, err := f.Stat()
+
+	log, err := os.Open(walPath)
 	if err != nil {
-		return fmt.Errorf("driver: stat snapshot: %w", err)
+		return fmt.Errorf("driver: open %s: %w", walPath, err)
 	}
-	if info.Size() < size {
-		if err := copyMissingPages(f, source, info.Size(), size, pageSize); err != nil {
+	defer func() { _ = log.Close() }()
+	buf := make([]byte, pageSize)
+	for pgno, offset := range pages {
+		if _, err := log.ReadAt(buf, offset); err != nil {
+			return fmt.Errorf("driver: read page %d of the WAL: %w", pgno, err)
+		}
+		if err := writePage(f, pgno, buf, pageSize); err != nil {
 			return err
 		}
+	}
+	return cut(f, source, commitPages, pageSize)
+}
+
+// writePage writes a page into the copy of the database file.
+func writePage(f *os.File, pgno uint32, data []byte, pageSize int) error {
+	offset := int64(pgno-1) * int64(pageSize)
+	if _, err := f.WriteAt(data, offset); err != nil {
+		return fmt.Errorf("driver: write page %d: %w", pgno, err)
+	}
+	return nil
+}
+
+// cut trims the copy of the database file to the size the database has after
+// the commit.
+//
+// A copy that is shorter than the database is filled with the pages of the
+// database file: the checkpoint may have shrunk the file while it was
+// copied.
+func cut(f *os.File, source string, commitPages uint32, pageSize int) error {
+	size := int64(commitPages) * int64(pageSize)
+	if err := fillMissing(f, source, size, pageSize); err != nil {
+		return err
 	}
 	if err := f.Truncate(size); err != nil {
 		return fmt.Errorf("driver: cut snapshot: %w", err)
 	}
 	return f.Sync()
+}
+
+// fillMissing copies the pages the copy of the database file is missing from
+// the database file.
+func fillMissing(f *os.File, source string, size int64, pageSize int) error {
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("driver: stat snapshot: %w", err)
+	}
+	if info.Size() >= size {
+		return nil
+	}
+	return copyMissingPages(f, source, info.Size(), size, pageSize)
 }
 
 // copyMissingPages copies the pages the snapshot is missing from the
@@ -437,27 +607,6 @@ func copyMissingPages(dst *os.File, source string, from, to int64, pageSize int)
 		}
 	}
 	return nil
-}
-
-// dbPageCount returns the number of pages the database file holds, as the
-// header of page 1 reports it.
-func dbPageCount(path string) (uint32, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return 0, fmt.Errorf("driver: open %s: %w", path, err)
-	}
-	defer func() { _ = f.Close() }()
-	var head [32]byte
-	if _, err := io.ReadFull(f, head[:]); err != nil {
-		return 0, fmt.Errorf("driver: read %s: %w", path, err)
-	}
-	pages := binary.BigEndian.Uint32(head[28:32])
-	if pages == 0 {
-		// The header of an empty database reports no pages. Its size is
-		// one page.
-		return 1, nil
-	}
-	return pages, nil
 }
 
 // checkIntegrity verifies that a snapshot is a valid database.
