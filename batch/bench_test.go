@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -87,13 +88,63 @@ func benchBatch(b *testing.B, opts ...batch.Option) {
 }
 
 // BenchmarkBatchCommit measures the throughput of the writer for different
-// sizes of a batch.
+// sizes of a batch and for different numbers of concurrent callers.
 func BenchmarkBatchCommit(b *testing.B) {
 	for _, maxBatch := range []int{1, 16, 64, 128, 512} {
 		b.Run(fmt.Sprintf("maxbatch-%d", maxBatch), func(b *testing.B) {
 			benchBatch(b, batch.WithMaxBatchSize(maxBatch))
 		})
 	}
+	for _, n := range []int{1, 16, 256} {
+		b.Run(fmt.Sprintf("concurrency-%d", n), func(b *testing.B) {
+			benchBatchConcurrent(b, n)
+		})
+	}
+}
+
+// benchBatchConcurrent measures the writer with n callers that each wait
+// for the commit of their action.
+func benchBatchConcurrent(b *testing.B, n int) {
+	_, db, _ := benchDriver(b)
+	w, err := batch.New(db)
+	if err != nil {
+		b.Fatalf("New: %v", err)
+	}
+	defer w.Close()
+
+	ctx := context.Background()
+	action := func(tx *batch.Tx) error {
+		_, err := tx.Exec("INSERT INTO t(v) VALUES('x')")
+		return err
+	}
+
+	b.ResetTimer()
+	var wg sync.WaitGroup
+	wg.Add(n)
+	ops := b.N
+	for range n {
+		go func() {
+			defer wg.Done()
+			for range ops {
+				ticket, err := w.Exec(ctx, action)
+				if err != nil {
+					b.Errorf("exec: %v", err)
+					return
+				}
+				if err := ticket.Await(ctx); err != nil {
+					b.Errorf("await: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	b.StopTimer()
+
+	stats := w.Stats()
+	elapsed := b.Elapsed().Seconds()
+	b.ReportMetric(float64(stats.Ops)/elapsed, "ops/s")
+	b.ReportMetric(float64(stats.Batches)/elapsed, "tx/s")
 }
 
 // BenchmarkBatchLinger measures the throughput of the writer for different

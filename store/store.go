@@ -365,9 +365,16 @@ func Open(ctx context.Context, opts ...Option) (*Store, error) {
 	}
 
 	// The writer reports the latency of every write operation it ran: the
-	// histogram of the writes holds them.
+	// histogram of the writes holds them. After a commit the driver writes
+	// the acknowledged frames of the WAL back, so that a steady writer
+	// restarts the log the way SQLite does.
 	bopts := append([]batch.Option{}, cfg.batch...)
-	bopts = append(bopts, batch.WithLatencyObserver(s.writeLatency.observe))
+	bopts = append(bopts,
+		batch.WithLatencyObserver(s.writeLatency.observe),
+		batch.WithAfterCommit(func(ctx context.Context) {
+			s.drv.CheckpointAfterCommit(ctx)
+		}),
+	)
 	s.writer, err = batch.New(s.write, bopts...)
 	if err != nil {
 		_ = s.Close()
@@ -411,9 +418,8 @@ func (s *Store) Write(ctx context.Context, fn func(*batch.Tx) error) (*batch.Tic
 
 // Query runs a query on the read pool.
 //
-// The rows hold a read mark on the log until they are closed. A quiesce and
-// the reclaim of the driver wait for them, so the caller closes the rows as
-// soon as it has them.
+// The rows hold a read mark on the log until they are closed. A quiesce
+// waits for them, so the caller closes the rows as soon as it has them.
 //
 // The read pool holds no transaction and writes nothing: a statement that
 // changes the database fails with the error of SQLite.

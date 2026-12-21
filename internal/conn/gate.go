@@ -14,6 +14,7 @@ package conn
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,8 +28,8 @@ type Gate interface {
 	// Acquire blocks until the gate opens and counts the caller as work in
 	// flight.
 	//
-	// The count grows under the same lock as the check of the gate: a
-	// quiesce cannot miss the work that starts while it drains.
+	// A quiesce cannot miss the work that starts while it drains: the
+	// caller counts itself and rechecks the closed flag.
 	Acquire(ctx context.Context) error
 	// Release reports that the caller is done.
 	Release()
@@ -68,17 +69,24 @@ const drainInterval = 5 * time.Millisecond
 // The gate has two holders: the quiesce of the business and the hold of a
 // checkpoint. Each of them opens the gate on its own, so that the holder
 // never opens a gate that the other one holds.
+//
+// Acquire and Release take the lock-free path while the gate is open. The
+// close of the gate takes the mutex and raises blocked before it drains, so
+// a statement that started during the drain is counted.
 type gate struct {
 	mu sync.Mutex
 	// closed is the quiesce of the business.
 	closed bool
 	// held is the hold of a checkpoint.
 	held bool
+	// blocked is closed or held: the fast path of Acquire reads it without
+	// the mutex.
+	blocked atomic.Bool
 	// resume is closed when the gate opens again.
 	resume chan struct{}
 	// inflight is the number of the transactions and the rows that are in
 	// flight.
-	inflight int
+	inflight atomic.Int64
 }
 
 // NewGate returns the quiescer of the business connections.
@@ -95,6 +103,7 @@ func (g *gate) Quiesce(ctx context.Context) error {
 	if !g.closed {
 		g.block()
 		g.closed = true
+		g.blocked.Store(true)
 	}
 	g.mu.Unlock()
 	return g.drain(ctx)
@@ -121,6 +130,7 @@ func (g *gate) Hold(ctx context.Context) (func(), error) {
 	if !g.held {
 		g.block()
 		g.held = true
+		g.blocked.Store(true)
 	}
 	g.mu.Unlock()
 	if err := g.drain(ctx); err != nil {
@@ -145,23 +155,24 @@ func (g *gate) releaseHold() {
 
 // Quiesced reports whether the gate is closed.
 func (g *gate) Quiesced() bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.blocked()
+	return g.blocked.Load()
 }
 
 // Acquire blocks until the gate opens and counts the caller as work in
 // flight.
 //
-// The count grows under the same lock as the check of the gate: a quiesce
-// that drains the gate cannot miss the work that starts in between.
+// While the gate is open the count grows without the mutex. The caller
+// rechecks the closed flag after the increment: a quiesce that closed the
+// gate in between sees the count and waits for it.
 func (g *gate) Acquire(ctx context.Context) error {
 	for {
-		g.mu.Lock()
-		if !g.blocked() {
-			g.inflight++
-			g.mu.Unlock()
+		if g.tryAcquire() {
 			return nil
+		}
+		g.mu.Lock()
+		if !g.blocked.Load() {
+			g.mu.Unlock()
+			continue
 		}
 		resume := g.resume
 		g.mu.Unlock()
@@ -173,22 +184,36 @@ func (g *gate) Acquire(ctx context.Context) error {
 	}
 }
 
+// tryAcquire counts the caller when the gate is open.
+func (g *gate) tryAcquire() bool {
+	if g.blocked.Load() {
+		return false
+	}
+	g.inflight.Add(1)
+	if !g.blocked.Load() {
+		return true
+	}
+	g.inflight.Add(-1)
+	return false
+}
+
 // Release reports that the caller is done.
 func (g *gate) Release() {
-	g.mu.Lock()
-	if g.inflight > 0 {
-		g.inflight--
+	for {
+		n := g.inflight.Load()
+		if n <= 0 {
+			return
+		}
+		if g.inflight.CompareAndSwap(n, n-1) {
+			return
+		}
 	}
-	g.mu.Unlock()
 }
 
 // drain waits until the work in flight is over.
 func (g *gate) drain(ctx context.Context) error {
 	for {
-		g.mu.Lock()
-		inflight := g.inflight
-		g.mu.Unlock()
-		if inflight == 0 {
+		if g.inflight.Load() == 0 {
 			return nil
 		}
 		select {
@@ -199,9 +224,9 @@ func (g *gate) drain(ctx context.Context) error {
 	}
 }
 
-// blocked reports whether the gate holds the statements back. The caller
+// blockedNow reports whether the gate holds the statements back. The caller
 // holds the lock.
-func (g *gate) blocked() bool {
+func (g *gate) blockedNow() bool {
 	return g.closed || g.held
 }
 
@@ -210,7 +235,7 @@ func (g *gate) blocked() bool {
 // The channel of the waiters is replaced when the gate opens: the waiters of
 // the closed gate wake up.
 func (g *gate) block() {
-	if g.blocked() {
+	if g.blockedNow() {
 		// The gate is closed already: the waiters continue to wait.
 		return
 	}
@@ -219,8 +244,9 @@ func (g *gate) block() {
 
 // open opens the gate when no holder holds it. The caller holds the lock.
 func (g *gate) open() {
-	if g.blocked() {
+	if g.blockedNow() {
 		return
 	}
+	g.blocked.Store(false)
 	close(g.resume)
 }
