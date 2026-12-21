@@ -103,8 +103,9 @@ with it.
 After a commit, the driver writes the acknowledged frames of the WAL back
 when the live log has reached 4 MiB. The writer waits a few milliseconds
 for the acknowledgement of the consumer and skips the checkpoint when it
-does not come. The tick of the driver still checkpoints when the writer is
-idle.
+does not come. After a wait that timed out, later commits skip the wait
+until the acknowledgement moves. The tick of the driver still checkpoints
+when the writer is idle.
 
 The read pool holds no transaction and writes nothing. A statement that
 changes the database fails with the error of SQLite.
@@ -333,8 +334,9 @@ WAL, takes the write lock and writes the whole log back. The write lock
 stops the business writers for the time the checkpoint takes. The readers
 keep running. A reader that holds a read mark keeps the checkpoint from
 writing the whole log back: the reclaim gives up and the next attempt
-waits for the reclaim interval. The stall stays below the busy timeout of
-the connections, so a business write waits instead of failing.
+runs on the next round. A consumer that did not acknowledge the frames in
+time waits for the reclaim interval. The stall stays below the busy
+timeout of the connections, so a business write waits instead of failing.
 
 `Stats` reports the stall and the outcome of the last reclaim. A reclaim that
 gave up is not a failure of the driver: the business was busy, the log is
@@ -342,10 +344,12 @@ given back on the next round and the reason of the attempt is reported in
 `Stats.Reclaim`.
 
 `TruncateOnReclaim` lets the reclaim shrink the WAL file. SQLite does not
-let a truncate run while the write lock is held, so a transaction that is
-committed between the write lock being given back and the truncate is
-written back without being acknowledged. The driver reads the frame count of
-the WAL right before the truncate and gives up when the WAL holds more than
+let a truncate run while the write lock is held, so the write lock is given
+back before the file is shrunk. The statements of the business wait for
+that shrink: a write that runs in between restarts the WAL, and a truncate
+of the new generation drops frames the consumer has not captured. The
+driver reads the salts and the frame count of the WAL right before the
+truncate and gives up when the generation moved or the WAL holds more than
 the acknowledged frames. The feature is off by default.
 
 The consumer may also give the log up itself:
@@ -426,8 +430,8 @@ increments: the frames that cannot be trusted may not keep the database from
 taking them back.
 
 When a reader holds the log, SQLite does not let the driver write the frames
-back. The driver does not take the write lock over and over again: it waits
-for the reclaim interval and it reports the situation in `Stats.LastError`.
+back. The reclaim gives up, the next attempt runs on the next round and the
+driver reports the situation in `Stats.LastError`.
 
 ### Snapshots
 
