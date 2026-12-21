@@ -264,9 +264,8 @@ func TestTheDriverReclaimsTheLogWhenItIsFatal(t *testing.T) {
 // reports a log that it cannot take back.
 //
 // A reader of the business holds its rows: the driver cannot hold the
-// business and cannot write the frames back. The driver does not take the
-// write lock over and over again: it waits for the reclaim interval and it
-// reports the situation instead.
+// business and cannot write the frames back. The driver reports the
+// situation in the error of the driver.
 func TestTheDriverReportsTheLogThatItCannotReclaim(t *testing.T) {
 	d, db, _ := newTestDriver(t,
 		WithQuiescer(conn.NewGate()),
@@ -306,6 +305,55 @@ func TestTheDriverReportsTheLogThatItCannotReclaim(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Errorf("the driver did not report the log it cannot reclaim: %+v", d.Stats())
+}
+
+// TestTheLimitReclaimRetriesWhenAReaderHeldTheLog checks that a log over
+// its limit is reclaimed as soon as the reader that held it is gone.
+func TestTheLimitReclaimRetriesWhenAReaderHeldTheLog(t *testing.T) {
+	d, db, _ := newTestDriver(t,
+		WithQuiescer(conn.NewGate()),
+		WithScanInterval(20*time.Millisecond),
+		WithWALMaxBytes(4*testPageSize),
+		WithReclaimInterval(time.Hour),
+		WithBusyTimeout(200*time.Millisecond),
+	)
+	createTable(t, db)
+
+	rows, err := db.Query("SELECT count(*) FROM t")
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		t.Fatal("the query returned no row")
+	}
+
+	for range 20 {
+		insert(t, db, "a")
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st := d.Stats()
+		if !st.Reclaim.Done && strings.Contains(st.Reclaim.Reason, "the checkpoint could not write the whole WAL back") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	st := d.Stats()
+	if st.Reclaim.Done || !strings.Contains(st.Reclaim.Reason, "the checkpoint could not write the whole WAL back") {
+		t.Fatalf("the reclaim did not give up while a reader held the log: %+v", st.Reclaim)
+	}
+
+	rows.Close()
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if d.Stats().Reclaim.Done {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Errorf("the reclaim did not retry after the reader left: %+v", d.Stats().Reclaim)
 }
 
 // TestTheDriverKeepsTheFramesThatTheConsumerDidNotAcknowledge checks that

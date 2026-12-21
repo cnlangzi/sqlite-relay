@@ -473,3 +473,65 @@ func TestTheWritePathCheckpointStaysBehindTheAck(t *testing.T) {
 		}
 	}
 }
+
+// TestTheWritePathDoesNotWaitOnEveryCommitWhenTheAckIsBehind checks that a
+// consumer whose acknowledgement stays behind does not add the checkpoint
+// wait to every later write.
+func TestTheWritePathDoesNotWaitOnEveryCommitWhenTheAckIsBehind(t *testing.T) {
+	st, _ := newTestStore(t,
+		WithScanInterval(10*time.Millisecond),
+		WithReclaimBytes(1<<30),
+		WithReclaimInterval(time.Hour),
+		WithBatch(batch.WithMaxLinger(0)),
+	)
+	createTable(t, st)
+	ctx := context.Background()
+
+	payload := make([]byte, 8<<10)
+	for i := range payload {
+		payload[i] = 'y'
+	}
+	value := string(payload)
+
+	write := func() time.Duration {
+		start := time.Now()
+		ticket, err := st.Write(ctx, func(tx *batch.Tx) error {
+			_, err := tx.Exec("INSERT INTO t(v) VALUES(?)", value)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if err := ticket.Await(ctx); err != nil {
+			t.Fatalf("the action failed: %v", err)
+		}
+		return time.Since(start)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for st.Stats().Driver.WALLiveBytes < checkpointBytes {
+		if time.Now().After(deadline) {
+			t.Fatal("the live WAL did not reach the checkpoint threshold")
+		}
+		write()
+	}
+
+	// The first commit that meets the threshold waits for the
+	// acknowledgement. Later commits skip that wait.
+	_ = write()
+	start := time.Now()
+	const n = 20
+	for range n {
+		write()
+	}
+	elapsed := time.Since(start)
+	if elapsed >= time.Duration(n)*5*time.Millisecond {
+		t.Errorf("%d writes took %v, want the checkpoint wait skipped", n, elapsed)
+	}
+	stt := st.Stats().Driver
+	if stt.BackfillFrames >= 0 &&
+		stt.AckPosition.Frame > 0 &&
+		uint64(stt.BackfillFrames) > stt.AckPosition.Frame {
+		t.Fatalf("nBackfill %d is ahead of the acknowledged frame %d", stt.BackfillFrames, stt.AckPosition.Frame)
+	}
+}

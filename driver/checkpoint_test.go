@@ -9,10 +9,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cnlangzi/sqlite-relay/internal/conn"
+	"github.com/cnlangzi/sqlite-relay/internal/wal"
 )
 
 // TestBackfillNeverPassesAck is the core invariant of the driver: SQLite
@@ -175,6 +177,52 @@ func TestCheckpointStaysBehindTheAckAfterTheWALRestarts(t *testing.T) {
 	d.CheckpointAfterCommit(context.Background())
 	if got := d.Stats().BackfillFrames; got > 0 {
 		t.Fatalf("the write-path checkpoint wrote back %d frames of the new generation before the consumer acknowledged them", got)
+	}
+}
+
+// TestTheWritePathCheckpointDoesNotWaitOnEveryCommit checks that a consumer
+// whose acknowledgement stays behind does not stall every later commit.
+//
+// The first commit that meets the checkpoint threshold waits for the
+// acknowledgement. Later commits skip that wait until the acknowledgement
+// moves, and they still leave the unacknowledged frames in the log.
+func TestTheWritePathCheckpointDoesNotWaitOnEveryCommit(t *testing.T) {
+	d, db, _ := newTestDriver(t,
+		WithScanInterval(time.Hour),
+		WithReclaimBytes(1<<30),
+		WithReclaimInterval(time.Hour),
+	)
+	createTable(t, db)
+
+	payload := make([]byte, 8<<10)
+	for i := range payload {
+		payload[i] = 'x'
+	}
+	value := string(payload)
+	for d.Stats().WALLiveBytes < defaultCheckpointBytes {
+		insert(t, db, value)
+	}
+
+	start := time.Now()
+	d.CheckpointAfterCommit(context.Background())
+	first := time.Since(start)
+	if first < defaultCheckpointWait-time.Millisecond {
+		t.Fatalf("the first write-path checkpoint took %v, want the wait for the acknowledgement", first)
+	}
+	if got := d.Stats().BackfillFrames; got > 0 {
+		t.Fatalf("the write-path checkpoint wrote back %d frames before the consumer acknowledged them", got)
+	}
+
+	start = time.Now()
+	for range 20 {
+		d.CheckpointAfterCommit(context.Background())
+	}
+	later := time.Since(start)
+	if later >= defaultCheckpointWait {
+		t.Errorf("20 later write-path checkpoints took %v, want the wait skipped", later)
+	}
+	if got := d.Stats().BackfillFrames; got > 0 {
+		t.Fatalf("a later write-path checkpoint wrote back %d frames before the consumer acknowledged them", got)
 	}
 }
 
@@ -783,6 +831,205 @@ func TestTheReclaimThatGaveUpIsNotTheErrorOfTheDriver(t *testing.T) {
 	}
 	if st.LastError != "" {
 		t.Errorf("the driver holds the error %q after a reclaim that worked", st.LastError)
+	}
+}
+
+// TestTruncateLeavesARestartedWALAlone checks that a truncate does not
+// shrink a WAL that a write restarted after the reclaim gave the write lock
+// back.
+//
+// The new generation holds frames the consumer has not captured yet. A
+// truncate that only compared the frame count would drop them: the new
+// generation is smaller than the one that was reclaimed.
+func TestTruncateLeavesARestartedWALAlone(t *testing.T) {
+	d, db, path := newTestDriver(t,
+		WithScanInterval(time.Hour),
+		WithReclaimBytes(1<<30),
+		WithReclaimInterval(time.Hour),
+		WithTruncateOnReclaim(true),
+	)
+	createTable(t, db)
+	insert(t, db, "before")
+	ackAll(t, d)
+
+	hdr, err := wal.ReadHeader(path + "-wal")
+	if err != nil {
+		t.Fatalf("the WAL header: %v", err)
+	}
+	res, err := d.reclaim(context.Background(), false)
+	if err != nil {
+		t.Fatalf("reclaim: %v", err)
+	}
+	if !res.Done {
+		t.Fatalf("the reclaim did not write the log back: %+v", res)
+	}
+
+	insert(t, db, "after")
+	after, err := wal.ReadHeader(path + "-wal")
+	if err != nil {
+		t.Fatalf("the WAL header after the restart: %v", err)
+	}
+	if after.Salt1 == hdr.Salt1 && after.Salt2 == hdr.Salt2 {
+		t.Fatal("the WAL did not restart")
+	}
+	log, err := d.walFrameCount(context.Background())
+	if err != nil {
+		t.Fatalf("the frame count: %v", err)
+	}
+	if log == 0 {
+		t.Fatal("the restarted WAL holds no frame")
+	}
+
+	truncated, err := d.truncate(context.Background(), uint64(log)+10, hdr.Salt1, hdr.Salt2)
+	if err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	if truncated {
+		t.Fatal("the truncate shrunk the generation that the write started")
+	}
+	got, err := d.walFrameCount(context.Background())
+	if err != nil {
+		t.Fatalf("the frame count: %v", err)
+	}
+	if got != log {
+		t.Fatalf("the WAL holds %d frames, want %d", got, log)
+	}
+
+	batch, err := d.Scan(context.Background())
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(batch.Changes) == 0 {
+		t.Fatal("the increment of the restarted WAL was lost")
+	}
+}
+
+// TestTheTruncateDoesNotDropAWriteThatRunsDuringTheReclaim checks that a
+// write that runs while the reclaim shrinks the WAL is still captured.
+//
+// SQLite restarts the WAL on that write. A truncate of the new generation
+// drops the frames, and the capture never sees the increment.
+func TestTheTruncateDoesNotDropAWriteThatRunsDuringTheReclaim(t *testing.T) {
+	d, db, _ := newTestDriver(t,
+		WithScanInterval(time.Hour),
+		WithReclaimBytes(1<<30),
+		WithReclaimInterval(time.Hour),
+		WithTruncateOnReclaim(true),
+		WithBusyTimeout(2*time.Second),
+	)
+	createTable(t, db)
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	var written atomic.Int64
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if _, err := db.Exec("INSERT INTO t(v) VALUES('concurrent')"); err != nil {
+				t.Errorf("insert: %v", err)
+				return
+			}
+			written.Add(1)
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	captured := 0
+	for time.Now().Before(deadline) {
+		batch, err := d.Scan(context.Background())
+		if err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("Scan: %v", err)
+		}
+		captured += len(batch.Changes)
+		if len(batch.Changes) > 0 {
+			if err := d.CaptureAck(context.Background(), batch.To); err != nil {
+				close(stop)
+				wg.Wait()
+				t.Fatalf("CaptureAck: %v", err)
+			}
+		}
+		if _, err := d.reclaim(context.Background(), false); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("reclaim: %v", err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+
+	for {
+		batch, err := d.Scan(context.Background())
+		if err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		if len(batch.Changes) == 0 {
+			break
+		}
+		captured += len(batch.Changes)
+		if err := d.CaptureAck(context.Background(), batch.To); err != nil {
+			t.Fatalf("CaptureAck: %v", err)
+		}
+	}
+
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if written.Load() != int64(n) {
+		t.Fatalf("the table holds %d rows, the writer committed %d", n, written.Load())
+	}
+	// The CREATE TABLE is a transaction of its own.
+	if captured != n+1 {
+		t.Fatalf("the capture handed out %d changes, the database holds %d rows", captured, n)
+	}
+}
+
+// TestTheReclaimRetriesWhenAReaderHeldTheLog checks that a reclaim a reader
+// held back runs again before the reclaim interval has passed.
+func TestTheReclaimRetriesWhenAReaderHeldTheLog(t *testing.T) {
+	d, db, _ := newTestDriver(t,
+		WithQuiescer(conn.NewGate()),
+		WithScanInterval(time.Hour),
+		WithReclaimBytes(1),
+		WithReclaimInterval(time.Hour),
+		WithBusyTimeout(200*time.Millisecond),
+	)
+	createTable(t, db)
+
+	rows, err := db.Query("SELECT count(*) FROM t")
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		t.Fatal("the query returned no row")
+	}
+	insert(t, db, "a")
+	ackAll(t, d)
+
+	d.maybeReclaim(context.Background())
+	st := d.Stats()
+	if st.Reclaim.Done {
+		t.Fatalf("the reclaim wrote the log back while a reader held it: %+v", st.Reclaim)
+	}
+	if !strings.Contains(st.Reclaim.Reason, "the checkpoint could not write the whole WAL back") {
+		t.Fatalf("the reclaim does not explain that a reader holds the log: %+v", st.Reclaim)
+	}
+
+	rows.Close()
+	d.maybeReclaim(context.Background())
+	st = d.Stats()
+	if !st.Reclaim.Done {
+		t.Errorf("the reclaim did not retry after the reader left: %+v", st.Reclaim)
 	}
 }
 
