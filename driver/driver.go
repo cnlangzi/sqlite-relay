@@ -398,6 +398,10 @@ type Driver struct {
 
 	// markHook is called while a snapshot takes its read mark. The tests
 	// write to the database while the mark is taken.
+	//
+	// The hook runs under the lock of the checkpoint manager: it may write
+	// to the database through the business connections, it may not call a
+	// method of the driver that takes the lock itself.
 	markHook func()
 
 	ctx       context.Context

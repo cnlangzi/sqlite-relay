@@ -13,6 +13,13 @@ import (
 	"github.com/cnlangzi/sqlite-relay/internal/wal"
 )
 
+// errWALResetDuringMark reports that the WAL was reset while the read mark of
+// a snapshot was taken.
+//
+// The mark belongs to one generation of the log: a snapshot that took its mark
+// across the reset of the log is taken again.
+var errWALResetDuringMark = errors.New("driver: the WAL was reset while the read mark was taken")
+
 // Snapshot is a consistent copy of the database at a given capture position.
 type Snapshot struct {
 	// Path is the file the snapshot was written to.
@@ -292,7 +299,7 @@ func (d *Driver) markOn(ctx context.Context, conn *sql.Conn) (*snapshotMark, err
 		// no generation of the log.
 		_ = tx.Rollback()
 		cancel()
-		return nil, errors.New("driver: the WAL was reset while the read mark was taken")
+		return nil, errWALResetDuringMark
 	}
 	mark := &snapshotMark{
 		conn:          conn,
@@ -363,7 +370,7 @@ func (d *Driver) copyOnce(ctx context.Context, dst string, mode snapshotMode) (*
 	// The mark and the reader have to work on the same generation of the
 	// log: a reset of the log between them leaves the mark behind.
 	if mark.salt1 != reader.Header().Salt1 || mark.salt2 != reader.Header().Salt2 {
-		return nil, errors.New("driver: the WAL was reset while the read mark was taken")
+		return nil, errWALResetDuringMark
 	}
 
 	// The pages of the log that are not in the database file yet. A page
@@ -539,6 +546,11 @@ func (d *Driver) holdCopy() {
 //
 // The tests write to the database while the read mark of a snapshot is
 // taken.
+//
+// The hook runs under the lock of the checkpoint manager. A hook that calls
+// a method of the driver that takes the lock itself waits for a lock that
+// the hook itself holds: it may write to the database through the business
+// connections only.
 func (d *Driver) holdMark() {
 	if d.markHook != nil {
 		d.markHook()
