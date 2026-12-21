@@ -537,19 +537,8 @@ func (w *Writer) nextBatch() ([]*pending, bool) {
 		}
 	}
 	w.mu.Lock()
-	n := len(w.queue)
-	if n > w.cfg.maxBatchSize {
-		n = w.cfg.maxBatchSize
-	}
-	batch := make([]*pending, n)
-	copy(batch, w.queue[:n])
-	if n == len(w.queue) {
-		w.queue = nil
-	} else {
-		rest := make([]*pending, len(w.queue)-n)
-		copy(rest, w.queue[n:])
-		w.queue = rest
-	}
+	batch := w.queue
+	w.queue = nil
 	w.notifyLocked()
 	w.mu.Unlock()
 	return batch, true
@@ -712,21 +701,16 @@ func (w *Writer) dispatch(batch []*pending) {
 // autocommit.
 func connAutoCommit(conn *sql.Conn) (bool, error) {
 	var auto bool
-	var found bool
 	err := conn.Raw(func(dc any) error {
 		c, ok := dc.(interface{ AutoCommit() bool })
 		if !ok {
 			return fmt.Errorf("batch: the connection does not report autocommit")
 		}
 		auto = c.AutoCommit()
-		found = true
 		return nil
 	})
 	if err != nil {
 		return false, err
-	}
-	if !found {
-		return false, errors.New("batch: the connection does not report autocommit")
 	}
 	return auto, nil
 }
