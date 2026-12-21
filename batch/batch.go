@@ -110,7 +110,8 @@ type config struct {
 	// latencyObservers watch the latencies of the actions that ran.
 	latencyObservers []func(time.Duration)
 	// afterCommit runs on the goroutine of the writer after a batch
-	// committed and before the next batch begins.
+	// committed and before the next batch begins. The tickets of the batch
+	// are settled before it runs: the caller does not wait for it.
 	afterCommit func(context.Context)
 }
 
@@ -190,6 +191,9 @@ func WithLatencyObserver(f func(time.Duration)) Option {
 // The callback runs on the goroutine of the writer, after the commit of a
 // batch and before the next batch begins. It must not panic. A batch that
 // did not commit does not call it.
+//
+// The tickets of the batch are settled before the callback runs: the caller
+// of the batch does not wait for it.
 //
 // Several callbacks may be added: every one of them is called, in the order
 // they were set.
@@ -687,14 +691,14 @@ func (w *Writer) dispatch(batch []*pending) {
 	} else {
 		_ = tx.Rollback()
 	}
-	if !rolledBack && failure == nil && w.cfg.afterCommit != nil {
-		w.cfg.afterCommit(w.ctx)
-	}
-	w.reportLatencies(batch)
 	if rolledBack {
 		w.settleFailure(batch, failure, failed)
 	}
+	w.reportLatencies(batch)
 	w.settle(batch)
+	if !rolledBack && failure == nil && w.cfg.afterCommit != nil {
+		w.cfg.afterCommit(w.ctx)
+	}
 }
 
 // connAutoCommit reports whether the connection of the batch is back in

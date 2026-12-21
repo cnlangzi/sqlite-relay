@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 )
 
@@ -232,10 +233,25 @@ func (r *Reader) readFrame() (*Frame, error) {
 // dropped. The reader is left positioned just past the last commit frame, so
 // that a later scan re-reads the uncommitted tail.
 func (r *Reader) Scan() (*Scan, error) {
+	return r.ScanUpTo(math.MaxUint64)
+}
+
+// ScanUpTo reads the WAL from the current position up to the given frame and
+// returns the committed transactions that follow.
+//
+// The scan stops at the frame the limit names: a writer that keeps appending
+// does not keep the scan running forever. The frames that follow the limit
+// belong to the next scan.
+//
+// The scan stops at the first frame that fails validation. Frames that follow
+// the last commit frame belong to a transaction that never committed and are
+// dropped. The reader is left positioned just past the last commit frame, so
+// that a later scan re-reads the uncommitted tail.
+func (r *Reader) ScanUpTo(limit uint64) (*Scan, error) {
 	scan := &Scan{Header: r.hdr}
 	var pending []Frame
 
-	truncated, err := r.scanFrames(func(f *Frame) error {
+	truncated, err := r.scanFrames(limit, func(f *Frame) error {
 		// The page image of the frame is the buffer of the reader: the
 		// scan keeps it.
 		f.Data = append([]byte(nil), f.Data...)
@@ -264,17 +280,18 @@ func (r *Reader) Scan() (*Scan, error) {
 	return scan, nil
 }
 
-// scanFrames reads the frames of the WAL from the current position and calls
-// the given function for every frame.
+// scanFrames reads the frames of the WAL from the current position up to the
+// given frame and calls the given function for every frame.
 //
-// The scan stops at the first frame that fails validation: the frames that
-// follow it are not read. The reader is left positioned just past the last
-// commit frame, so that a later scan re-reads the uncommitted tail.
+// The scan stops at the frame the limit names and at the first frame that
+// fails validation: the frames that follow it are not read. The reader is
+// left positioned just past the last commit frame, so that a later scan
+// re-reads the uncommitted tail.
 //
 // The page image of the frame is the buffer of the reader: the function has
 // to keep it if it needs it.
-func (r *Reader) scanFrames(fn func(f *Frame) error) (truncated bool, err error) {
-	for {
+func (r *Reader) scanFrames(limit uint64, fn func(f *Frame) error) (truncated bool, err error) {
+	for r.next <= limit {
 		f, e := r.readFrame()
 		if e != nil {
 			if errors.Is(e, io.EOF) {
