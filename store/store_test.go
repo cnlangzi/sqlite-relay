@@ -470,12 +470,16 @@ func TestTheWritePathCheckpointStaysBehindTheAck(t *testing.T) {
 	}
 	value := string(payload)
 	bound := 5*time.Millisecond + commit
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	// The loop ends when the writer has written its bytes: the writes are
+	// not held back by the checkpoint, the log of the database grows all the
+	// same.
+	var written int64
+	for written < 32<<20 {
 		elapsed := write(value)
 		if elapsed > bound+20*time.Millisecond {
 			t.Errorf("a write took %v, want at most %v", elapsed, bound)
 		}
+		written += int64(len(payload))
 		stt := st.Stats().Driver
 		if stt.BackfillFrames >= 0 &&
 			stt.AckPosition.Salt1 == stt.CaptureCursor.Salt1 &&
