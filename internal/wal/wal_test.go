@@ -93,6 +93,44 @@ func openReader(t *testing.T, path string) *Reader {
 	return r
 }
 
+// TestScanUpToStopsAtTheLimit checks that a scan stops at the frame the
+// limit names.
+//
+// A writer that keeps appending does not keep the scan running: the frames
+// that follow the limit belong to the next scan.
+func TestScanUpToStopsAtTheLimit(t *testing.T) {
+	dir := t.TempDir()
+	b := newBuilder()
+	b.frame(1, 3, 'a') // transaction 1, commit
+	b.frame(2, 3, 'b') // transaction 2, commit
+	b.frame(3, 3, 'c') // transaction 3, commit
+	path := b.write(t, dir)
+
+	r := openReader(t, path)
+	scan, err := r.ScanUpTo(2)
+	if err != nil {
+		t.Fatalf("ScanUpTo: %v", err)
+	}
+	if len(scan.Transactions) != 2 {
+		t.Fatalf("got %d transactions, want 2", len(scan.Transactions))
+	}
+	if scan.CommitFrame != 2 {
+		t.Errorf("scan commit frame = %d, want 2", scan.CommitFrame)
+	}
+
+	// The frames that follow the limit belong to the next scan.
+	scan, err = r.ScanUpTo(3)
+	if err != nil {
+		t.Fatalf("ScanUpTo: %v", err)
+	}
+	if len(scan.Transactions) != 1 {
+		t.Fatalf("got %d transactions, want 1", len(scan.Transactions))
+	}
+	if scan.Transactions[0].CommitFrame != 3 {
+		t.Errorf("commit frame = %d, want 3", scan.Transactions[0].CommitFrame)
+	}
+}
+
 func TestScanStopsAtUncommittedTail(t *testing.T) {
 	dir := t.TempDir()
 	b := newBuilder()
