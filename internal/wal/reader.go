@@ -65,6 +65,10 @@ type Reader struct {
 	next  uint64
 	off   int64
 
+	// scratch holds the page image of the frame that is read. The buffer is
+	// reused by the next frame.
+	scratch []byte
+
 	// commitFrame is the last commit frame the reader has seen. The reader
 	// always resumes there, so that a transaction is never split across two
 	// scans and a torn tail frame is read again once it has been rewritten.
@@ -187,7 +191,23 @@ func (r *Reader) RewindTo(frame uint64) error {
 // nextFrame reads and validates the frame at the current position. It
 // returns io.EOF at the end of the file and ErrInvalidFrame for a frame that
 // fails validation.
+//
+// The page image of the frame is a copy of its own: the buffer of the reader
+// is reused by the next frame.
 func (r *Reader) nextFrame() (*Frame, error) {
+	f, err := r.readFrame()
+	if err != nil {
+		return nil, err
+	}
+	f.Data = append([]byte(nil), f.Data...)
+	return f, nil
+}
+
+// readFrame reads and validates the frame at the current position.
+//
+// The page image of the frame is the buffer of the reader: the next frame
+// overwrites it.
+func (r *Reader) readFrame() (*Frame, error) {
 	var head [FrameHeaderSize]byte
 	if _, err := io.ReadFull(r.file, head[:]); err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
@@ -195,7 +215,10 @@ func (r *Reader) nextFrame() (*Frame, error) {
 		}
 		return nil, err
 	}
-	data := make([]byte, r.hdr.PageSize)
+	if len(r.scratch) < int(r.hdr.PageSize) {
+		r.scratch = make([]byte, r.hdr.PageSize)
+	}
+	data := r.scratch[:r.hdr.PageSize]
 	if _, err := io.ReadFull(r.file, data); err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 			return nil, io.EOF
