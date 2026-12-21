@@ -278,6 +278,57 @@ func TestTheSnapshotOfALogThatWasWrittenBackEntirely(t *testing.T) {
 	}
 }
 
+// TestTheSnapshotIsTakenAgainWhenTheLogIsResetWhileTheMarkIsTaken checks
+// that a snapshot is taken again when the log is reset while the read mark
+// is taken.
+//
+// The reader of a log that was written back entirely ignores the log: the
+// reset of the log does not wait for it. The mark of the snapshot belongs
+// to the generation of the log that was there when it was taken: a mark
+// that spans two generations is void and the snapshot is taken again.
+func TestTheSnapshotIsTakenAgainWhenTheLogIsResetWhileTheMarkIsTaken(t *testing.T) {
+	d, db, _ := newTestDriver(t, WithScanInterval(10*time.Millisecond))
+	createTable(t, db)
+	for range 10 {
+		insert(t, db, "a")
+	}
+	acknowledge(t, d)
+	// The log was written back entirely: the reader of the log ignores it
+	// and the next write starts a new generation of it.
+	waitForFullBackfill(t, d)
+
+	// The business writes while the read mark is taken: the log is reset and
+	// the transaction is committed in the new generation of it. The hook runs
+	// on every attempt of the snapshot: the driver takes the snapshot again.
+	var calls int
+	var once sync.Once
+	d.markHook = func() {
+		calls++
+		once.Do(func() { insert(t, db, "b") })
+	}
+
+	path := filepath.Join(t.TempDir(), "snapshot.db")
+	if _, err := d.Snapshot(context.Background(), path); err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if calls < 2 {
+		t.Errorf("the snapshot took the read mark %d times, want the attempt that the reset voided and the one that came out", calls)
+	}
+	// The transaction of the new generation is in the baseline: it is not
+	// lost and it is not handed out again.
+	rows := readRows(t, path)
+	if len(rows) != 11 {
+		t.Fatalf("the snapshot holds %d rows (%v), want the 11 rows of the database", len(rows), rows)
+	}
+	batch, err := d.Scan(context.Background())
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(batch.Changes) != 0 {
+		t.Errorf("the capture handed out %d increments that the baseline holds", len(batch.Changes))
+	}
+}
+
 // TestTheSnapshotKeepsItsReadMarkWhenTheCallerGivesUp checks that a
 // snapshot that is given up stays the state of the database at its boundary.
 //
@@ -450,6 +501,24 @@ func waitForBackfill(t *testing.T, d *Driver, frames int) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("the log was written back to frame %d, want %d", d.Stats().BackfillFrames, frames)
+}
+
+// waitForFullBackfill waits until the log was written back entirely.
+//
+// The reader of such a log ignores the log and the next write starts a new
+// generation of it.
+func waitForFullBackfill(t *testing.T, d *Driver) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		stats := d.Stats()
+		if stats.WALFrames > 0 && stats.BackfillFrames == stats.WALFrames {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	stats := d.Stats()
+	t.Fatalf("the log was written back to frame %d of %d, want it written back entirely", stats.BackfillFrames, stats.WALFrames)
 }
 
 // waitForReclaim waits until the driver tried to give the space of the log
