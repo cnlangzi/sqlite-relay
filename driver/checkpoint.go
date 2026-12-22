@@ -451,6 +451,10 @@ type reclaimResult struct {
 	Frames int
 	// Truncated reports whether the WAL file was shrunk.
 	Truncated bool
+	// skipped reports that a snapshot held the log: the attempt took no
+	// write lock and it did not wait for the consumer. The next attempt may
+	// run on the next round.
+	skipped bool
 }
 
 // reclaim gives the WAL space back to SQLite.
@@ -498,7 +502,7 @@ func (d *Driver) reclaim(ctx context.Context, force bool) (reclaimResult, error)
 	// The check comes before the wait for the acknowledgement: a long copy
 	// holds the tick up for the whole timeout of the wait.
 	if d.snapshotHoldsLog() {
-		return reclaimResult{Reason: "a snapshot holds the write-ahead log"}, nil
+		return reclaimResult{Reason: "a snapshot holds the write-ahead log", skipped: true}, nil
 	}
 
 	// The frames the consumer has to acknowledge before the WAL can be
@@ -529,7 +533,7 @@ func (d *Driver) reclaim(ctx context.Context, force bool) (reclaimResult, error)
 	// A snapshot took its mark while the reclaim waited for the
 	// acknowledgement.
 	if d.snapshotHoldsLog() {
-		return reclaimResult{Reason: "a snapshot holds the write-ahead log"}, nil
+		return reclaimResult{Reason: "a snapshot holds the write-ahead log", skipped: true}, nil
 	}
 
 	// SQLite does not let a truncate run while the write lock is held. The

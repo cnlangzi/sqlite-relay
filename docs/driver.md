@@ -472,7 +472,8 @@ running while the snapshot copies the database file: the frames that are older
 than the boundary go back into the database file. The reclaim does not run
 while the snapshot holds the log: it could not write the whole log back and
 it would stop the business writers for nothing. The reason of the attempt is
-reported in `Stats.Reclaim`.
+reported in `Stats.Reclaim`. The skipped attempt took no write lock: the
+reclaim runs again as soon as the snapshot gave the log back.
 
 The read mark belongs to one generation of the log. The reader of a log that
 was written back entirely ignores the log, and the reset of the log does not

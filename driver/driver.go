@@ -319,6 +319,10 @@ type Driver struct {
 	seq           uint64
 	walHighWater  int64
 	lastReclaim   time.Time
+	// reclaimSkipped reports that the last reclaim was skipped because a
+	// snapshot held the log: the attempt took no write lock and the next
+	// attempt may run on the next round.
+	reclaimSkipped bool
 	// ckptAckMissed reports that a write-path checkpoint waited for the
 	// acknowledgement of the consumer and the acknowledgement did not
 	// come. Later commits skip the wait until the acknowledgement moves.
@@ -1546,6 +1550,7 @@ func (d *Driver) maybeReclaim(ctx context.Context) {
 	last := d.lastReclaim
 	done := d.reclaimStats.Done
 	attempted := !d.reclaimStats.At.IsZero()
+	skipped := d.reclaimSkipped
 	d.mu.Unlock()
 	if time.Since(last) < d.cfg.ReclaimInterval {
 		if size < d.cfg.ReclaimBytes {
@@ -1555,8 +1560,9 @@ func (d *Driver) maybeReclaim(ctx context.Context) {
 		}
 		// The last attempt did not write the log back: the next attempt
 		// waits for the reclaim interval, the writers are not blocked over
-		// and over again.
-		if attempted && !done {
+		// and over again. A reclaim that was skipped took no write lock: it
+		// may run on the next round.
+		if attempted && !done && !skipped {
 			return
 		}
 	}
@@ -1625,22 +1631,31 @@ func (d *Driver) maybeLimitReclaim(ctx context.Context) bool {
 	}
 	// The frames were not written back. The next attempt waits for the
 	// reclaim interval: the business writers are not blocked over and over
-	// again.
-	d.mu.Lock()
-	d.nextForce = time.Now().Add(d.cfg.ReclaimInterval)
-	d.mu.Unlock()
+	// again. A reclaim that was skipped took no write lock: it may run on
+	// the next round.
+	if !res.skipped {
+		d.mu.Lock()
+		d.nextForce = time.Now().Add(d.cfg.ReclaimInterval)
+		d.mu.Unlock()
+	}
 	d.recordError(fmt.Errorf("driver: the write-ahead log holds %d bytes, the limit is %d bytes and the reclaim did not free the space", size, d.cfg.WALMaxBytes))
 	return true
 }
 
 // noteReclaim remembers the outcome of a reclaim.
 //
-// A reclaim that gave up is not a failure of the driver: the business was
-// busy and the log is given back on the next round. The outcome of the
-// attempt is reported in the statistics of the reclaim.
+// A reclaim that gave up is not a failure of the driver: the log is given
+// back when the reclaim interval has passed. The outcome of the attempt is
+// reported in the statistics of the reclaim.
+//
+// A reclaim that was skipped took no write lock and it did not wait for the
+// consumer: it does not start the interval of the next attempt.
 func (d *Driver) noteReclaim(res reclaimResult, err error) {
 	d.mu.Lock()
-	d.lastReclaim = time.Now()
+	d.reclaimSkipped = res.skipped
+	if !res.skipped {
+		d.lastReclaim = time.Now()
+	}
 	d.mu.Unlock()
 	d.setReclaimStats(res)
 	d.recordError(err)

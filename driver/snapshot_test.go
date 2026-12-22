@@ -474,7 +474,9 @@ func TestTheReclaimDoesNotRunWhileASnapshotHoldsTheLog(t *testing.T) {
 	d, db, _ := newTestDriver(t,
 		WithScanInterval(time.Hour),
 		WithReclaimBytes(1),
-		WithReclaimInterval(200*time.Millisecond),
+		// The reclaim does not wait for the interval after a snapshot: the
+		// skipped attempt took no write lock.
+		WithReclaimInterval(time.Hour),
 	)
 	createTable(t, db)
 	insert(t, db, "a")
@@ -514,13 +516,12 @@ func TestTheReclaimDoesNotRunWhileASnapshotHoldsTheLog(t *testing.T) {
 	}
 
 	// The snapshot gives the log back: the reclaim writes it back. The
-	// reclaim waits for the interval before it tries again.
+	// skipped attempt took no write lock, so the next round may reclaim.
 	hold.resume()
 	if err := <-done; err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}
 	ackAll(t, d)
-	time.Sleep(250 * time.Millisecond)
 	d.maybeReclaim(context.Background())
 	stats = d.Stats()
 	if !stats.Reclaim.Done {
