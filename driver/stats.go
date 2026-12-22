@@ -103,6 +103,10 @@ type Stats struct {
 	// transactions that no notification announced. The periodic scan of the
 	// driver found those transactions on its own.
 	ScanCompensations uint64
+	// ReclaimWriteLocks is the number of times a reclaim took the write
+	// lock of the database. The lock stops the business writers for the
+	// time the checkpoint takes.
+	ReclaimWriteLocks uint64
 	// Checkpoint describes the last checkpoint.
 	Checkpoint CheckpointStats
 	// Reclaim describes the last reclaim.

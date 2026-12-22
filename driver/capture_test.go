@@ -308,13 +308,17 @@ func TestTheDriverReportsTheLogThatItCannotReclaim(t *testing.T) {
 }
 
 // TestTheLimitReclaimRetriesWhenAReaderHeldTheLog checks that a log over
-// its limit is reclaimed as soon as the reader that held it is gone.
+// its limit is reclaimed after the reader that held it is gone.
+//
+// The reader holds the log: the reclaim gives up and the next attempt waits
+// for the reclaim interval. The business writers are not blocked over and
+// over again.
 func TestTheLimitReclaimRetriesWhenAReaderHeldTheLog(t *testing.T) {
 	d, db, _ := newTestDriver(t,
 		WithQuiescer(conn.NewGate()),
-		WithScanInterval(20*time.Millisecond),
+		WithScanInterval(time.Hour),
 		WithWALMaxBytes(4*testPageSize),
-		WithReclaimInterval(time.Hour),
+		WithReclaimInterval(time.Second),
 		WithBusyTimeout(200*time.Millisecond),
 	)
 	createTable(t, db)
@@ -332,22 +336,27 @@ func TestTheLimitReclaimRetriesWhenAReaderHeldTheLog(t *testing.T) {
 		insert(t, db, "a")
 	}
 
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		st := d.Stats()
-		if !st.Reclaim.Done && strings.Contains(st.Reclaim.Reason, "the checkpoint could not write the whole WAL back") {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	d.maybeLimitReclaim(context.Background())
 	st := d.Stats()
 	if st.Reclaim.Done || !strings.Contains(st.Reclaim.Reason, "the checkpoint could not write the whole WAL back") {
 		t.Fatalf("the reclaim did not give up while a reader held the log: %+v", st.Reclaim)
 	}
 
+	// The reader holds the log: the next rounds do not take the write lock
+	// again. The reclaim waits for the interval.
+	locks := st.ReclaimWriteLocks
+	for range 5 {
+		d.maybeLimitReclaim(context.Background())
+	}
+	if got := d.Stats().ReclaimWriteLocks; got != locks {
+		t.Errorf("the reclaim took the write lock %d times in five rounds, want none", got-locks)
+	}
+
+	// The reader is gone: the reclaim writes the log back.
 	rows.Close()
-	deadline = time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
+		d.maybeLimitReclaim(context.Background())
 		if d.Stats().Reclaim.Done {
 			return
 		}

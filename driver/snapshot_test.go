@@ -418,8 +418,8 @@ func TestTheSnapshotDoesNotHoldTheLogInMemory(t *testing.T) {
 // the driver tries to give the space of the log back while a snapshot copies
 // the database file.
 //
-// The reclaim of the driver is not skipped while a snapshot runs: the reason
-// of the reclaim says why the space was not given back.
+// A snapshot holds the log: the reclaim does not take the write lock and the
+// reason of the reclaim says why the space was not given back.
 func TestTheLimitOfTheLogHoldsWhileTheSnapshotCopiesTheDatabase(t *testing.T) {
 	d, db, _ := newTestDriver(t, WithScanInterval(10*time.Millisecond), WithWALMaxBytes(1<<20))
 	createTable(t, db)
@@ -454,8 +454,89 @@ func TestTheLimitOfTheLogHoldsWhileTheSnapshotCopiesTheDatabase(t *testing.T) {
 	if stats.Reclaim.At.IsZero() {
 		t.Fatal("the driver did not try to give the space of the log back")
 	}
-	if stats.Reclaim.Reason == "the checkpoint manager is paused" {
-		t.Errorf("the reclaim was skipped: %q", stats.Reclaim.Reason)
+	if !strings.Contains(stats.Reclaim.Reason, "a snapshot holds the write-ahead log") {
+		t.Errorf("the reclaim does not name the snapshot that holds the log: %q", stats.Reclaim.Reason)
+	}
+	if stats.ReclaimWriteLocks != 0 {
+		t.Errorf("the reclaim took the write lock %d times while the snapshot held the log", stats.ReclaimWriteLocks)
+	}
+}
+
+// TestTheReclaimDoesNotRunWhileASnapshotHoldsTheLog checks that the reclaim
+// does not take the write lock while a snapshot holds a read mark of the log.
+//
+// A snapshot holds the log while it copies the database file: a checkpoint
+// cannot write the frames behind the mark back into the database file. The
+// reclaim would stop the business writers for nothing.
+//
+// The reclaim runs again when the snapshot gives the log back.
+func TestTheReclaimDoesNotRunWhileASnapshotHoldsTheLog(t *testing.T) {
+	d, db, _ := newTestDriver(t,
+		WithScanInterval(time.Hour),
+		WithReclaimBytes(1),
+		// The reclaim does not wait for the interval after a snapshot: the
+		// skipped attempt took no write lock.
+		WithReclaimInterval(time.Hour),
+	)
+	createTable(t, db)
+	insert(t, db, "a")
+	ackAll(t, d)
+
+	hold := holdCopy(d)
+	path := filepath.Join(t.TempDir(), "snapshot.db")
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.Snapshot(context.Background(), path)
+		done <- err
+	}()
+	hold.wait(t)
+
+	// The business writes while the copy waits: the frames are committed
+	// after the mark of the snapshot and the checkpoint cannot write them
+	// back.
+	insert(t, db, "b")
+
+	// The snapshot holds the log: the reclaim gives up without taking the
+	// write lock.
+	for range 3 {
+		d.maybeReclaim(context.Background())
+	}
+	stats := d.Stats()
+	if stats.Reclaim.Done {
+		t.Fatalf("the reclaim wrote the log back while the snapshot held it: %+v", stats.Reclaim)
+	}
+	if !strings.Contains(stats.Reclaim.Reason, "a snapshot holds the write-ahead log") {
+		t.Fatalf("the reclaim does not name the snapshot that holds the log: %+v", stats.Reclaim)
+	}
+	if stats.ReclaimWriteLocks != 0 {
+		t.Fatalf("the reclaim took the write lock %d times while the snapshot held the log", stats.ReclaimWriteLocks)
+	}
+	if stats.LastError != "" {
+		t.Errorf("the driver reports %q, want no failure", stats.LastError)
+	}
+
+	// The snapshot gives the log back: the reclaim writes it back. The
+	// skipped attempt took no write lock, so the next round may reclaim.
+	hold.resume()
+	if err := <-done; err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	ackAll(t, d)
+	d.maybeReclaim(context.Background())
+	stats = d.Stats()
+	if !stats.Reclaim.Done {
+		t.Fatalf("the reclaim did not write the log back after the snapshot gave the log back: %+v", stats.Reclaim)
+	}
+	if stats.ReclaimWriteLocks != 1 {
+		t.Fatalf("the reclaim took the write lock %d times, want one", stats.ReclaimWriteLocks)
+	}
+
+	// The log starts over: the next write opens a new generation of it.
+	generation := d.Stats().Generation
+	insert(t, db, "c")
+	ackAll(t, d)
+	if got := d.Stats().Generation; got == generation {
+		t.Errorf("the log did not start over after the reclaim: %v", got)
 	}
 }
 

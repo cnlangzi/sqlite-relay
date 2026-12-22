@@ -318,11 +318,14 @@ func (d *Driver) markOn(ctx context.Context, conn *sql.Conn) (*snapshotMark, err
 	// the frames of the log.
 	mark.frozen = log == afterLog && backfill == afterBackfill && backfill == log
 	mark.salt1, mark.salt2, mark.seq = after.salt1, after.salt2, after.seq
-	d.marks++
+	d.marks.Add(1)
 	return mark, nil
 }
 
 // releaseMark gives the read mark of a snapshot back.
+//
+// The mark is a counter of its own: the copy does not wait for the
+// checkpoint manager, which may be in the middle of a reclaim.
 func (d *Driver) releaseMark(mark *snapshotMark) {
 	if mark == nil {
 		return
@@ -330,9 +333,7 @@ func (d *Driver) releaseMark(mark *snapshotMark) {
 	_ = mark.tx.Rollback()
 	mark.cancel()
 	_ = mark.conn.Close()
-	d.ckptMu.Lock()
-	d.marks--
-	d.ckptMu.Unlock()
+	d.marks.Add(-1)
 }
 
 // copyOnce copies the database file and overlays the pages of the log.

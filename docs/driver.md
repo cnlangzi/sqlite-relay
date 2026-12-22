@@ -345,15 +345,17 @@ log. The reclaim waits for the consumer to acknowledge the frames of the
 WAL, takes the write lock and writes the whole log back. The write lock
 stops the business writers for the time the checkpoint takes. The readers
 keep running. A reader that holds a read mark keeps the checkpoint from
-writing the whole log back: the reclaim gives up and the next attempt
-runs on the next round. A consumer that did not acknowledge the frames in
-time waits for the reclaim interval. The stall stays below the busy
+writing the whole log back: the reclaim gives up and the next attempt waits
+for the reclaim interval. A consumer that did not acknowledge the frames in
+time waits for the reclaim interval as well. The stall stays below the busy
 timeout of the connections, so a business write waits instead of failing.
 
 `Stats` reports the stall and the outcome of the last reclaim. A reclaim that
 gave up is not a failure of the driver: the business was busy, the log is
-given back on the next round and the reason of the attempt is reported in
-`Stats.Reclaim`.
+given back when the reclaim interval has passed and the reason of the attempt
+is reported in `Stats.Reclaim`. `Stats.ReclaimWriteLocks` counts the times a
+reclaim took the write lock: it tells how often the business writers waited
+for a reclaim.
 
 `TruncateOnReclaim` lets the reclaim shrink the WAL file. SQLite does not
 let a truncate run while the write lock is held, so the write lock is given
@@ -442,8 +444,8 @@ increments: the frames that cannot be trusted may not keep the database from
 taking them back.
 
 When a reader holds the log, SQLite does not let the driver write the frames
-back. The reclaim gives up, the next attempt runs on the next round and the
-driver reports the situation in `Stats.LastError`.
+back. The reclaim gives up, the next attempt waits for the reclaim interval
+and the driver reports the situation in `Stats.LastError`.
 
 ### Snapshots
 
@@ -467,7 +469,11 @@ connection of its own. SQLite writes the frames of the log back only up to
 the read mark of a reader, so the database file cannot hold a change that was
 committed after the boundary of the snapshot. The checkpoint manager keeps
 running while the snapshot copies the database file: the frames that are older
-than the boundary go back into the database file.
+than the boundary go back into the database file. The reclaim does not run
+while the snapshot holds the log: it could not write the whole log back and
+it would stop the business writers for nothing. The reason of the attempt is
+reported in `Stats.Reclaim`. The skipped attempt took no write lock: the
+reclaim runs again as soon as the snapshot gave the log back.
 
 The read mark belongs to one generation of the log. The reader of a log that
 was written back entirely ignores the log, and the reset of the log does not
@@ -591,6 +597,7 @@ checkpoint, the reclaim and the failure of the driver.
 | `WALLiveBytes` | the bytes the frames of the generation of the log that is alive hold |
 | `WALUnackedBytes` | the bytes the log holds that the consumer did not acknowledge |
 | `WALMaxBytes` | the size of the log above which the driver gives the space of the log back |
+| `ReclaimWriteLocks` | the number of times a reclaim took the write lock of the database |
 
 The counters tell how the commits of the primary database reached the
 consumer. A notification that the full channel did not take costs a wake-up:
@@ -613,9 +620,9 @@ driver has no such failure.
 
 A reclaim that gave up is a failure of the business that is over. A reader
 held the log, or the consumer did not acknowledge the frames in time. The
-log is given back on the next round and the outcome of the attempt is
-reported in `Stats.Reclaim` with `Done`, `Reason`, `Stall` and `At`. A
-reclaim that works does not clear `LastError`.
+log is given back when the reclaim interval has passed and the outcome of the
+attempt is reported in `Stats.Reclaim` with `Done`, `Reason`, `Stall` and
+`At`. A reclaim that works does not clear `LastError`.
 
 ## Not supported
 
