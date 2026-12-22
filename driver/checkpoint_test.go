@@ -218,7 +218,10 @@ func TestTheWritePathCheckpointDoesNotWaitOnEveryCommit(t *testing.T) {
 		d.CheckpointAfterCommit(context.Background())
 	}
 	later := time.Since(start)
-	if later >= defaultCheckpointWait {
+	// The wait of the first checkpoint is the measure of the later ones: a
+	// checkpoint that waits the full time every time takes twenty times the
+	// first one.
+	if later >= 5*first {
 		t.Errorf("20 later write-path checkpoints took %v, want the wait skipped", later)
 	}
 	if got := d.Stats().BackfillFrames; got > 0 {
