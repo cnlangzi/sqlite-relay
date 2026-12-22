@@ -482,36 +482,61 @@ func TestTheWritePathCheckpointStaysBehindTheAck(t *testing.T) {
 	// The invariants of the write path: the frames the driver wrote back
 	// never pass the frames the consumer acknowledged, and the
 	// acknowledgement does not move once the consumer stopped.
-	checkInvariants := func() {
+	checkInvariants := func() error {
 		stt := st.Stats().Driver
 		if stt.BackfillFrames >= 0 &&
 			stt.AckPosition.Salt1 == stt.CaptureCursor.Salt1 &&
 			stt.AckPosition.Salt2 == stt.CaptureCursor.Salt2 &&
 			uint64(stt.BackfillFrames) > stt.AckPosition.Frame {
-			t.Fatalf("the backfill %d is ahead of the acknowledged frame %d", stt.BackfillFrames, stt.AckPosition.Frame)
+			return fmt.Errorf("the backfill %d is ahead of the acknowledged frame %d", stt.BackfillFrames, stt.AckPosition.Frame)
 		}
 		if stt.AckPosition.Salt1 == ack.Salt1 && stt.AckPosition.Salt2 == ack.Salt2 &&
 			stt.AckPosition.Frame != ack.Frame {
-			t.Fatalf("the acknowledgement moved after the consumer stopped")
+			return fmt.Errorf("the acknowledgement moved after the consumer stopped")
 		}
+		return nil
 	}
 
 	// The log has to grow past the threshold of the write path checkpoint,
 	// otherwise the checkpoint does not run at all and the invariants hold
-	// for nothing. They are checked after every write: the checkpoint that
-	// writes frames back runs on the write that crosses the threshold.
+	// for nothing.
 	deadline = time.Now().Add(5 * time.Second)
 	for st.Stats().Driver.WALLiveBytes < checkpointBytes {
 		if time.Now().After(deadline) {
 			t.Fatal("the live WAL did not reach the checkpoint threshold")
 		}
 		write(value)
-		checkInvariants()
+	}
+
+	// The write path checkpoint of the write that crossed the threshold runs
+	// on the writer goroutine, after the ticket of that write settled. A
+	// write whose action waits holds the writer: the checkpoint has run
+	// when the action starts, and the log did not start over yet.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	ticket, err := st.Write(ctx, func(tx *batch.Tx) error {
+		close(started)
+		<-release
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	<-started
+	violation := checkInvariants()
+	close(release)
+	if err := ticket.Await(ctx); err != nil {
+		t.Fatalf("the action failed: %v", err)
+	}
+	if violation != nil {
+		t.Fatalf("%v", violation)
 	}
 
 	for range 20 {
 		write(value)
-		checkInvariants()
+		if err := checkInvariants(); err != nil {
+			t.Fatalf("%v", err)
+		}
 	}
 }
 

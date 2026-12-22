@@ -107,6 +107,18 @@ does not come. After a wait that timed out, later commits skip the wait
 until the acknowledgement moves. The tick of the driver still checkpoints
 when the writer is idle.
 
+The checkpoint only runs when it has work to do: the log holds frames that
+are not in the database file yet. A reader that holds the log keeps those
+frames in the log, and the commits that follow the first one skip the
+checkpoint until the frames were written back, until the log started over,
+or until the log grew by another 4 MiB. A writer that runs beside a long
+reader therefore does not wait for the acknowledgement of the consumer on
+every commit.
+
+The ticket of a write is settled when the batch commits: the caller does
+not wait for the checkpoint that follows the commit. The latency of a write
+covers the wait of the queue, the statements and the commit.
+
 The read pool holds no transaction and writes nothing. A statement that
 changes the database fails with the error of SQLite.
 

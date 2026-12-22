@@ -1093,6 +1093,81 @@ func TestTheLatencyObserverHoldsTheLatenciesOfTheActions(t *testing.T) {
 	}
 }
 
+// TestTheTicketIsSettledBeforeTheAfterCommitCallback checks that the caller
+// of an action does not wait for the callback that runs after the commit.
+//
+// The store writes the frames of the log back in the callback: the caller of
+// the write does not wait for the checkpoint.
+func TestTheTicketIsSettledBeforeTheAfterCommitCallback(t *testing.T) {
+	release := make(chan struct{})
+	running := make(chan struct{})
+	var once sync.Once
+	w, _ := newTestWriter(t, WithAfterCommit(func(context.Context) {
+		once.Do(func() { close(running) })
+		<-release
+	}))
+	defer func() {
+		close(release)
+		w.Close()
+	}()
+
+	ticket, err := w.Exec(context.Background(), func(tx *Tx) error {
+		return insert(tx, "x")
+	})
+	if err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+
+	// The callback runs and waits for the test.
+	select {
+	case <-running:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the callback did not run")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := ticket.Await(ctx); err != nil {
+		t.Fatalf("the action did not settle while the callback ran: %v", err)
+	}
+}
+
+// TestTheLatencyOfAnActionDoesNotHoldTheAfterCommitCallback checks that the
+// latency of an action does not cover the callback that runs after the
+// commit.
+//
+// The store writes the frames of the log back in the callback: the latency
+// of the write is the wait of the queue, the statements and the commit.
+func TestTheLatencyOfAnActionDoesNotHoldTheAfterCommitCallback(t *testing.T) {
+	const hold = 100 * time.Millisecond
+	var mu sync.Mutex
+	var latency time.Duration
+	w, _ := newTestWriter(t,
+		WithLatencyObserver(func(d time.Duration) {
+			mu.Lock()
+			defer mu.Unlock()
+			latency = d
+		}),
+		WithAfterCommit(func(context.Context) {
+			time.Sleep(hold)
+		}),
+	)
+
+	ticket, err := w.Exec(context.Background(), func(tx *Tx) error {
+		return insert(tx, "x")
+	})
+	if err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+	if err := ticket.Await(context.Background()); err != nil {
+		t.Fatalf("the action failed: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if latency >= hold {
+		t.Errorf("the latency of the action was %v, want less than the %v the callback held", latency, hold)
+	}
+}
+
 // TestASerialWriterHasNoLingerFloor checks that a single caller that waits
 // for each write is not held back by a linger.
 func TestASerialWriterHasNoLingerFloor(t *testing.T) {

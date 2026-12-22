@@ -1,5 +1,7 @@
 package wal
 
+import "math"
+
 // Index is the state of the pages of a write-ahead log at a commit frame.
 type Index struct {
 	// CommitFrame is the index of the last valid commit frame.
@@ -30,7 +32,7 @@ func (r *Reader) Index(after uint64) (*Index, error) {
 	idx := &Index{Pages: make(map[uint32]int64)}
 	var pending []pageOffset
 
-	_, err := r.scanFrames(func(f *Frame) error {
+	_, err := r.scanFrames(math.MaxUint64, func(f *Frame) error {
 		if f.Index > after {
 			pending = append(pending, pageOffset{pgno: f.Pgno, offset: r.hdr.frameOffset(f.Index)})
 		}

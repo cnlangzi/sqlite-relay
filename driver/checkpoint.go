@@ -117,6 +117,23 @@ func (d *Driver) runCheckpoint(ctx context.Context) (CheckpointStats, error) {
 	return st, nil
 }
 
+// ckptAttempt is the state of the WAL when the write-path checkpoint tried
+// the last time.
+//
+// The numbers are the frames the WAL held and the frames SQLite had written
+// back into the database file. The backfill moves when the frames of the log
+// are written back, and it starts over when the log does. The log grows
+// while the writer keeps going.
+type ckptAttempt struct {
+	// log is the number of frames the WAL held.
+	log int
+	// backfill is the number of frames SQLite had written back into the
+	// database file.
+	backfill int
+	// set reports that the write-path checkpoint tried.
+	set bool
+}
+
 // CheckpointAfterCommit writes the acknowledged frames of the WAL back
 // after a commit of the writer.
 //
@@ -129,17 +146,38 @@ func (d *Driver) runCheckpoint(ctx context.Context) (CheckpointStats, error) {
 //
 // The live frames of the WAL have to reach the checkpoint threshold. A
 // reader that holds a read mark makes the checkpoint partial: the driver
-// does not retry and does not hold the readers, the next commit that meets
-// the conditions tries again.
+// does not retry and does not hold the readers, a later commit tries again
+// when the conditions allow it.
+//
+// The checkpoint only runs when it has work to do. The frames of the log
+// that are not in the database file yet are the work. A reader that holds
+// the log keeps the checkpoint from writing anything back, and every commit
+// that waits for the acknowledgement of the consumer pays for nothing.
+//
+// The frames the consumer acknowledged are written back by the checkpoint
+// the driver runs on its own: it moves the backfill, and the write path
+// tries again then.
 func (d *Driver) CheckpointAfterCommit(ctx context.Context) {
 	if err := d.fatal(); err != nil {
 		return
 	}
-	log, _, err := d.walFrames(ctx)
-	if err != nil || log < 0 {
+	log, backfill, err := d.walFrames(ctx)
+	if err != nil || log < 0 || backfill < 0 {
 		return
 	}
 	if int64(log)*int64(d.pageSize) < defaultCheckpointBytes {
+		// The WAL may have started over: the frames of the last try are
+		// gone with the generation they belonged to.
+		d.clearCkptAttempt(log)
+		return
+	}
+	if backfill >= log {
+		// The frames of the log are in the database file: the next write
+		// starts a new generation of the log. There is nothing to write
+		// back.
+		return
+	}
+	if !d.writePathDue(log, backfill) {
 		return
 	}
 
@@ -149,10 +187,12 @@ func (d *Driver) CheckpointAfterCommit(ctx context.Context) {
 				if errors.Is(err, errAckTimeout) {
 					d.noteCheckpointAckMiss()
 				}
+				d.noteCkptAttempt(log, backfill)
 				return
 			}
 			d.clearCheckpointAckMiss()
 		} else if d.ackFrames() < uint64(log) {
+			d.noteCkptAttempt(log, backfill)
 			return
 		}
 	}
@@ -166,6 +206,60 @@ func (d *Driver) CheckpointAfterCommit(ctx context.Context) {
 	d.setCheckpointStats(st)
 	if err != nil {
 		d.recordError(err)
+		d.noteCkptAttempt(log, backfill)
+		return
+	}
+	d.noteCkptAttempt(st.LogFrames, st.Checkpointed)
+}
+
+// writePathDue reports whether the write-path checkpoint has work to do.
+//
+// The frames of the log that are not in the database file yet are the work.
+// The try comes due when the backfill moved: the frames of the log were
+// written back or the log started over. It comes due as well when the log
+// grew by another checkpoint threshold: the growth of the log stays within
+// one threshold between two tries.
+//
+// The acknowledgement of the consumer is not a reason to try: the frames it
+// covers are written back by the checkpoint the driver runs on its own, and
+// that checkpoint moves the backfill.
+func (d *Driver) writePathDue(log, backfill int) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	prev := d.ckptAttempt
+	switch {
+	case !prev.set:
+		// The first try has no baseline.
+		return true
+	case log < prev.log:
+		// The log started over: the frames of the last try are gone.
+		return true
+	case backfill != prev.backfill:
+		// The frames of the log were written back or the log started over.
+		return true
+	}
+	// The log grew by another threshold: the growth of the log stays within
+	// one threshold between two tries.
+	return int64(log-prev.log)*int64(d.pageSize) >= defaultCheckpointBytes
+}
+
+// noteCkptAttempt remembers the state of the WAL for the next try.
+func (d *Driver) noteCkptAttempt(log, backfill int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.ckptAttempt = ckptAttempt{log: log, backfill: backfill, set: true}
+}
+
+// clearCkptAttempt forgets the baseline of the write-path checkpoint.
+//
+// The baseline belongs to the generation of the log the last try saw. A log
+// that holds fewer frames than the baseline started over: the frames of the
+// last try are gone, and the next try has no baseline.
+func (d *Driver) clearCkptAttempt(log int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ckptAttempt.set && log < d.ckptAttempt.log {
+		d.ckptAttempt = ckptAttempt{}
 	}
 }
 

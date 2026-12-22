@@ -328,6 +328,7 @@ type Driver struct {
 	ckptAckMissed     bool
 	ckptAckMissAck    Position
 	ckptAckMissAckSet bool
+	ckptAttempt       ckptAttempt
 	commitFrames      uint64
 	// capturing reports that the driver hands out the increments of the
 	// log to a consumer.
@@ -544,6 +545,10 @@ func (d *Driver) Events() <-chan Notification {
 //
 // The scan advances the capture cursor of the driver. Every change of the
 // batch is a whole transaction.
+//
+// The batch holds the transactions that were committed when the scan began:
+// a writer that keeps committing does not keep the scan running, and the
+// commits that follow are handed out by the next scan.
 //
 // A driver that does not capture hands out nothing: the frames of the log
 // are of no use to anybody until a baseline establishes a new boundary.
@@ -1107,7 +1112,11 @@ func (d *Driver) captureOnce(ctx context.Context) (Batch, bool, error) {
 	if err != nil {
 		return Batch{}, false, err
 	}
-	scan, err := reader.Scan()
+	// The scan stops at the frames the log held when the round began: a
+	// writer that keeps appending does not keep the round running, and the
+	// consumer is told about the commits of the round. A log whose state
+	// SQLite could not report (-1) is read to its end.
+	scan, err := reader.ScanUpTo(uint64(before))
 	if err != nil {
 		return Batch{}, false, fmt.Errorf("driver: read WAL: %w", err)
 	}

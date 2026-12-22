@@ -229,6 +229,168 @@ func TestTheWritePathCheckpointDoesNotWaitOnEveryCommit(t *testing.T) {
 	}
 }
 
+// TestTheWritePathCheckpointSkipsTheCommitsThatHaveNoWork checks that a
+// reader that holds the log does not make every commit run a checkpoint.
+//
+// The frames of the log wait for the reader: the checkpoint has nothing to
+// write back. The commits that follow the first one skip the checkpoint
+// until the backfill moves or the log grew by another checkpoint threshold.
+func TestTheWritePathCheckpointSkipsTheCommitsThatHaveNoWork(t *testing.T) {
+	d, db, _ := newTestDriver(t,
+		WithScanInterval(time.Hour),
+		WithReclaimBytes(1<<30),
+		WithReclaimInterval(time.Hour),
+	)
+	createTable(t, db)
+
+	// The reader holds the log.
+	rows, err := db.Query("SELECT count(*) FROM t")
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		t.Fatal("the query returned no row")
+	}
+
+	fillWAL(t, d, db, defaultCheckpointBytes)
+	ackAll(t, d)
+
+	d.CheckpointAfterCommit(context.Background())
+	ckpt := d.Stats().Checkpoint
+	if ckpt.At.IsZero() || ckpt.Mode != "PASSIVE" {
+		t.Fatalf("the write-path checkpoint did not run: %+v", ckpt)
+	}
+
+	for range 20 {
+		d.CheckpointAfterCommit(context.Background())
+	}
+	if got := d.Stats().Checkpoint.At; !got.Equal(ckpt.At) {
+		t.Errorf("the write-path checkpoint ran again at %v, want %v", got, ckpt.At)
+	}
+}
+
+// TestTheWritePathCheckpointRunsAgainAfterTheReaderLeaves checks that the
+// write path writes the log back once the reader that held it is gone.
+//
+// The reader held the frames of the log: the checkpoint could not write
+// them back. The frames go back into the database file as soon as the reader
+// gives its read mark back and the log grows by another threshold.
+func TestTheWritePathCheckpointRunsAgainAfterTheReaderLeaves(t *testing.T) {
+	d, db, _ := newTestDriver(t,
+		WithScanInterval(time.Hour),
+		WithReclaimBytes(1<<30),
+		WithReclaimInterval(time.Hour),
+	)
+	createTable(t, db)
+
+	rows, err := db.Query("SELECT count(*) FROM t")
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if !rows.Next() {
+		t.Fatal("the query returned no row")
+	}
+
+	fillWAL(t, d, db, defaultCheckpointBytes)
+	ackAll(t, d)
+	d.CheckpointAfterCommit(context.Background())
+	st := d.Stats()
+	if st.BackfillFrames >= st.WALFrames {
+		t.Fatalf("the checkpoint wrote back %d of %d frames while a reader held the log", st.BackfillFrames, st.WALFrames)
+	}
+
+	// The reader gives the log back.
+	rows.Close()
+	ackAll(t, d)
+
+	// The log grows by another threshold: the write path tries again.
+	fillWAL(t, d, db, defaultCheckpointBytes)
+	ackAll(t, d)
+	d.CheckpointAfterCommit(context.Background())
+	st = d.Stats()
+	if st.BackfillFrames < st.WALFrames {
+		t.Fatalf("the write-path checkpoint wrote back %d of %d frames", st.BackfillFrames, st.WALFrames)
+	}
+
+	// The next write starts a new generation of the log.
+	before := st.WALFrames
+	insert(t, db, "after")
+	if got := d.Stats().WALFrames; got >= before {
+		t.Errorf("the log holds %d frames after the write, want less than %d", got, before)
+	}
+}
+
+// TestTheWritePathCheckpointTriesAgainAfterTheWALRestarts checks that the
+// write path tries again in the generation that follows a restart of the WAL.
+//
+// The frames of the last try are gone with the generation they belonged to:
+// the try that follows the restart has no baseline.
+func TestTheWritePathCheckpointTriesAgainAfterTheWALRestarts(t *testing.T) {
+	d, db, _ := newTestDriver(t,
+		WithScanInterval(time.Hour),
+		WithReclaimBytes(1<<30),
+		WithReclaimInterval(time.Hour),
+	)
+	createTable(t, db)
+
+	// The log grows past the threshold. The consumer does not acknowledge
+	// it: the try waits for the acknowledgement and gives up.
+	fillWAL(t, d, db, defaultCheckpointBytes)
+	d.CheckpointAfterCommit(context.Background())
+	gone := d.Stats().WALFrames
+
+	// The frames go back into the database file and the next write starts
+	// a new generation of the log.
+	ackAll(t, d)
+	if _, err := d.Checkpoint(context.Background()); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	insert(t, db, "restart")
+	// The write path sees the log of the new generation: the baseline of
+	// the last try is gone with the generation it belonged to.
+	d.CheckpointAfterCommit(context.Background())
+
+	// The new generation grows past the size of the old one, by less than
+	// a checkpoint threshold.
+	growWALFrames(t, d, db, gone+10)
+	ackAll(t, d)
+	d.CheckpointAfterCommit(context.Background())
+	st := d.Stats()
+	if st.BackfillFrames < st.WALFrames {
+		t.Fatalf("the write-path checkpoint wrote back %d of %d frames", st.BackfillFrames, st.WALFrames)
+	}
+}
+
+// fillWAL writes rows until the live WAL of the driver grew by the given
+// size.
+func fillWAL(t *testing.T, d *Driver, db *sql.DB, size int64) {
+	t.Helper()
+	payload := make([]byte, 8<<10)
+	for i := range payload {
+		payload[i] = 'x'
+	}
+	value := string(payload)
+	from := d.Stats().WALLiveBytes
+	for d.Stats().WALLiveBytes < from+size {
+		insert(t, db, value)
+	}
+}
+
+// growWALFrames writes rows until the WAL of the driver holds at least the
+// given number of frames.
+func growWALFrames(t *testing.T, d *Driver, db *sql.DB, frames int) {
+	t.Helper()
+	payload := make([]byte, 8<<10)
+	for i := range payload {
+		payload[i] = 'x'
+	}
+	value := string(payload)
+	for d.Stats().WALFrames < frames {
+		insert(t, db, value)
+	}
+}
+
 // TestReclaimKeepsTheWALBounded checks that the WAL space is given back to
 // SQLite while the consumer keeps up.
 func TestReclaimKeepsTheWALBounded(t *testing.T) {
