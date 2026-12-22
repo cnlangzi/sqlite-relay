@@ -1162,13 +1162,17 @@ func TestTheTruncateDoesNotDropAWriteThatRunsDuringTheReclaim(t *testing.T) {
 }
 
 // TestTheReclaimRetriesWhenAReaderHeldTheLog checks that a reclaim a reader
-// held back runs again before the reclaim interval has passed.
+// held back runs again when the reclaim interval has passed.
+//
+// A reader that holds the log keeps the checkpoint from writing the whole log
+// back. The reclaim gives up and the next attempt waits for the reclaim
+// interval: the business writers are not blocked over and over again.
 func TestTheReclaimRetriesWhenAReaderHeldTheLog(t *testing.T) {
 	d, db, _ := newTestDriver(t,
 		WithQuiescer(conn.NewGate()),
 		WithScanInterval(time.Hour),
 		WithReclaimBytes(1),
-		WithReclaimInterval(time.Hour),
+		WithReclaimInterval(200*time.Millisecond),
 		WithBusyTimeout(200*time.Millisecond),
 	)
 	createTable(t, db)
@@ -1193,12 +1197,27 @@ func TestTheReclaimRetriesWhenAReaderHeldTheLog(t *testing.T) {
 		t.Fatalf("the reclaim does not explain that a reader holds the log: %+v", st.Reclaim)
 	}
 
-	rows.Close()
-	d.maybeReclaim(context.Background())
-	st = d.Stats()
-	if !st.Reclaim.Done {
-		t.Errorf("the reclaim did not retry after the reader left: %+v", st.Reclaim)
+	// The reader holds the log: the next rounds do not take the write lock
+	// again. The reclaim waits for the interval.
+	locks := st.ReclaimWriteLocks
+	for range 5 {
+		d.maybeReclaim(context.Background())
 	}
+	if got := d.Stats().ReclaimWriteLocks; got != locks {
+		t.Errorf("the reclaim took the write lock %d times in five rounds, want none", got-locks)
+	}
+
+	// The reader is gone: the reclaim writes the log back.
+	rows.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		d.maybeReclaim(context.Background())
+		if d.Stats().Reclaim.Done {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Errorf("the reclaim did not retry after the reader left: %+v", d.Stats().Reclaim)
 }
 
 // TestTheReclaimIgnoresTheHighWaterOfTheWALFile checks that a WAL file that

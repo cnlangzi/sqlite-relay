@@ -319,9 +319,6 @@ type Driver struct {
 	seq           uint64
 	walHighWater  int64
 	lastReclaim   time.Time
-	// lastReclaimRetry reports that the last reclaim failed because a
-	// reader held the log: the next attempt runs on the next round.
-	lastReclaimRetry bool
 	// ckptAckMissed reports that a write-path checkpoint waited for the
 	// acknowledgement of the consumer and the acknowledgement did not
 	// come. Later commits skip the wait until the acknowledgement moves.
@@ -370,6 +367,8 @@ type Driver struct {
 	// scanCompensations counts the capture rounds that returned
 	// transactions that no notification announced.
 	scanCompensations atomic.Uint64
+	// reclaimWriteLocks counts the times a reclaim took the write lock.
+	reclaimWriteLocks atomic.Uint64
 
 	// eventsMu guards the channel of the notifications.
 	eventsMu     sync.Mutex
@@ -389,9 +388,12 @@ type Driver struct {
 	ckptMu sync.Mutex
 	pin    *readPin
 	// marks counts the read marks the snapshots hold. The log belongs to
-	// the snapshots that hold a mark: the abandon and the shrink of the log
-	// may not run while they hold it.
-	marks int
+	// the snapshots that hold a mark: the abandon, the shrink and the
+	// reclaim of the log may not run while they hold it.
+	//
+	// The count is a counter of its own: a snapshot that gives its mark
+	// back does not wait for the checkpoint manager.
+	marks atomic.Int64
 
 	// copyHook is called before the database file of a snapshot is copied.
 	// The tests hold the copy to write to the database while it runs.
@@ -832,6 +834,7 @@ func (d *Driver) Stats() Stats {
 		Notifications:        d.notifications.Load(),
 		DroppedNotifications: d.droppedNotifications.Load(),
 		ScanCompensations:    d.scanCompensations.Load(),
+		ReclaimWriteLocks:    d.reclaimWriteLocks.Load(),
 		Checkpoint:           d.ckptStats,
 		Reclaim:              d.reclaimStats,
 		HookPanics:           d.hookPanics,
@@ -1543,16 +1546,17 @@ func (d *Driver) maybeReclaim(ctx context.Context) {
 	last := d.lastReclaim
 	done := d.reclaimStats.Done
 	attempted := !d.reclaimStats.At.IsZero()
-	retry := d.lastReclaimRetry
 	d.mu.Unlock()
-	if !retry {
-		if size < d.cfg.ReclaimBytes && time.Since(last) < d.cfg.ReclaimInterval {
+	if time.Since(last) < d.cfg.ReclaimInterval {
+		if size < d.cfg.ReclaimBytes {
+			// The log is below the threshold: the space is given back
+			// when the interval has passed.
 			return
 		}
-		// The consumer did not acknowledge the frames in time: the next
-		// attempt waits for the reclaim interval, the writers are not
-		// blocked over and over again.
-		if attempted && !done && time.Since(last) < d.cfg.ReclaimInterval {
+		// The last attempt did not write the log back: the next attempt
+		// waits for the reclaim interval, the writers are not blocked over
+		// and over again.
+		if attempted && !done {
 			return
 		}
 	}
@@ -1571,10 +1575,10 @@ func (d *Driver) maybeReclaim(ctx context.Context) {
 // no use to anybody. The same holds for a driver that does not trust its
 // increments: the consumer needs a new baseline anyway.
 //
-// A reclaim that did not bring the log below its limit because the
-// consumer did not acknowledge the frames is not repeated before the
-// reclaim interval has passed: the business writers are not blocked over
-// and over again. A reader that held the log is retried on the next round.
+// A reclaim that did not bring the log below its limit is not repeated
+// before the reclaim interval has passed: the business writers are not
+// blocked over and over again. A reader that held the log is retried in the
+// same way.
 func (d *Driver) maybeLimitReclaim(ctx context.Context) bool {
 	size, err := d.walBytes(ctx)
 	if err != nil {
@@ -1619,15 +1623,12 @@ func (d *Driver) maybeLimitReclaim(ctx context.Context) bool {
 		d.mu.Unlock()
 		return true
 	}
-	// The frames were not written back. A reader that held the log is
-	// retried on the next round. A consumer that did not acknowledge the
-	// frames in time waits for the reclaim interval: the business writers
-	// are not blocked over and over again.
-	if !res.retry {
-		d.mu.Lock()
-		d.nextForce = time.Now().Add(d.cfg.ReclaimInterval)
-		d.mu.Unlock()
-	}
+	// The frames were not written back. The next attempt waits for the
+	// reclaim interval: the business writers are not blocked over and over
+	// again.
+	d.mu.Lock()
+	d.nextForce = time.Now().Add(d.cfg.ReclaimInterval)
+	d.mu.Unlock()
 	d.recordError(fmt.Errorf("driver: the write-ahead log holds %d bytes, the limit is %d bytes and the reclaim did not free the space", size, d.cfg.WALMaxBytes))
 	return true
 }
@@ -1640,7 +1641,6 @@ func (d *Driver) maybeLimitReclaim(ctx context.Context) bool {
 func (d *Driver) noteReclaim(res reclaimResult, err error) {
 	d.mu.Lock()
 	d.lastReclaim = time.Now()
-	d.lastReclaimRetry = err == nil && res.retry
 	d.mu.Unlock()
 	d.setReclaimStats(res)
 	d.recordError(err)

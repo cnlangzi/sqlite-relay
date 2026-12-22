@@ -451,9 +451,6 @@ type reclaimResult struct {
 	Frames int
 	// Truncated reports whether the WAL file was shrunk.
 	Truncated bool
-	// retry reports that a reader held the log: the next attempt runs on
-	// the next round.
-	retry bool
 }
 
 // reclaim gives the WAL space back to SQLite.
@@ -486,9 +483,23 @@ type reclaimResult struct {
 // use to a consumer that takes them from the driver.
 //
 // A reader that holds the log makes the checkpoint busy: the reclaim
-// returns Done=false and the next attempt runs on the next round.
+// returns Done=false and the next attempt waits for the reclaim interval.
+//
+// A snapshot that holds a read mark of the log keeps the reclaim from
+// running at all: the checkpoint cannot write the whole log back while the
+// mark is there.
 func (d *Driver) reclaim(ctx context.Context, force bool) (reclaimResult, error) {
 	start := time.Now()
+
+	// A snapshot holds the log: the reclaim does not run. The write lock
+	// would stop the business writers and the checkpoint could not write
+	// the whole log back all the same.
+	//
+	// The check comes before the wait for the acknowledgement: a long copy
+	// holds the tick up for the whole timeout of the wait.
+	if d.snapshotHoldsLog() {
+		return reclaimResult{Reason: "a snapshot holds the write-ahead log"}, nil
+	}
 
 	// The frames the consumer has to acknowledge before the WAL can be
 	// written back. The business writers run while the consumer catches up.
@@ -515,6 +526,12 @@ func (d *Driver) reclaim(ctx context.Context, force bool) (reclaimResult, error)
 	d.ckptMu.Lock()
 	defer d.ckptMu.Unlock()
 
+	// A snapshot took its mark while the reclaim waited for the
+	// acknowledgement.
+	if d.snapshotHoldsLog() {
+		return reclaimResult{Reason: "a snapshot holds the write-ahead log"}, nil
+	}
+
 	// SQLite does not let a truncate run while the write lock is held. The
 	// business is held across the unlock and the shrink: a write that runs
 	// in between restarts the WAL, and a truncate of that generation drops
@@ -532,6 +549,7 @@ func (d *Driver) reclaim(ctx context.Context, force bool) (reclaimResult, error)
 	if _, err := d.sealConn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return reclaimResult{Reason: "the write lock could not be taken"}, fmt.Errorf("driver: seal: %w", err)
 	}
+	d.reclaimWriteLocks.Add(1)
 	sealed := true
 	defer func() {
 		if sealed {
@@ -593,7 +611,6 @@ func (d *Driver) reclaim(ctx context.Context, force bool) (reclaimResult, error)
 	res := reclaimResult{Done: !st.Busy && st.Checkpointed >= st.LogFrames, Stall: time.Since(start), Frames: st.Checkpointed}
 	if !res.Done {
 		res.Reason = "the checkpoint could not write the whole WAL back"
-		res.retry = true
 	}
 
 	if truncate {
@@ -604,6 +621,16 @@ func (d *Driver) reclaim(ctx context.Context, force bool) (reclaimResult, error)
 		res.Truncated = truncated
 	}
 	return res, nil
+}
+
+// snapshotHoldsLog reports whether a snapshot holds a read mark of the log.
+//
+// A snapshot holds the log while it copies the database file: a checkpoint
+// cannot write the frames behind the mark back into the database file. The
+// reclaim would take the write lock and stop the business writers for
+// nothing.
+func (d *Driver) snapshotHoldsLog() bool {
+	return d.marks.Load() > 0
 }
 
 // Abandon writes the whole write-ahead log back into the database file.
@@ -638,7 +665,7 @@ func (d *Driver) Abandon(ctx context.Context) error {
 
 	// A snapshot holds a read mark of the log: the shrink of the log waits
 	// for it and the business would stand still while it waits.
-	if d.marks > 0 {
+	if d.snapshotHoldsLog() {
 		return errors.New("driver: a snapshot holds the write-ahead log")
 	}
 
@@ -852,7 +879,7 @@ func (d *Driver) truncate(ctx context.Context, acknowledged uint64, salt1, salt2
 // they hold the log and the business may not stand still while it waits.
 func (d *Driver) shrink(ctx context.Context) (bool, error) {
 	d.releasePin()
-	if d.marks > 0 {
+	if d.snapshotHoldsLog() {
 		return false, errors.New("driver: a snapshot holds the write-ahead log")
 	}
 
