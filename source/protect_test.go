@@ -1124,6 +1124,83 @@ func TestThePeerWithTheOldEpochIsResyncedAfterTheCrash(t *testing.T) {
 	}
 }
 
+// TestThePeerWithTheOldEpochIsResyncedAfterTheCrashDuringTheCleanup checks
+// that the peers do not continue the stream of the segments when the runtime
+// crashes while it gives the stream up.
+//
+// The state of the stream cannot be written: the cleanup fails after the epoch
+// was raised and the state of the spool on the disk still names the old
+// stream. The runtime crashes: the stream of the segments is not closed. The
+// runtime that comes up finds a stream that it may not continue: the peer that
+// holds the old epoch is told that it needs a new baseline and the epoch of
+// the spool is raised once and not twice.
+func TestThePeerWithTheOldEpochIsResyncedAfterTheCrashDuringTheCleanup(t *testing.T) {
+	dir := t.TempDir()
+	cfg := abandonConfig(t, dir)
+	d, _ := abandonDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+
+	src, addr := startPeerAt(t, cfg)
+	stop, _ := startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: streamEpoch(src), limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool { return src.Stats().Capturing }) {
+		t.Fatal("the peer did not start the capture")
+	}
+	stop()
+
+	epoch := src.Stats().Spool.Epoch
+	// The state of the stream cannot be written: the cleanup of the stream
+	// fails after the epoch was raised.
+	state := filepath.Join(cfg.Spool.Root, testDatabaseID, "state")
+	src.sp.SetSync(func(path string, f *os.File) error {
+		if strings.HasPrefix(path, state+string(filepath.Separator)) {
+			return errors.New("the state of the stream cannot be written")
+		}
+		return nil
+	}, nil)
+
+	writeUntilProtected(t, src, d)
+	if !waitFor(t, func() bool { return src.Stats().Spool.Epoch > epoch }) {
+		t.Fatalf("the protection did not raise the epoch of the spool: %+v", src.Stats())
+	}
+
+	// The runtime crashes while it gives the stream up: the cleanup did not
+	// finish and the state of the stream is not on the disk.
+	src.cancel()
+	if err := d.Close(); err != nil {
+		t.Fatalf("close the driver: %v", err)
+	}
+	// The disk works again: the runtime that comes up writes the state of the
+	// stream.
+	src.sp.SetSync(nil, nil)
+
+	// The runtime and the driver start again on the same database and the
+	// same spool.
+	d2, _ := newTestDriverWith(t, dir,
+		driver.WithWALMaxBytes(abandonWALMaxBytes),
+		driver.WithScanInterval(time.Hour),
+	)
+	cfg.Driver = d2
+
+	src2, addr2 := startPeerAt(t, cfg)
+	// The epoch of the spool is raised once: the crash did not raise it a
+	// second time.
+	if got := src2.Stats().Spool.Epoch; got != epoch+1 {
+		t.Errorf("the epoch of the spool is %d, want %d", got, epoch+1)
+	}
+	// The peer that holds the old epoch tries to continue the stream: it is
+	// told that it needs a new baseline.
+	_, errCh := startTestPeer(t, cfg, "peer-1", &peerSink{epoch: epoch, limit: math.MaxUint64, baselineTaken: true}, addr2)
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, protocol.ErrResyncRequired) {
+			t.Fatalf("the peer ended with %v, want %v", err, protocol.ErrResyncRequired)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the peer did not hear that it needs a new baseline")
+	}
+}
+
 // TestTheProbeOfTheStreamGivesUpWhenTheBaselineIsSlow checks that the
 // runtime gives the probe up when the peer does not take the baseline in time.
 //
