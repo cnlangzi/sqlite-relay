@@ -472,7 +472,7 @@ func (c *resetCapture) Suspend(ctx context.Context) (func(), error) {
 		return nil, err
 	}
 	if reset {
-		if err := c.sp.Reset(ctx); err != nil {
+		if err := c.sp.Reset(ctx, c.sp.Epoch()+1); err != nil {
 			return nil, err
 		}
 	}
@@ -715,7 +715,7 @@ func TestTheReaderOfTheOldBaselineDoesNotRemoveTheNewOne(t *testing.T) {
 	defer old.Close()
 
 	// The stream is reset: the baseline of the old stream is of no use.
-	if err := sp.Reset(context.Background()); err != nil {
+	if err := sp.Reset(context.Background(), sp.Epoch()+1); err != nil {
 		t.Fatalf("Reset: %v", err)
 	}
 	_, r, err := p.Snapshot(context.Background())
@@ -762,7 +762,7 @@ func TestTheBaselineOfTheStreamThatIsGoneIsDiscarded(t *testing.T) {
 
 	// The stream is reset: the epoch is raised and the baseline of the old
 	// stream is of no use any more.
-	if err := sp.Reset(context.Background()); err != nil {
+	if err := sp.Reset(context.Background(), sp.Epoch()+1); err != nil {
 		t.Fatalf("Reset: %v", err)
 	}
 	meta, r2, err := p.Snapshot(context.Background())

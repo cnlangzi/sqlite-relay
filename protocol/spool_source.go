@@ -30,22 +30,15 @@ func (s *SpoolSource) Epoch() uint64 {
 // OldestSeq returns the lowest sequence number the spool can still provide.
 //
 // A spool that holds no segment was collected: the increments it held are
-// gone. The lowest sequence number it can still provide is the one that
-// follows the last transaction it holds. A spool that holds nothing at all
-// provides the first sequence number of the stream.
+// gone. The lowest sequence number it can still provide is the number of the
+// next transaction. A spool that holds a segment that waits for the barrier
+// still holds the transactions of it: they are not gone.
 func (s *SpoolSource) OldestSeq() uint64 {
-	refs, err := s.spool.Segments()
+	seq, err := s.spool.OldestSeq()
 	if err != nil {
 		return 0
 	}
-	if len(refs) == 0 {
-		ack, err := s.spool.Durable()
-		if err != nil {
-			return 0
-		}
-		return ack.Seq + 1
-	}
-	return refs[0].SeqStart
+	return seq
 }
 
 // SegmentsAfter returns the segments of the spool that hold a transaction

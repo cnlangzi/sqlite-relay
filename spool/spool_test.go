@@ -188,7 +188,7 @@ func TestDirectoryLayout(t *testing.T) {
 			t.Errorf("the state file %s is missing: %v", name, err)
 		}
 	}
-	if err := s.SetPeerAck(context.Background(), "peer-1", 2); err != nil {
+	if err := s.SetPeerAck(context.Background(), "peer-1", s.Epoch(), 2); err != nil {
 		t.Fatalf("SetPeerAck: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "peers", "peer-1.ack")); err != nil {
@@ -447,7 +447,7 @@ func TestGarbageCollectionKeepsTheUnacknowledgedSegments(t *testing.T) {
 		}
 	}
 
-	res, err := s.GC(context.Background(), 0)
+	res, err := s.GC(context.Background(), s.Epoch(), 0)
 	if err != nil {
 		t.Fatalf("GC: %v", err)
 	}
@@ -458,10 +458,10 @@ func TestGarbageCollectionKeepsTheUnacknowledgedSegments(t *testing.T) {
 		t.Errorf("the spool holds %d segments, want 3", len(s.segs))
 	}
 
-	if err := s.SetPeerAck(context.Background(), "peer-1", 2); err != nil {
+	if err := s.SetPeerAck(context.Background(), "peer-1", s.Epoch(), 2); err != nil {
 		t.Fatalf("SetPeerAck: %v", err)
 	}
-	res, err = s.GC(context.Background(), 2)
+	res, err = s.GC(context.Background(), s.Epoch(), 2)
 	if err != nil {
 		t.Fatalf("GC: %v", err)
 	}
@@ -482,10 +482,10 @@ func TestGarbageCollectionKeepsTheSegmentsThatAreTooYoung(t *testing.T) {
 	if err := s.Flush(context.Background()); err != nil {
 		t.Fatalf("Flush: %v", err)
 	}
-	if err := s.SetPeerAck(context.Background(), "peer-1", 1); err != nil {
+	if err := s.SetPeerAck(context.Background(), "peer-1", s.Epoch(), 1); err != nil {
 		t.Fatalf("SetPeerAck: %v", err)
 	}
-	res, err := s.GC(context.Background(), 1)
+	res, err := s.GC(context.Background(), s.Epoch(), 1)
 	if err != nil {
 		t.Fatalf("GC: %v", err)
 	}
@@ -674,7 +674,7 @@ func TestPeerAckThatWentBackRemovesLess(t *testing.T) {
 			t.Fatalf("Flush: %v", err)
 		}
 	}
-	if err := s.SetPeerAck(context.Background(), "peer-1", 3); err != nil {
+	if err := s.SetPeerAck(context.Background(), "peer-1", s.Epoch(), 3); err != nil {
 		t.Fatalf("SetPeerAck: %v", err)
 	}
 	// The acknowledgement of the peer went back.
@@ -697,7 +697,7 @@ func TestPeerAckThatWentBackRemovesLess(t *testing.T) {
 	if ack != 1 {
 		t.Errorf("the acknowledgement is %d, want 1", ack)
 	}
-	res, err := s.GC(context.Background(), 1)
+	res, err := s.GC(context.Background(), s.Epoch(), 1)
 	if err != nil {
 		t.Fatalf("GC: %v", err)
 	}
@@ -715,12 +715,12 @@ func TestResetEmptiesTheSpool(t *testing.T) {
 	if err := s.Flush(context.Background()); err != nil {
 		t.Fatalf("Flush: %v", err)
 	}
-	if err := s.SetPeerAck(context.Background(), "peer-1", 1); err != nil {
+	if err := s.SetPeerAck(context.Background(), "peer-1", s.Epoch(), 1); err != nil {
 		t.Fatalf("SetPeerAck: %v", err)
 	}
 	epoch := s.Epoch()
 
-	if err := s.Reset(context.Background()); err != nil {
+	if err := s.Reset(context.Background(), s.Epoch()+1); err != nil {
 		t.Fatalf("Reset: %v", err)
 	}
 	if s.Epoch() != epoch+1 {
@@ -759,6 +759,62 @@ func TestResetEmptiesTheSpool(t *testing.T) {
 	}
 	if ack.Seq != 1 {
 		t.Errorf("the durable sequence number is %d after the reset, want 1", ack.Seq)
+	}
+}
+
+// TestTheOldestSequenceNumberIsTheStartOfTheFirstSegment checks that the
+// spool names the transactions it can still provide.
+//
+// The lowest sequence number of the spool is the start of the first segment
+// it holds: a peer whose baseline is below it has the transactions it needs.
+func TestTheOldestSequenceNumberIsTheStartOfTheFirstSegment(t *testing.T) {
+	s := newTestSpool(t, Config{Mode: ModeFull})
+	for i := range 3 {
+		appendTx(t, s, testTx(uint64(i+1), 1))
+		if err := s.Flush(context.Background()); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+	}
+	oldest, err := s.OldestSeq()
+	if err != nil {
+		t.Fatalf("OldestSeq: %v", err)
+	}
+	if oldest != 1 {
+		t.Errorf("the lowest sequence number of the spool is %d, want 1", oldest)
+	}
+}
+
+// TestTheOldestSequenceNumberReportsTheGapAfterARestart checks that the
+// spool reports the gap that the collection left behind.
+//
+// The segments of the stream are gone: the spool provides nothing. The number
+// of the next transaction is the gap: a peer whose baseline is below it
+// cannot close it.
+//
+// The runtime that comes up after a restart does not know the durable
+// acknowledgement of the spool any more: the number of the next transaction
+// is the only thing that names the gap.
+func TestTheOldestSequenceNumberReportsTheGapAfterARestart(t *testing.T) {
+	root := t.TempDir()
+	cfg := Config{Root: root, DatabaseID: "app.db", Mode: ModeFull}
+	s := newTestSpool(t, cfg)
+	for i := range 3 {
+		appendTx(t, s, testTx(uint64(i+1), 1))
+		if err := s.Flush(context.Background()); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+	}
+	if _, err := s.Collect(context.Background()); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+
+	s2 := reopen(t, s, cfg)
+	oldest, err := s2.OldestSeq()
+	if err != nil {
+		t.Fatalf("OldestSeq: %v", err)
+	}
+	if oldest != 4 {
+		t.Errorf("the lowest sequence number of the spool is %d, want 4", oldest)
 	}
 }
 
@@ -875,7 +931,7 @@ func TestADirectorySyncThatFailsDoesNotAdvanceTheAck(t *testing.T) {
 func TestTheStateFilesAreReplacedAtomically(t *testing.T) {
 	s := newTestSpool(t, Config{Mode: ModeFull})
 	for i := range 50 {
-		if err := s.SetPeerAck(context.Background(), "peer-1", uint64(i+1)); err != nil {
+		if err := s.SetPeerAck(context.Background(), "peer-1", s.Epoch(), uint64(i+1)); err != nil {
 			t.Fatalf("SetPeerAck: %v", err)
 		}
 		b, err := os.ReadFile(s.ackPath("peer-1"))
@@ -981,7 +1037,7 @@ func TestResetBringsABrokenStreamBack(t *testing.T) {
 	cfg := Config{Root: root, DatabaseID: "app.db", Mode: ModeFull}
 	s := newTestSpool(t, cfg)
 	// The stream is at the epoch 1 after the first reset.
-	if err := s.Reset(context.Background()); err != nil {
+	if err := s.Reset(context.Background(), s.Epoch()+1); err != nil {
 		t.Fatalf("Reset: %v", err)
 	}
 	epoch := s.Epoch()
@@ -1000,7 +1056,7 @@ func TestResetBringsABrokenStreamBack(t *testing.T) {
 	}
 	defer broken.Close()
 
-	if err := broken.Reset(context.Background()); err != nil {
+	if err := broken.Reset(context.Background(), broken.Epoch()+1); err != nil {
 		t.Fatalf("Reset: %v", err)
 	}
 	if broken.Epoch() <= epoch {
@@ -1113,6 +1169,61 @@ func filesOf(t *testing.T, dir string) map[string]string {
 	return out
 }
 
+// TestTheAcknowledgementOfTheOldStreamIsNotWrittenAfterAReset checks that
+// the acknowledgement of a peer of the old stream does not land in the new
+// stream.
+//
+// The stream moved on between the read of the acknowledgement and the write
+// of it: the acknowledgement belongs to a stream that is gone and it may not
+// be used to collect the segments of the new one.
+func TestTheAcknowledgementOfTheOldStreamIsNotWrittenAfterAReset(t *testing.T) {
+	s := newTestSpool(t, Config{Mode: ModeFull})
+	epoch := s.Epoch()
+	if err := s.Reset(context.Background(), epoch+1); err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	err := s.SetPeerAck(context.Background(), "peer-1", epoch, 1)
+	if !errors.Is(err, ErrWrongEpoch) {
+		t.Errorf("the acknowledgement of the old stream returned %v, want the error of the wrong epoch", err)
+	}
+	seq, err := s.PeerAckSeq("peer-1")
+	if err != nil {
+		t.Fatalf("PeerAckSeq: %v", err)
+	}
+	if seq != 0 {
+		t.Errorf("the acknowledgement of the peer is %d, want 0", seq)
+	}
+}
+
+// TestTheCollectionOfTheOldStreamRemovesNothing checks that the threshold of
+// another generation does not remove the segments of the stream that is
+// alive.
+//
+// The stream moved on between the read of the threshold and the collection:
+// the threshold belongs to a stream that is gone and it says nothing about
+// the segments of the new one.
+func TestTheCollectionOfTheOldStreamRemovesNothing(t *testing.T) {
+	s := newTestSpool(t, Config{Mode: ModeFull})
+	epoch := s.Epoch()
+	if err := s.Reset(context.Background(), epoch+1); err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	appendTx(t, s, testTx(1, 1))
+	if err := s.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if _, err := s.GC(context.Background(), epoch, 0); !errors.Is(err, ErrWrongEpoch) {
+		t.Errorf("the collection of the old stream returned %v, want the error of the wrong epoch", err)
+	}
+	segs, err := s.Segments()
+	if err != nil {
+		t.Fatalf("Segments: %v", err)
+	}
+	if len(segs) != 1 {
+		t.Errorf("the spool holds %d segments, want 1", len(segs))
+	}
+}
+
 // TestTheAcknowledgementsOfThePeersAreApart checks that the spool keeps the
 // acknowledgement of every peer and that it reads them back after a
 // restart.
@@ -1125,10 +1236,10 @@ func TestTheAcknowledgementsOfThePeersAreApart(t *testing.T) {
 			t.Fatalf("Flush: %v", err)
 		}
 	}
-	if err := s.SetPeerAck(context.Background(), "peer-1", 2); err != nil {
+	if err := s.SetPeerAck(context.Background(), "peer-1", s.Epoch(), 2); err != nil {
 		t.Fatalf("SetPeerAck: %v", err)
 	}
-	if err := s.SetPeerAck(context.Background(), "peer-2", 1); err != nil {
+	if err := s.SetPeerAck(context.Background(), "peer-2", s.Epoch(), 1); err != nil {
 		t.Fatalf("SetPeerAck: %v", err)
 	}
 
@@ -1177,16 +1288,16 @@ func TestTheCollectionWaitsForEveryPeer(t *testing.T) {
 			t.Fatalf("Flush: %v", err)
 		}
 	}
-	if err := s.SetPeerAck(context.Background(), "peer-1", 2); err != nil {
+	if err := s.SetPeerAck(context.Background(), "peer-1", s.Epoch(), 2); err != nil {
 		t.Fatalf("SetPeerAck: %v", err)
 	}
-	if err := s.SetPeerAck(context.Background(), "peer-2", 1); err != nil {
+	if err := s.SetPeerAck(context.Background(), "peer-2", s.Epoch(), 1); err != nil {
 		t.Fatalf("SetPeerAck: %v", err)
 	}
 
 	// The threshold is the sequence number every peer acknowledged: the
 	// segment that the second peer did not acknowledge is kept.
-	res, err := s.GC(context.Background(), 1)
+	res, err := s.GC(context.Background(), s.Epoch(), 1)
 	if err != nil {
 		t.Fatalf("GC: %v", err)
 	}
@@ -1198,10 +1309,10 @@ func TestTheCollectionWaitsForEveryPeer(t *testing.T) {
 	}
 
 	// The second peer caught up: the segment is collected.
-	if err := s.SetPeerAck(context.Background(), "peer-2", 2); err != nil {
+	if err := s.SetPeerAck(context.Background(), "peer-2", s.Epoch(), 2); err != nil {
 		t.Fatalf("SetPeerAck: %v", err)
 	}
-	res, err = s.GC(context.Background(), 2)
+	res, err = s.GC(context.Background(), s.Epoch(), 2)
 	if err != nil {
 		t.Fatalf("GC: %v", err)
 	}
@@ -1223,14 +1334,14 @@ func TestTheAcknowledgementsOfTheOldStreamDoNotCount(t *testing.T) {
 			t.Fatalf("Flush: %v", err)
 		}
 	}
-	if err := s.SetPeerAck(context.Background(), "peer-1", 3); err != nil {
+	if err := s.SetPeerAck(context.Background(), "peer-1", s.Epoch(), 3); err != nil {
 		t.Fatalf("SetPeerAck: %v", err)
 	}
-	if err := s.SetPeerAck(context.Background(), "peer-2", 3); err != nil {
+	if err := s.SetPeerAck(context.Background(), "peer-2", s.Epoch(), 3); err != nil {
 		t.Fatalf("SetPeerAck: %v", err)
 	}
 
-	if err := s.Reset(context.Background()); err != nil {
+	if err := s.Reset(context.Background(), s.Epoch()+1); err != nil {
 		t.Fatalf("Reset: %v", err)
 	}
 	if seq, err := s.PeerAckSeq("peer-1"); err != nil || seq != 0 {
@@ -1253,10 +1364,10 @@ func TestTheAcknowledgementsOfTheOldStreamDoNotCount(t *testing.T) {
 func TestThePeerIDMayNotNameAFileOutsideOfThePeersDirectory(t *testing.T) {
 	cfg := Config{Root: t.TempDir(), DatabaseID: "app.db", Mode: ModeFull}
 	s := newTestSpool(t, cfg)
-	if err := s.SetPeerAck(context.Background(), "../escape", 1); err == nil {
+	if err := s.SetPeerAck(context.Background(), "../escape", s.Epoch(), 1); err == nil {
 		t.Error("an acknowledgement with a path separator was written")
 	}
-	if err := s.SetPeerAck(context.Background(), "", 1); err == nil {
+	if err := s.SetPeerAck(context.Background(), "", s.Epoch(), 1); err == nil {
 		t.Error("an acknowledgement without a name was written")
 	}
 	// A file of the peers directory that is not the acknowledgement of a
@@ -1287,10 +1398,10 @@ func TestTheBrokenAcknowledgementOfAPeerHoldsTheThresholdBack(t *testing.T) {
 			t.Fatalf("Flush: %v", err)
 		}
 	}
-	if err := s.SetPeerAck(context.Background(), "peer-1", 2); err != nil {
+	if err := s.SetPeerAck(context.Background(), "peer-1", s.Epoch(), 2); err != nil {
 		t.Fatalf("SetPeerAck: %v", err)
 	}
-	if err := s.SetPeerAck(context.Background(), "peer-2", 2); err != nil {
+	if err := s.SetPeerAck(context.Background(), "peer-2", s.Epoch(), 2); err != nil {
 		t.Fatalf("SetPeerAck: %v", err)
 	}
 	// The file of the first peer is broken.
@@ -1314,7 +1425,7 @@ func TestTheBrokenAcknowledgementOfAPeerHoldsTheThresholdBack(t *testing.T) {
 	if st := s.Stats(); st.PeerAckSeq != 0 {
 		t.Errorf("the threshold is %d, want 0", st.PeerAckSeq)
 	}
-	res, err := s.GC(context.Background(), 0)
+	res, err := s.GC(context.Background(), s.Epoch(), 0)
 	if err != nil {
 		t.Fatalf("GC: %v", err)
 	}

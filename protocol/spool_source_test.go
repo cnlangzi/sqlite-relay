@@ -88,6 +88,62 @@ func TestSpoolSourceServesTheSegmentsOfTheSpool(t *testing.T) {
 	}
 }
 
+// TestSpoolSourceDoesNotSkipTheSegmentsThatArePublished checks that the
+// lowest sequence number of the spool does not leave out a segment that the
+// spool holds.
+//
+// The segments of the spool and the number of the next transaction are read
+// in one moment: a segment that is published while the spool is read does
+// not move the lowest sequence number over the transactions that came before
+// it.
+func TestSpoolSourceDoesNotSkipTheSegmentsThatArePublished(t *testing.T) {
+	ctx := context.Background()
+	sp := newTestSpool(t, 3)
+	// The stream is collected: the spool provides nothing and the gap starts
+	// at the transaction that follows the last one it held.
+	if _, err := sp.Collect(ctx); err != nil {
+		t.Fatalf("spool.Collect: %v", err)
+	}
+	src := NewSpoolSource(sp)
+	want := src.OldestSeq()
+	if want != 4 {
+		t.Fatalf("the lowest sequence number is %d, want 4", want)
+	}
+
+	// The publisher publishes the segments of the stream while the reader
+	// reads the lowest sequence number.
+	published := make(chan error, 1)
+	go func() {
+		for i := uint64(4); i < 40; i++ {
+			tx := spool.Tx{
+				Pos:         spool.Pos{Salt1: 1, Salt2: 2, Frame: i},
+				CommitPages: 4,
+				Pages:       []spool.Page{{Pgno: 1, Data: testPage(i + 1)}},
+			}
+			if err := sp.Append(ctx, tx); err != nil {
+				published <- err
+				return
+			}
+			if err := sp.Flush(ctx); err != nil {
+				published <- err
+				return
+			}
+		}
+		published <- nil
+	}()
+	for range 2000 {
+		if got := src.OldestSeq(); got > want {
+			t.Fatalf("the lowest sequence number is %d, want at most %d", got, want)
+		}
+	}
+	if err := <-published; err != nil {
+		t.Fatalf("the publisher failed: %v", err)
+	}
+	if got := src.OldestSeq(); got > want {
+		t.Errorf("the lowest sequence number is %d, want at most %d", got, want)
+	}
+}
+
 func TestSpoolSourcePushesTheSegmentsOfTheSpool(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.BackoffMin = 20 * time.Millisecond
