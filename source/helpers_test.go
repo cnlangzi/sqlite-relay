@@ -117,6 +117,21 @@ func smallSpoolDriver(t *testing.T, dir string) (*driver.Driver, string) {
 	)
 }
 
+// smallSpoolDriverWithWork opens the driver of a runtime whose spool holds a
+// few transactions only and whose periodic work runs.
+//
+// The periodic work of the driver writes the frames of the log that the
+// capture acknowledged back into the database file: the frames that are in
+// the spool do not hold the log. The reclaim gives up quickly: the frames
+// that the capture did not take are not written back.
+func smallSpoolDriverWithWork(t *testing.T, dir string) (*driver.Driver, string) {
+	t.Helper()
+	return newTestDriverWith(t, dir,
+		driver.WithWALMaxBytes(32<<10),
+		driver.WithReclaimTimeout(50*time.Millisecond),
+	)
+}
+
 // startPeer opens the runtime, lets it serve the listener and connects a peer
 // that follows the stream.
 //
@@ -267,7 +282,13 @@ func segmentTxs(t *testing.T, root string) []segment.Tx {
 // waitFor waits until the condition holds or the timeout is over.
 func waitFor(t *testing.T, cond func() bool) bool {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	return waitForIn(t, 10*time.Second, cond)
+}
+
+// waitForIn waits until the condition holds or the timeout is over.
+func waitForIn(t *testing.T, timeout time.Duration, cond func() bool) bool {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return true

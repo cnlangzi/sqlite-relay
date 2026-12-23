@@ -352,7 +352,7 @@ func TestCaptureStandsStillWhenTheSpoolIsFull(t *testing.T) {
 	cfg := streamConfig(t, dir)
 	// The spool holds a few transactions only.
 	cfg.Spool.MaxBytes = 64 << 10
-	d, _ := smallSpoolDriver(t, dir)
+	d, _ := smallSpoolDriverWithWork(t, dir)
 	cfg.Driver = d
 
 	p := startPeer(t, cfg)
@@ -360,11 +360,16 @@ func TestCaptureStandsStillWhenTheSpoolIsFull(t *testing.T) {
 	// The business writes until the spool is full: the log of the primary
 	// database may not grow past the limit of the driver, or the stream is
 	// given up with the frames that the capture did not acknowledge.
+	//
+	// The business writes slowly: the driver writes the frames that the
+	// capture acknowledged back into the database file and the frames of the
+	// generation that is alive stay below the limit of the driver.
 	for i := range 50 {
 		insert(t, d, string(rune('a'+i)))
 		if p.Stats().SpoolFull {
 			break
 		}
+		time.Sleep(5 * time.Millisecond)
 	}
 
 	if !waitFor(t, func() bool { return p.Stats().SpoolFull }) {

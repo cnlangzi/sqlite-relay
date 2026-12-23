@@ -1,0 +1,509 @@
+package source
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"io"
+	"math"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/cnlangzi/sqlite-relay/driver"
+	"github.com/cnlangzi/sqlite-relay/protocol"
+)
+
+// TestTheRuntimeProtectsThePrimaryDatabaseWhenTheCaptureStalls checks that
+// the runtime stops the relay when the write-ahead log of the primary
+// database is at its budget and the capture stands still.
+//
+// The peer that is gone holds the segments of the spool back: the spool fills
+// up and the capture stands still. The runtime protects the primary database:
+// the capture is closed, the peers are refused and the stream of the segments
+// is gone. The peers need a new baseline.
+func TestTheRuntimeProtectsThePrimaryDatabaseWhenTheCaptureStalls(t *testing.T) {
+	dir := t.TempDir()
+	cfg := abandonConfig(t, dir)
+	d, _ := abandonDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+
+	src, addr := startPeerAt(t, cfg)
+	stop, _ := startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: streamEpoch(src), limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool { return src.Stats().Capturing }) {
+		t.Fatal("the peer did not start the capture")
+	}
+	epoch := src.Stats().Spool.Epoch
+	// The peer goes away: its acknowledgement holds the segments of the spool
+	// back and the spool fills up.
+	stop()
+
+	writeUntilProtected(t, src, d)
+
+	st := src.Stats()
+	if st.ProtectionCount != 1 {
+		t.Errorf("the runtime protected the primary database %d times, want 1", st.ProtectionCount)
+	}
+	if !st.Protected {
+		t.Error("the runtime does not report that it protects the primary database")
+	}
+	if st.ProtectionSince.IsZero() {
+		t.Error("the runtime does not report when it began to protect the primary database")
+	}
+	if st.Spool.Epoch == epoch {
+		t.Errorf("the epoch of the spool is %d, want more than %d", st.Spool.Epoch, epoch)
+	}
+	if !st.SnapshotRequired {
+		t.Error("the runtime does not report that the peers need a new baseline")
+	}
+	// The capture is closed: the driver has no consumer and it writes the
+	// frames of the log back on its own.
+	if st.Capturing {
+		t.Error("the runtime captures while it protects the primary database")
+	}
+	// The reason names the size of the log and the limit of the driver.
+	var size, limit int64
+	if _, err := fmt.Sscanf(st.ProtectionReason,
+		"the write-ahead log holds %d bytes, the limit is %d bytes and the capture stands still",
+		&size, &limit); err != nil {
+		t.Fatalf("the reason does not name the size of the log and the limit: %q", st.ProtectionReason)
+	}
+	if limit != abandonWALMaxBytes {
+		t.Errorf("the reason names the limit %d, want %d", limit, abandonWALMaxBytes)
+	}
+	if size < abandonWALMaxBytes {
+		t.Errorf("the reason names the size %d, want at least %d", size, abandonWALMaxBytes)
+	}
+}
+
+// TestTheRuntimeRefusesThePeersWhileItProtectsThePrimaryDatabase checks that
+// the peers do not get in while the runtime protects the primary database.
+//
+// The admission is closed: the peers that connect are refused and no
+// baseline is produced for them.
+func TestTheRuntimeRefusesThePeersWhileItProtectsThePrimaryDatabase(t *testing.T) {
+	dir := t.TempDir()
+	cfg := abandonConfig(t, dir)
+	d, _ := abandonDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+
+	src, addr := startPeerAt(t, cfg)
+	stop, _ := startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: streamEpoch(src), limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool { return src.Stats().Capturing }) {
+		t.Fatal("the peer did not start the capture")
+	}
+	stop()
+
+	writeUntilProtected(t, src, d)
+
+	// The peer that connects is refused: the runtime protects the primary
+	// database.
+	sink := &peerSink{epoch: src.Stats().Spool.Epoch, limit: math.MaxUint64}
+	startTestPeer(t, cfg, "peer-2", sink, addr)
+	if !waitFor(t, func() bool {
+		err := src.proto.LastError()
+		return err != nil && strings.Contains(err.Error(), "protects the primary database")
+	}) {
+		t.Fatalf("the source did not refuse the peer: %v", src.proto.LastError())
+	}
+	if sink.hasBaseline() {
+		t.Error("the peer took a baseline while the runtime protects the primary database")
+	}
+}
+
+// TestTheRuntimeDoesNotProtectThePrimaryDatabaseWhenTheCaptureMoves checks
+// that a healthy capture is not stopped.
+//
+// The capture moves: the durable sequence number of the spool advances and the
+// log of the primary database gives its space back by itself. The runtime
+// does not protect the primary database.
+func TestTheRuntimeDoesNotProtectThePrimaryDatabaseWhenTheCaptureMoves(t *testing.T) {
+	dir := t.TempDir()
+	cfg := abandonConfig(t, dir)
+	d, _ := abandonDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+
+	src, addr := startPeerAt(t, cfg)
+	startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: streamEpoch(src), limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool { return src.Stats().Capturing }) {
+		t.Fatal("the peer did not start the capture")
+	}
+	// The peer applies the stream: the segments of the spool are collected
+	// and the capture moves.
+	for i := range 20 {
+		insert(t, d, fmt.Sprintf("row-%d", i))
+	}
+	if !waitFor(t, func() bool { return src.Stats().CapturedSeq > 0 }) {
+		t.Fatalf("the runtime captured %d transactions, want some", src.Stats().CapturedSeq)
+	}
+	time.Sleep(200 * time.Millisecond)
+	st := src.Stats()
+	if st.Protected {
+		t.Errorf("the runtime protects the primary database while the capture moves: %+v", st)
+	}
+	if st.Abandons != 0 {
+		t.Errorf("the runtime gave %d streams up, want none", st.Abandons)
+	}
+	if !st.Capturing {
+		t.Error("the runtime does not capture while the stream is alive")
+	}
+}
+
+// writeUntilProtected writes into the primary database until the runtime
+// protects it.
+func writeUntilProtected(t *testing.T, src *Peer, d *driver.Driver) {
+	t.Helper()
+	db := sql.OpenDB(d.Connector())
+	defer db.Close()
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := db.Exec("INSERT INTO t(v) VALUES('row')"); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		if src.Stats().Protected {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("the runtime did not protect the primary database: %+v", src.Stats())
+}
+
+// TestTheRuntimeIsolatesThePeerThatDoesNotMakeProgress checks that the
+// runtime isolates the peer that does not apply the stream.
+//
+// The peer holds the threshold of the collection back: the segments it did
+// not apply may not be collected and the spool grows until the whole relay
+// has to be stopped. The runtime takes the peer out of the threshold, it
+// collects the segments and it ends the session of the peer. The peer waits
+// for its cooldown before it may connect again.
+func TestTheRuntimeIsolatesThePeerThatDoesNotMakeProgress(t *testing.T) {
+	dir := t.TempDir()
+	cfg := abandonConfig(t, dir)
+	// The spool holds more than the budget of the log: the runtime does not
+	// protect the primary database while the peer that does not make
+	// progress is isolated.
+	cfg.Spool.MaxBytes = 1 << 20
+	// The periodic work of the driver writes the frames that the capture
+	// acknowledged back: the frames of the generation that is alive stay
+	// below the budget of the driver.
+	d, _ := newTestDriverWith(t, dir,
+		driver.WithWALMaxBytes(512<<10),
+		driver.WithReclaimTimeout(50*time.Millisecond),
+	)
+	cfg.Driver = d
+	createTable(t, d)
+
+	src, addr := startPeerAt(t, cfg)
+	epoch := streamEpoch(src)
+	// The healthy peer applies the stream.
+	healthy := &peerSink{epoch: epoch, limit: math.MaxUint64}
+	startBaselinePeer(t, cfg, "peer-1", healthy, addr)
+	// The second peer takes the baseline and goes away: it holds the
+	// threshold of the collection back and it does not make progress any
+	// more.
+	stop, _ := startBaselinePeer(t, cfg, "peer-2", &peerSink{epoch: epoch, limit: math.MaxUint64}, addr)
+	stop()
+
+	// The business writes until the spool is full: the segments of the spool
+	// stay on the disk because the peer that is gone holds the threshold
+	// back.
+	db := sql.OpenDB(d.Connector())
+	defer db.Close()
+	for range 500 {
+		if _, err := db.Exec("INSERT INTO t(v) VALUES('row')"); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		if src.Stats().SpoolFull {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !src.Stats().SpoolFull {
+		t.Fatalf("the spool is not full: %+v", src.Stats().Spool)
+	}
+
+	// The peer that does not make progress is isolated: it does not hold the
+	// threshold back any more.
+	if !waitForIn(t, 30*time.Second, func() bool {
+		st, ok := peerOf(src.Stats(), "peer-2")
+		return ok && st.Isolated
+	}) {
+		t.Fatalf("the runtime did not isolate the peer: %+v", src.Stats().Peers)
+	}
+	st, _ := peerOf(src.Stats(), "peer-2")
+	if st.CooldownUntil.Before(time.Now()) {
+		t.Errorf("the cooldown of the peer is over: %v", st.CooldownUntil)
+	}
+	if st.CooldownStreak != 1 {
+		t.Errorf("the peer was isolated %d times, want 1", st.CooldownStreak)
+	}
+	// The healthy peer is not isolated and the stream is not broken: the
+	// epoch of the stream does not change.
+	healthyStat, _ := peerOf(src.Stats(), "peer-1")
+	if healthyStat.Isolated {
+		t.Errorf("the runtime isolated the healthy peer: %+v", healthyStat)
+	}
+	if src.Stats().Spool.Epoch != epoch {
+		t.Errorf("the epoch of the spool is %d, want %d", src.Stats().Spool.Epoch, epoch)
+	}
+
+	// The peer that comes back right away does not get around its cooldown.
+	sink := &peerSink{epoch: epoch, limit: math.MaxUint64}
+	startTestPeer(t, cfg, "peer-2", sink, addr)
+	if !waitFor(t, func() bool {
+		err := src.proto.LastError()
+		return err != nil && strings.Contains(err.Error(), "isolated")
+	}) {
+		t.Fatalf("the source did not refuse the isolated peer: %v", src.proto.LastError())
+	}
+	if sink.hasBaseline() {
+		t.Error("the isolated peer took a baseline")
+	}
+}
+
+// TestTheRuntimeLiftsTheProtectionWhenTheDatabaseIsOutOfTheDanger checks
+// that the runtime lifts the protection and lets a peer probe the stream.
+//
+// The driver writes the frames of the log back once it has no consumer: the
+// live frames fall below the recovery level and the runtime lets a peer take
+// a new baseline. The protection is lifted when the peer caught up.
+func TestTheRuntimeLiftsTheProtectionWhenTheDatabaseIsOutOfTheDanger(t *testing.T) {
+	dir := t.TempDir()
+	cfg := abandonConfig(t, dir)
+	d, _ := newTestDriverWith(t, dir, driver.WithWALMaxBytes(abandonWALMaxBytes))
+	cfg.Driver = d
+	createTable(t, d)
+
+	src, addr := startPeerAt(t, cfg)
+	stop, _ := startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: streamEpoch(src), limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool { return src.Stats().Capturing }) {
+		t.Fatal("the peer did not start the capture")
+	}
+	stop()
+
+	writeUntilProtected(t, src, d)
+
+	db := sql.OpenDB(d.Connector())
+	defer db.Close()
+
+	// The cooldown is over: the test does not wait for it.
+	src.protectMu.Lock()
+	src.protection.nextProbeAt = time.Time{}
+	src.protectMu.Unlock()
+
+	// The business keeps writing: the driver writes the frames of the log
+	// back once it has no consumer and the next write starts a new
+	// generation of the log.
+	stopWriting := make(chan struct{})
+	defer close(stopWriting)
+	go func() {
+		for {
+			select {
+			case <-stopWriting:
+				return
+			default:
+			}
+			if _, err := db.Exec("INSERT INTO t(v) VALUES('row')"); err != nil {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	// The live frames of the log fall below the recovery level: the driver
+	// writes them back once it has no consumer.
+	if !waitForIn(t, 30*time.Second, func() bool {
+		return src.drv.Stats().WALLiveBytes < src.recoveryLevel()
+	}) {
+		t.Fatalf("the log still holds %d bytes: %+v", src.drv.Stats().WALLiveBytes, src.drv.Stats())
+	}
+
+	// One peer probes the stream: it takes a new baseline and the protection
+	// is lifted.
+	sink := &peerSink{epoch: src.Stats().Spool.Epoch, limit: math.MaxUint64}
+	startTestPeer(t, cfg, "peer-2", sink, addr)
+	if !waitFor(t, func() bool { return sink.hasBaseline() }) {
+		t.Fatalf("the peer did not take a baseline: %+v", src.Stats())
+	}
+	if !waitFor(t, func() bool { return !src.Stats().Protected }) {
+		t.Fatalf("the runtime did not lift the protection: %+v", src.Stats())
+	}
+	st := src.Stats()
+	if st.ProtectionCount != 1 {
+		t.Errorf("the runtime protected the primary database %d times, want 1", st.ProtectionCount)
+	}
+	if st.RecoveredAt.IsZero() {
+		t.Error("the runtime does not report when it lifted the protection")
+	}
+}
+
+// TestTheCollectionHoldsTheBaselineOfTheSnapshotThatIsOnTheWire checks that
+// the segments below the baseline of a snapshot that is on the wire may be
+// collected.
+//
+// The peer that downloads a baseline does not hold the threshold of the
+// collection back: the snapshot holds the increments below its baseline. The
+// boundary belongs to the session: it is not the acknowledgement of the peer
+// and it is not written to the disk.
+func TestTheCollectionHoldsTheBaselineOfTheSnapshotThatIsOnTheWire(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+
+	src, addr := startPeerAt(t, cfg)
+	epoch := streamEpoch(src)
+	// The first peer takes the baseline and goes away: the anchor of the
+	// chain is released with it.
+	stop, _ := startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: epoch, limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool { return src.Stats().Capturing }) {
+		t.Fatal("the peer did not start the capture")
+	}
+	for i := range 5 {
+		insert(t, d, fmt.Sprintf("row-%d", i))
+	}
+	if !waitFor(t, func() bool { return src.Stats().CapturedSeq > 0 }) {
+		t.Fatalf("the runtime captured %d transactions, want some", src.Stats().CapturedSeq)
+	}
+	// The peer applied the stream: it does not hold the threshold of the
+	// collection back.
+	if !waitFor(t, func() bool {
+		acks, err := src.sp.PeerAcks()
+		if err != nil {
+			return false
+		}
+		for _, a := range acks {
+			if a.ID == "peer-1" && a.Seq > 0 {
+				return true
+			}
+		}
+		return false
+	}) {
+		t.Fatal("the spool does not know the acknowledgement of the peer")
+	}
+	stop()
+
+	// The second peer asks for a baseline: the transfer stands still.
+	sink := &slowSink{peerSink: peerSink{limit: math.MaxUint64}, begun: make(chan struct{}), release: make(chan struct{})}
+	defer close(sink.release)
+	startTestPeer(t, cfg, "peer-2", sink, addr)
+	if !waitFor(t, func() bool {
+		select {
+		case <-sink.begun:
+			return true
+		default:
+			return false
+		}
+	}) {
+		t.Fatal("the peer did not start the snapshot")
+	}
+
+	// The boundary of the session is the baseline of the snapshot: the
+	// segments below it may be collected.
+	sessions := src.proto.SnapshotSessions()
+	if len(sessions) != 1 {
+		t.Fatalf("the source has %d sessions that transfer a snapshot, want one: %+v", len(sessions), sessions)
+	}
+	baseline := sessions[0].BaselineSeq
+	if baseline == 0 {
+		t.Fatalf("the baseline of the snapshot is %d, want some", baseline)
+	}
+	acks, err := src.sp.PeerAcks()
+	if err != nil {
+		t.Fatalf("the acknowledgements of the spool: %v", err)
+	}
+	threshold := src.gcThreshold(acks)
+	if threshold == 0 {
+		t.Errorf("the threshold of the collection is 0, want the baseline %d of the snapshot", baseline)
+	}
+}
+
+// slowSink is a sink that does not take the bytes of the snapshot at once.
+//
+// The transfer of the snapshot stands still while the test holds it back.
+type slowSink struct {
+	peerSink
+	// begun is closed when the sink takes the snapshot.
+	begun chan struct{}
+	// release is closed when the sink takes the bytes.
+	release chan struct{}
+	once    sync.Once
+}
+
+// NeedsSnapshot reports that the sink has no baseline yet.
+func (s *slowSink) NeedsSnapshot() bool { return true }
+
+// BeginSnapshot starts the installation of the snapshot.
+func (s *slowSink) BeginSnapshot(ctx context.Context, meta protocol.SnapshotMeta) (io.Writer, error) {
+	s.once.Do(func() { close(s.begun) })
+	return &slowWriter{sink: s}, nil
+}
+
+// slowWriter holds the bytes of the snapshot until the test releases them.
+type slowWriter struct {
+	sink *slowSink
+}
+
+// Write holds the bytes of the snapshot until the test releases them.
+func (w *slowWriter) Write(p []byte) (int, error) {
+	<-w.sink.release
+	return len(p), nil
+}
+
+// TestTheRuntimeThatRestartsAfterTheProtectionNeedsANewBaseline checks that
+// the peers do not continue the stream of the segments that the protection
+// gave up.
+//
+// The marker of the stream is gone: the runtime that comes up finds a stream
+// that it may not continue. The peers take a new baseline and the stream
+// continues after it.
+func TestTheRuntimeThatRestartsAfterTheProtectionNeedsANewBaseline(t *testing.T) {
+	dir := t.TempDir()
+	cfg := abandonConfig(t, dir)
+	d, _ := abandonDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+
+	src, addr := startPeerAt(t, cfg)
+	stop, _ := startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: streamEpoch(src), limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool { return src.Stats().Capturing }) {
+		t.Fatal("the peer did not start the capture")
+	}
+	stop()
+
+	writeUntilProtected(t, src, d)
+
+	// The runtime stops: the marker of the stream of the segments is gone.
+	if err := src.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("close the driver: %v", err)
+	}
+
+	// The runtime and the driver start again on the same database and the
+	// same spool.
+	d2, _ := newTestDriverWith(t, dir,
+		driver.WithWALMaxBytes(abandonWALMaxBytes),
+		driver.WithScanInterval(time.Hour),
+	)
+	cfg.Driver = d2
+
+	src2, addr2 := startPeerAt(t, cfg)
+	sink := &peerSink{epoch: streamEpoch(src2), limit: math.MaxUint64}
+	startBaselinePeer(t, cfg, "peer-1", sink, addr2)
+	if !waitFor(t, func() bool { return sink.hasBaseline() }) {
+		t.Fatal("the peer did not take a new baseline")
+	}
+
+	// The stream continues after the new baseline.
+	insert(t, d2, "later")
+	if !waitFor(t, func() bool { return src2.Stats().CapturedSeq > 0 }) {
+		t.Fatalf("the runtime captured %d transactions, want some", src2.Stats().CapturedSeq)
+	}
+}
