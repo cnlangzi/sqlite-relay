@@ -1511,7 +1511,9 @@ func (r *relay) fillTheSpool() source.Stats {
 	r.t.Helper()
 	for range 200 {
 		r.insert(10)
-		if st := r.sourceStats(); st.SpoolFull {
+		// The spool is full: the capture stands still. The protection may
+		// follow at once: the spool is emptied and the capture is closed.
+		if st := r.sourceStats(); st.SpoolFull || st.Protected {
 			return st
 		}
 	}
