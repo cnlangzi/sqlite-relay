@@ -335,9 +335,7 @@ func (s *Source) clearSession(sess *sourceSession) {
 // The context of the session is cancelled and the connection is closed: a
 // write that blocks in the kernel does not wait for the context of the
 // session.
-//
-// The number of the sessions that were ended is returned.
-func (s *Source) CloseSessions(reason string) int {
+func (s *Source) CloseSessions(reason string) {
 	s.mu.Lock()
 	sessions := make([]*sourceSession, 0, len(s.live))
 	for sess := range s.live {
@@ -347,7 +345,6 @@ func (s *Source) CloseSessions(reason string) int {
 	for _, sess := range sessions {
 		sess.close(reason)
 	}
-	return len(sessions)
 }
 
 // ClosePeer ends the session of the peer with the given name.
@@ -355,28 +352,32 @@ func (s *Source) CloseSessions(reason string) int {
 // The session that is closed is the one that is on the line: a peer that came
 // back took the place of the session it had and the new one is the session of
 // the peer.
-//
-// It reports whether a session of the peer was on the line.
-func (s *Source) ClosePeer(peerID, reason string) bool {
+func (s *Source) ClosePeer(peerID, reason string) {
 	s.mu.Lock()
 	sess := s.byPeer[peerID]
 	s.mu.Unlock()
 	if sess == nil {
-		return false
+		return
 	}
 	sess.close(reason)
-	return true
 }
 
 // SnapshotSession describes a session that transfers a snapshot.
 type SnapshotSession struct {
 	// PeerID is the name of the peer the session serves.
 	PeerID string
+	// Mode is the mode the peer joined in. A peer of the full mode takes a
+	// copy of the primary database: it consumes no segment of the stream and
+	// its baseline is of no use to the collection.
+	Mode Mode
 	// Epoch is the generation of the stream the baseline belongs to.
 	Epoch uint64
 	// BaselineSeq is the sequence number of the last transaction the
 	// snapshot holds.
 	BaselineSeq uint64
+	// Transferring reports that the bytes of the snapshot are on the wire.
+	// The peer holds the baseline when it installed them.
+	Transferring bool
 }
 
 // SnapshotSessions returns the sessions that transfer a snapshot.
@@ -400,7 +401,13 @@ func (s *Source) SnapshotSessions() []SnapshotSession {
 		if !ok {
 			continue
 		}
-		out = append(out, SnapshotSession{PeerID: id, Epoch: epoch, BaselineSeq: seq})
+		out = append(out, SnapshotSession{
+			PeerID:       id,
+			Mode:         sess.modeLocked(),
+			Epoch:        epoch,
+			BaselineSeq:  seq,
+			Transferring: sess.transferringSnapshot(),
+		})
 	}
 	slices.SortFunc(out, func(a, b SnapshotSession) int { return cmp.Compare(a.PeerID, b.PeerID) })
 	return out
@@ -495,6 +502,8 @@ type sourceSession struct {
 	// snapshot is the boundary of the snapshot the session transfers. It is
 	// nil when the session transfers no snapshot.
 	snapshot *snapshotBoundary
+	// transferring reports that the bytes of the snapshot are on the wire.
+	transferring bool
 
 	// resetQueue tells the send loop that the segments it fetched are
 	// not the ones the source continues with.
@@ -632,6 +641,13 @@ func (sess *sourceSession) setSnapshotBoundary(epoch, seq uint64) {
 	sess.snapshot = &snapshotBoundary{epoch: epoch, seq: seq}
 }
 
+// setTransferring remembers that the bytes of the snapshot are on the wire.
+func (sess *sourceSession) setTransferring(transferring bool) {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	sess.transferring = transferring
+}
+
 // snapshotBoundary returns the boundary of the snapshot the session
 // transfers.
 //
@@ -643,6 +659,14 @@ func (sess *sourceSession) snapshotBoundary() (seq, epoch uint64, ok bool) {
 		return 0, 0, false
 	}
 	return sess.snapshot.seq, sess.snapshot.epoch, true
+}
+
+// transferringSnapshot reports whether the bytes of the snapshot are on the
+// wire.
+func (sess *sourceSession) transferringSnapshot() bool {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.transferring
 }
 
 // handshake reads the hello of the peer and answers it.
@@ -961,7 +985,7 @@ func (sess *sourceSession) sendSnapshot(ctx context.Context) error {
 		sess.sendError(CodeProtocol, "the source cannot produce a snapshot")
 		return errors.New("protocol: the source cannot produce a snapshot")
 	}
-	meta, r, err := provider.Snapshot(WithSnapshotMode(ctx, sess.modeLocked()))
+	meta, r, err := provider.Snapshot(WithSnapshotPeer(WithSnapshotMode(ctx, sess.modeLocked()), sess.peerID))
 	if err != nil {
 		sess.sendError(CodeProtocol, "the snapshot failed")
 		return fmt.Errorf("protocol: the snapshot failed: %w", err)
@@ -981,6 +1005,8 @@ func (sess *sourceSession) sendSnapshot(ctx context.Context) error {
 	// increments after. The source keeps the segments above it while the
 	// snapshot is on the wire.
 	sess.setSnapshotBoundary(meta.Epoch, meta.BaselineSeq)
+	sess.setTransferring(true)
+	defer sess.setTransferring(false)
 	if err := sess.conn.writeMessage(meta); err != nil {
 		return err
 	}
