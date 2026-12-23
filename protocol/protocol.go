@@ -218,7 +218,9 @@ type SegmentSource interface {
 	// Epoch returns the generation of the stream of the segments.
 	Epoch() uint64
 	// OldestSeq returns the lowest sequence number the source can still
-	// provide. It is zero when the source holds no segment.
+	// provide. A source that holds no segment provides the sequence number
+	// that follows the last transaction it holds: the increments below it
+	// are gone.
 	OldestSeq() uint64
 	// SegmentsAfter returns the published segments that hold a transaction
 	// after seq, ordered by the sequence number of their first

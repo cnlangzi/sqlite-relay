@@ -20,6 +20,12 @@ import (
 // errSessionEnded reports that the session of a connection is over.
 var errSessionEnded = errors.New("protocol: the session ended")
 
+// errSessionClosed reports that the source ended the session on its own.
+//
+// The source closes the sessions when it stops the relay: the peer that was
+// on the line sees the connection go away and it comes back later.
+var errSessionClosed = errors.New("protocol: the source closed the session")
+
 // pollInterval is the time the source waits before it asks the segment
 // source for segments again.
 const pollInterval = 50 * time.Millisecond
@@ -65,7 +71,11 @@ type Source struct {
 	peers map[string]PeerAck
 	// byPeer holds the session of every peer that is on the line. A peer that
 	// comes back takes over from the session it had.
-	byPeer  map[string]*sourceSession
+	byPeer map[string]*sourceSession
+	// live holds the session of every connection that runs. A connection
+	// that did not finish its handshake is in the list as well: the source
+	// closes it when it ends the sessions.
+	live    map[*sourceSession]struct{}
 	lastErr error
 	// sessions counts the sessions the source accepted.
 	sessions uint64
@@ -100,6 +110,7 @@ func NewSourceWithSnapshot(cfg Config, src SegmentSource, provider SnapshotProvi
 		provider: provider,
 		peers:    map[string]PeerAck{},
 		byPeer:   map[string]*sourceSession{},
+		live:     map[*sourceSession]struct{}{},
 	}, nil
 }
 
@@ -269,6 +280,7 @@ func (s *Source) serveConn(ctx context.Context, c net.Conn) error {
 		wake: make(chan struct{}, 1),
 		done: make(chan struct{}),
 	}
+	s.addSession(sess)
 	defer s.clearSession(sess)
 	defer func() { _ = sess.conn.Close() }()
 	err := sess.run(ctx)
@@ -276,6 +288,16 @@ func (s *Source) serveConn(ctx context.Context, c net.Conn) error {
 	s.lastErr = err
 	s.mu.Unlock()
 	return err
+}
+
+// addSession remembers the session of a connection that runs.
+//
+// A connection that did not finish its handshake is in the list as well: the
+// source closes every connection when it ends the sessions.
+func (s *Source) addSession(sess *sourceSession) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.live[sess] = struct{}{}
 }
 
 // noteSession counts a session the source accepted.
@@ -302,9 +324,86 @@ func (s *Source) setSession(sess *sourceSession) {
 func (s *Source) clearSession(sess *sourceSession) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	delete(s.live, sess)
 	if s.byPeer[sess.peerID] == sess {
 		delete(s.byPeer, sess.peerID)
 	}
+}
+
+// CloseSessions ends every session that runs.
+//
+// The context of the session is cancelled and the connection is closed: a
+// write that blocks in the kernel does not wait for the context of the
+// session.
+//
+// The number of the sessions that were ended is returned.
+func (s *Source) CloseSessions(reason string) int {
+	s.mu.Lock()
+	sessions := make([]*sourceSession, 0, len(s.live))
+	for sess := range s.live {
+		sessions = append(sessions, sess)
+	}
+	s.mu.Unlock()
+	for _, sess := range sessions {
+		sess.close(reason)
+	}
+	return len(sessions)
+}
+
+// ClosePeer ends the session of the peer with the given name.
+//
+// The session that is closed is the one that is on the line: a peer that came
+// back took the place of the session it had and the new one is the session of
+// the peer.
+//
+// It reports whether a session of the peer was on the line.
+func (s *Source) ClosePeer(peerID, reason string) bool {
+	s.mu.Lock()
+	sess := s.byPeer[peerID]
+	s.mu.Unlock()
+	if sess == nil {
+		return false
+	}
+	sess.close(reason)
+	return true
+}
+
+// SnapshotSession describes a session that transfers a snapshot.
+type SnapshotSession struct {
+	// PeerID is the name of the peer the session serves.
+	PeerID string
+	// Epoch is the generation of the stream the baseline belongs to.
+	Epoch uint64
+	// BaselineSeq is the sequence number of the last transaction the
+	// snapshot holds.
+	BaselineSeq uint64
+}
+
+// SnapshotSessions returns the sessions that transfer a snapshot.
+//
+// The baseline of a session is the boundary of the snapshot it transfers: the
+// segments below it are of no use to the peer, the snapshot holds them.
+//
+// The baseline belongs to the session: it is not the acknowledgement of the
+// peer and it is not written to the disk.
+func (s *Source) SnapshotSessions() []SnapshotSession {
+	s.mu.Lock()
+	sessions := make(map[string]*sourceSession, len(s.byPeer))
+	for id, sess := range s.byPeer {
+		sessions[id] = sess
+	}
+	s.mu.Unlock()
+
+	out := make([]SnapshotSession, 0, len(sessions))
+	for id, sess := range sessions {
+		seq, epoch, ok := sess.snapshotBoundary()
+		if !ok {
+			continue
+		}
+		out = append(out, SnapshotSession{PeerID: id, Epoch: epoch, BaselineSeq: seq})
+	}
+	slices.SortFunc(out, func(a, b SnapshotSession) int { return cmp.Compare(a.PeerID, b.PeerID) })
+	return out
 }
 
 // noteResync counts a resync the source asked the peer for.
@@ -393,6 +492,10 @@ type sourceSession struct {
 	// snapshot and that the segments of the stream follow it.
 	needsSnapshot bool
 
+	// snapshot is the boundary of the snapshot the session transfers. It is
+	// nil when the session transfers no snapshot.
+	snapshot *snapshotBoundary
+
 	// resetQueue tells the send loop that the segments it fetched are
 	// not the ones the source continues with.
 	resetQueue bool
@@ -401,6 +504,19 @@ type sourceSession struct {
 	once   sync.Once
 	wake   chan struct{}
 	done   chan struct{}
+}
+
+// snapshotBoundary is the boundary of the snapshot a session transfers.
+//
+// The boundary is the sequence number of the last transaction the snapshot
+// holds. The segments below it are of no use to the peer: the snapshot holds
+// them. The boundary belongs to the session: it is not the acknowledgement of
+// the peer and it is not written to the disk.
+type snapshotBoundary struct {
+	// epoch is the generation of the stream the boundary belongs to.
+	epoch uint64
+	// seq is the sequence number of the last transaction the snapshot holds.
+	seq uint64
 }
 
 // run performs the handshake and the session of the connection.
@@ -490,6 +606,43 @@ func (sess *sourceSession) end() {
 	if cancel != nil {
 		cancel()
 	}
+}
+
+// close ends the session and its connection.
+//
+// The context of the session is cancelled and the connection is closed: a
+// write that blocks in the kernel does not wait for the context of the
+// session.
+func (sess *sourceSession) close(reason string) {
+	sess.mu.Lock()
+	cancel := sess.cancel
+	sess.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	_ = sess.conn.Close()
+	sess.finish(fmt.Errorf("%w: %s", errSessionClosed, reason))
+}
+
+// setSnapshotBoundary remembers the boundary of the snapshot the session
+// transfers.
+func (sess *sourceSession) setSnapshotBoundary(epoch, seq uint64) {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	sess.snapshot = &snapshotBoundary{epoch: epoch, seq: seq}
+}
+
+// snapshotBoundary returns the boundary of the snapshot the session
+// transfers.
+//
+// It reports whether the session transfers a snapshot.
+func (sess *sourceSession) snapshotBoundary() (seq, epoch uint64, ok bool) {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.snapshot == nil {
+		return 0, 0, false
+	}
+	return sess.snapshot.seq, sess.snapshot.epoch, true
 }
 
 // handshake reads the hello of the peer and answers it.
@@ -824,6 +977,10 @@ func (sess *sourceSession) sendSnapshot(ctx context.Context) error {
 		sess.sendResync(ResyncEpochMismatch, meta.Epoch, meta.BaselineSeq)
 		return fmt.Errorf("%w: the epoch of the snapshot is %d, the epoch of the source is %d", ErrResyncRequired, meta.Epoch, sess.src.src.Epoch())
 	}
+	// The boundary of the snapshot is the sequence number the peer needs the
+	// increments after. The source keeps the segments above it while the
+	// snapshot is on the wire.
+	sess.setSnapshotBoundary(meta.Epoch, meta.BaselineSeq)
 	if err := sess.conn.writeMessage(meta); err != nil {
 		return err
 	}
@@ -851,6 +1008,14 @@ func (sess *sourceSession) sendSnapshot(ctx context.Context) error {
 	}
 	if sent != meta.Bytes {
 		return fmt.Errorf("protocol: the snapshot holds %d bytes, the manifest says %d", sent, meta.Bytes)
+	}
+	if epoch := sess.src.src.Epoch(); epoch != meta.Epoch {
+		// The stream was reset while the snapshot was on the wire: the
+		// increments that follow the baseline do not belong to the stream of
+		// this session. The download is of no use, the peer takes a new
+		// baseline.
+		sess.sendResync(ResyncEpochMismatch, epoch, meta.BaselineSeq)
+		return fmt.Errorf("%w: the epoch of the snapshot is %d, the epoch of the source is %d", ErrResyncRequired, meta.Epoch, epoch)
 	}
 	// The stream continues after the baseline of the snapshot.
 	sess.mu.Lock()
@@ -924,6 +1089,12 @@ func (sess *sourceSession) onAck(m Ack) {
 	sess.mu.Lock()
 	if m.AppliedSeq > sess.applied {
 		sess.applied = m.AppliedSeq
+	}
+	if sess.snapshot != nil && m.AppliedSeq >= sess.snapshot.seq {
+		// The peer holds the baseline of the snapshot: the boundary of the
+		// snapshot is not needed any more, the acknowledgement of the peer
+		// names the sequence numbers it applied.
+		sess.snapshot = nil
 	}
 	sess.pending, sess.unacked = dropAcked(sess.pending, sess.unacked, sess.applied)
 	applied := sess.applied
