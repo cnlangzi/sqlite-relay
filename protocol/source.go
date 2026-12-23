@@ -75,7 +75,10 @@ type Source struct {
 	// live holds the session of every connection that runs. A connection
 	// that did not finish its handshake is in the list as well: the source
 	// closes it when it ends the sessions.
-	live    map[*sourceSession]struct{}
+	live map[*sourceSession]struct{}
+	// nextID names the sessions: a peer that comes back takes the place of
+	// the session it had and the two are told apart.
+	nextID  uint64
 	lastErr error
 	// sessions counts the sessions the source accepted.
 	sessions uint64
@@ -280,6 +283,10 @@ func (s *Source) serveConn(ctx context.Context, c net.Conn) error {
 		wake: make(chan struct{}, 1),
 		done: make(chan struct{}),
 	}
+	s.mu.Lock()
+	s.nextID++
+	sess.id = s.nextID
+	s.mu.Unlock()
 	s.addSession(sess)
 	defer s.clearSession(sess)
 	defer func() { _ = sess.conn.Close() }()
@@ -352,6 +359,10 @@ func (s *Source) CloseSessions(reason string) {
 // The session that is closed is the one that is on the line: a peer that came
 // back took the place of the session it had and the new one is the session of
 // the peer.
+//
+// A decision that was made on an older session may not close the session that
+// is on the line now: use CloseSession with the identity of the session the
+// decision was made on.
 func (s *Source) ClosePeer(peerID, reason string) {
 	s.mu.Lock()
 	sess := s.byPeer[peerID]
@@ -362,8 +373,44 @@ func (s *Source) ClosePeer(peerID, reason string) {
 	sess.close(reason)
 }
 
+// SessionID returns the identity of the session of the peer.
+//
+// The identity tells the sessions of the same peer apart.
+func (s *Source) SessionID(peerID string) (uint64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sess := s.byPeer[peerID]
+	if sess == nil {
+		return 0, false
+	}
+	return sess.id, true
+}
+
+// CloseSession ends the session with the given identity.
+//
+// The session that is closed is the one that was observed: a peer that came
+// back in the meantime took the place of the session it had and it is not
+// closed.
+func (s *Source) CloseSession(id uint64, reason string) {
+	s.mu.Lock()
+	var sess *sourceSession
+	for _, cur := range s.byPeer {
+		if cur.id == id {
+			sess = cur
+			break
+		}
+	}
+	s.mu.Unlock()
+	if sess == nil {
+		return
+	}
+	sess.close(reason)
+}
+
 // SnapshotSession describes a session that transfers a snapshot.
 type SnapshotSession struct {
+	// ID is the identity of the session.
+	ID uint64
 	// PeerID is the name of the peer the session serves.
 	PeerID string
 	// Mode is the mode the peer joined in. A peer of the full mode takes a
@@ -378,6 +425,10 @@ type SnapshotSession struct {
 	// Transferring reports that the bytes of the snapshot are on the wire.
 	// The peer holds the baseline when it installed them.
 	Transferring bool
+	// Transferred is the number of bytes of the snapshot that are on the
+	// wire. The number tells a download that moves from one that stands
+	// still.
+	Transferred uint64
 }
 
 // SnapshotSessions returns the sessions that transfer a snapshot.
@@ -402,11 +453,13 @@ func (s *Source) SnapshotSessions() []SnapshotSession {
 			continue
 		}
 		out = append(out, SnapshotSession{
+			ID:           sess.sessionID(),
 			PeerID:       id,
 			Mode:         sess.modeLocked(),
 			Epoch:        epoch,
 			BaselineSeq:  seq,
 			Transferring: sess.transferringSnapshot(),
+			Transferred:  sess.transferredSnapshot(),
 		})
 	}
 	slices.SortFunc(out, func(a, b SnapshotSession) int { return cmp.Compare(a.PeerID, b.PeerID) })
@@ -475,6 +528,11 @@ type sourceSession struct {
 	src  *Source
 	conn *conn
 
+	// id names the session. The identity tells the sessions of the same peer
+	// apart: a decision that was made on one of them may not close the
+	// other.
+	id uint64
+
 	// peerID is the name of the peer the session serves.
 	peerID string
 
@@ -504,6 +562,8 @@ type sourceSession struct {
 	snapshot *snapshotBoundary
 	// transferring reports that the bytes of the snapshot are on the wire.
 	transferring bool
+	// transferred counts the bytes of the snapshot that are on the wire.
+	transferred uint64
 
 	// resetQueue tells the send loop that the segments it fetched are
 	// not the ones the source continues with.
@@ -648,6 +708,13 @@ func (sess *sourceSession) setTransferring(transferring bool) {
 	sess.transferring = transferring
 }
 
+// addTransferred counts the bytes of the snapshot that are on the wire.
+func (sess *sourceSession) addTransferred(n uint64) {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	sess.transferred += n
+}
+
 // snapshotBoundary returns the boundary of the snapshot the session
 // transfers.
 //
@@ -667,6 +734,19 @@ func (sess *sourceSession) transferringSnapshot() bool {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 	return sess.transferring
+}
+
+// transferredSnapshot returns the number of bytes of the snapshot that are on
+// the wire.
+func (sess *sourceSession) transferredSnapshot() uint64 {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.transferred
+}
+
+// sessionID returns the identity of the session.
+func (sess *sourceSession) sessionID() uint64 {
+	return sess.id
 }
 
 // handshake reads the hello of the peer and answers it.
@@ -1024,6 +1104,7 @@ func (sess *sourceSession) sendSnapshot(ctx context.Context) error {
 				return err
 			}
 			sent += uint64(n)
+			sess.addTransferred(uint64(n))
 		}
 		if err == io.EOF {
 			break
