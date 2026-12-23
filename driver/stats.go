@@ -68,6 +68,13 @@ type Stats struct {
 	// PageSize is the size of the pages of the database. The frames of the
 	// log hold a page each.
 	PageSize int
+	// DiskFreeBytes is the number of bytes that are left on the volume of the
+	// primary database. It is zero when the state of the volume could not be
+	// read.
+	DiskFreeBytes uint64
+	// DiskTotalBytes is the size of the volume of the primary database. It is
+	// zero when the state of the volume could not be read.
+	DiskTotalBytes uint64
 	// CommitFrames is the number of frames of the current WAL generation
 	// that are committed: the boundary of the last complete transaction in
 	// the log. The driver reads the boundary out of the WAL bytes while it
