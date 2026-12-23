@@ -63,7 +63,7 @@ func (p *Peer) isolateStuckPeers(ctx context.Context) {
 		return
 	}
 	epoch := p.sp.Epoch()
-	threshold := p.gcThreshold(acks)
+	threshold := p.gcThreshold(epoch, acks)
 
 	var stuck []string
 	for _, a := range acks {

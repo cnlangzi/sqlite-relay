@@ -611,19 +611,23 @@ the runtime reports it. A driver that nobody consumes writes the whole log
 back: the frames are of no use to anybody.
 
 The runtime protects the primary database when the log is at its budget and
-the capture stands still: the durable sequence number of the spool did not
-move while the log grew. The check runs on its own: the spool tells the
-runtime at once that it refuses a transaction. The protection closes the
-admission: the peers that connect are refused and no baseline is produced for
-them. The sessions that run are ended, the capture is closed and the stream
-of the segments is gone: the epoch is raised and the peers take a new baseline
-when they come back. The log is not written back: the driver has no consumer
-and it gives the space of the log back on its own, the business does not stand
-still for the protection. The protection does not depend on the cleanup
-succeeding: the capture is closed even when the spool cannot empty itself.
-The runtime lifts the protection on its own when the log is out of the
-danger: one peer probes the stream and takes a new baseline. The pause of the
-operator holds: the runtime never lifts it.
+the capture stands still: the frames of the log that the capture did not take
+away fill the budget of the log and they do not shrink. A capture that frees a
+little space in every round does not keep up with a business that writes
+faster: the sequence number of the spool moves and the log grows all the same.
+A reader of the primary database that holds the log open does not hold the
+capture back: the capture takes the frames of the log away. The check runs on
+its own: the spool tells the runtime at once that it refuses a transaction.
+The protection closes the admission: the peers that connect are refused and no
+baseline is produced for them. The sessions that run are ended, the capture is
+closed and the stream of the segments is gone: the epoch is raised and the peers
+take a new baseline when they come back. The log is not written back: the
+driver has no consumer and it gives the space of the log back on its own, the
+business does not stand still for the protection. The protection does not
+depend on the cleanup succeeding: the capture is closed even when the spool
+cannot empty itself. The runtime lifts the protection on its own when the log
+is out of the danger: one peer probes the stream and takes a new baseline. The
+pause of the operator holds: the runtime never lifts it.
 
 The volume of the primary database matters: the log may grow to its budget
 while the capture stands still. The runtime protects the primary database at

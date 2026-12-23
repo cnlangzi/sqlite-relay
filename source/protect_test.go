@@ -444,7 +444,7 @@ func TestTheCollectionHoldsTheBaselineOfTheSnapshotThatIsOnTheWire(t *testing.T)
 	if err != nil {
 		t.Fatalf("the acknowledgements of the spool: %v", err)
 	}
-	threshold := src.gcThreshold(acks)
+	threshold := src.gcThreshold(src.sp.Epoch(), acks)
 	if threshold == 0 {
 		t.Errorf("the threshold of the collection is 0, want the baseline %d of the snapshot", baseline)
 	}
@@ -609,7 +609,7 @@ func TestTheCopyOfAFullPeerDoesNotHoldTheThresholdOfTheCollection(t *testing.T) 
 	if err != nil {
 		t.Fatalf("the acknowledgements of the spool: %v", err)
 	}
-	threshold := src.gcThreshold(acks)
+	threshold := src.gcThreshold(src.sp.Epoch(), acks)
 	if threshold < sink.appliedSeq() {
 		t.Errorf("the threshold of the collection is %d, want the %d the peer applied",
 			threshold, sink.appliedSeq())
@@ -761,6 +761,272 @@ func TestTheRuntimeProtectsThePrimaryDatabaseWhileASlowPeerDownloads(t *testing.
 	}
 	if got := rowCount(t, filepath.Join(dir, testDatabaseID)); got == 0 {
 		t.Error("the primary database holds no rows")
+	}
+}
+
+// TestTheRuntimeProtectsThePrimaryDatabaseWhenTheCaptureTrickles checks that
+// the runtime protects the primary database when the capture frees a little
+// space in every round.
+//
+// The peer applies the stream one transaction at a time: the collection frees
+// the room of the segments that the peer applied and the capture takes a
+// little space in every round. The business writes faster than the capture
+// takes the frames of the log away: the frames that wait for the capture grow
+// and the runtime protects the primary database.
+//
+// The sequence number of the spool moves in every round: the capture is not
+// standing still and it does not keep up with the business all the same.
+func TestTheRuntimeProtectsThePrimaryDatabaseWhenTheCaptureTrickles(t *testing.T) {
+	dir := t.TempDir()
+	cfg := abandonConfig(t, dir)
+	d, _ := abandonDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+
+	src, addr := startPeerAt(t, cfg)
+	sink := &peerSink{epoch: streamEpoch(src), limit: math.MaxUint64, delay: 10 * time.Millisecond}
+	startBaselinePeer(t, cfg, "peer-1", sink, addr)
+	if !waitFor(t, func() bool { return src.Stats().Capturing }) {
+		t.Fatal("the peer did not start the capture")
+	}
+
+	// The business writes faster than the peer applies the stream: the
+	// capture frees a little space in every round and the frames of the log
+	// that wait for the capture grow.
+	db := sql.OpenDB(d.Connector())
+	defer db.Close()
+	seen := map[uint64]bool{}
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := db.Exec("INSERT INTO t(v) VALUES('row')"); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		seen[src.Stats().CapturedSeq] = true
+		if src.Stats().Protected {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !src.Stats().Protected {
+		t.Fatalf("the runtime did not protect the primary database: %+v", src.Stats())
+	}
+	// The capture published while the business wrote: the sequence number of
+	// the spool moved and the runtime protected the primary database all the
+	// same.
+	if len(seen) < 3 {
+		t.Errorf("the sequence number of the spool took %d values, want more than two: the capture did not move",
+			len(seen))
+	}
+	if src.Stats().Capturing {
+		t.Error("the source captures while it protects the primary database")
+	}
+}
+
+// TestTheRuntimeProtectsThePrimaryDatabaseWhileTheSpoolIsBlocked checks that
+// the protection does not wait for the spool.
+//
+// The sync of the spool blocks: the lock of the spool is held and the
+// collection of the segments may not run. The runtime protects the primary
+// database all the same: the admission is closed and the capture is closed
+// before the cleanup of the stream of the segments begins.
+func TestTheRuntimeProtectsThePrimaryDatabaseWhileTheSpoolIsBlocked(t *testing.T) {
+	dir := t.TempDir()
+	cfg := abandonConfig(t, dir)
+	d, _ := abandonDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+
+	src, addr := startPeerAt(t, cfg)
+	stop, _ := startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: streamEpoch(src), limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool { return src.Stats().Capturing }) {
+		t.Fatal("the peer did not start the capture")
+	}
+	stop()
+
+	// The sync of the spool blocks: the lock of the spool is held while the
+	// business keeps writing.
+	blocked := make(chan struct{})
+	release := make(chan struct{})
+	src.sp.SetSync(nil, func(path string) error {
+		select {
+		case <-blocked:
+			<-release
+		default:
+		}
+		return nil
+	})
+	t.Cleanup(func() { close(release) })
+	close(blocked)
+
+	// The business keeps writing: the log of the primary database grows past
+	// its budget and the runtime protects it.
+	//
+	// The statistics of the runtime read the state of the spool and the lock
+	// of the spool is held: the test reads the state of the protection.
+	db := sql.OpenDB(d.Connector())
+	defer db.Close()
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := db.Exec("INSERT INTO t(v) VALUES('row')"); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		if isProtected(src) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !isProtected(src) {
+		t.Fatal("the runtime did not protect the primary database")
+	}
+	// The capture is closed: the driver has no consumer and it writes the
+	// frames of the log back into the database file. The cleanup of the
+	// stream of the segments waits for the spool.
+	if src.drv.Capturing() {
+		t.Error("the source captures while it protects the primary database")
+	}
+}
+
+// isProtected reports that the runtime protects the primary database.
+//
+// The statistics of the runtime read the state of the spool: the test reads
+// the state of the protection alone when the lock of the spool is held.
+func isProtected(src *Peer) bool {
+	src.protectMu.Lock()
+	defer src.protectMu.Unlock()
+	return src.protection.active
+}
+
+// TestTheRuntimeProtectsThePrimaryDatabaseWhenTheBarrierFails checks that
+// the runtime protects the primary database when the spool cannot make its
+// increments durable.
+//
+// The sync of the spool fails: the capture appends the increments and it does
+// not make them durable. The frames of the log that wait for the capture grow
+// and the runtime protects the primary database: the capture is closed and
+// the peers are refused.
+func TestTheRuntimeProtectsThePrimaryDatabaseWhenTheBarrierFails(t *testing.T) {
+	dir := t.TempDir()
+	cfg := abandonConfig(t, dir)
+	d, _ := abandonDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+
+	src, addr := startPeerAt(t, cfg)
+	stop, _ := startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: streamEpoch(src), limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool { return src.Stats().Capturing }) {
+		t.Fatal("the peer did not start the capture")
+	}
+	stop()
+
+	// The barrier of the spool fails: the increments are not durable and the
+	// capture does not acknowledge them.
+	src.sp.SetSync(func(path string, f *os.File) error {
+		return errors.New("the sync of the spool fails")
+	}, nil)
+
+	writeUntilProtected(t, src, d)
+	if !waitFor(t, func() bool { return src.Stats().Protected && !src.Stats().Capturing }) {
+		t.Fatalf("the runtime does not protect the primary database: %+v", src.Stats())
+	}
+}
+
+// TestTheRuntimeDoesNotProtectThePrimaryDatabaseWhileAReaderHoldsTheLog
+// checks that a reader of the primary database does not stop the relay.
+//
+// The reader holds the write-ahead log open: the frames of the log may not be
+// written back and the log grows past its budget. The capture takes the
+// frames of the log away all the same: the frames that wait for the capture
+// stay few and the runtime does not protect the primary database.
+func TestTheRuntimeDoesNotProtectThePrimaryDatabaseWhileAReaderHoldsTheLog(t *testing.T) {
+	dir := t.TempDir()
+	cfg := abandonConfig(t, dir)
+	d, _ := abandonDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+
+	src, addr := startPeerAt(t, cfg)
+	startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: streamEpoch(src), limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool { return src.Stats().Capturing }) {
+		t.Fatal("the peer did not start the capture")
+	}
+
+	db := sql.OpenDB(d.Connector())
+	defer db.Close()
+	// The reader holds the log open: the frames of the log may not be written
+	// back into the database file.
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query("SELECT count(*) FROM t")
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if !rows.Next() {
+		t.Fatalf("the reader read no row: %v", err)
+	}
+	defer rows.Close()
+
+	// The business keeps writing: the log grows past its budget and the
+	// capture keeps up with it.
+	for range 20 {
+		if _, err := db.Exec("INSERT INTO t(v) VALUES('row')"); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !waitFor(t, func() bool { return src.Stats().Driver.WALLiveBytes > abandonWALMaxBytes }) {
+		t.Fatalf("the log of the primary database holds %d bytes, want more than the %d bytes of the budget",
+			src.Stats().Driver.WALLiveBytes, abandonWALMaxBytes)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if st := src.Stats(); st.Protected {
+		t.Errorf("the runtime protects the primary database while a reader holds the log: %+v", st)
+	}
+}
+
+// TestTheProtectionRaisesTheEpochOfTheSpoolOnce checks that the protection
+// does not raise the epoch of the spool again when the cleanup of the stream
+// of the segments fails.
+//
+// The state of the stream cannot be written: the cleanup fails after the
+// epoch was raised. The protection tries again and the epoch stays where it
+// is: the peers that come back find the gap of the stream that is gone and
+// they take a new baseline.
+func TestTheProtectionRaisesTheEpochOfTheSpoolOnce(t *testing.T) {
+	dir := t.TempDir()
+	cfg := abandonConfig(t, dir)
+	d, _ := abandonDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+
+	src, addr := startPeerAt(t, cfg)
+	stop, _ := startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: streamEpoch(src), limit: math.MaxUint64}, addr)
+	if !waitFor(t, func() bool { return src.Stats().Capturing }) {
+		t.Fatal("the peer did not start the capture")
+	}
+	stop()
+
+	epoch := src.Stats().Spool.Epoch
+	// The state of the stream cannot be written: the cleanup of the stream
+	// fails after the epoch was raised.
+	state := filepath.Join(cfg.Spool.Root, testDatabaseID, "state")
+	if err := os.Chmod(state, 0o555); err != nil {
+		t.Fatalf("make the directory of the state read-only: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(state, 0o755) })
+
+	writeUntilProtected(t, src, d)
+	if !waitFor(t, func() bool { return src.Stats().Spool.Epoch > epoch }) {
+		t.Fatalf("the protection did not raise the epoch of the spool: %+v", src.Stats())
+	}
+
+	// The protection tries the cleanup again: the epoch of the spool does not
+	// move a second time.
+	time.Sleep(2 * time.Second)
+	if got := src.Stats().Spool.Epoch; got != epoch+1 {
+		t.Errorf("the epoch of the spool is %d, want %d", got, epoch+1)
 	}
 }
 

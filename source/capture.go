@@ -115,6 +115,15 @@ func (p *Peer) round(ctx context.Context) error {
 	if !p.drv.Capturing() {
 		return nil
 	}
+	// The frames of the log that wait for the capture are the frames it did
+	// not acknowledge. The round samples them at its start: the watchdog
+	// reads the number and it does not wait for the lock of the spool.
+	//
+	// The sample belongs to the round and not to the tick of the watchdog:
+	// the capture takes the frames of the log away and the number of the
+	// frames that wait for it is the same in every round of a capture that
+	// keeps up.
+	p.setBacklog(p.drv.Stats().WALUnackedBytes)
 	// The transactions that did not fit into the spool are written first:
 	// they are older than the ones a new scan brings.
 	if err := p.writePending(ctx); err != nil {
@@ -171,6 +180,40 @@ func (p *Peer) round(ctx context.Context) error {
 		return nil
 	}
 	return p.drv.CaptureAck(ctx, toDriverPos(ack.Pos))
+}
+
+// setBacklog remembers the number of bytes the log holds that the capture did
+// not acknowledge.
+//
+// The watchdog reads it: the watchdog does not wait for the lock of the spool
+// when it judges the pressure of the primary database.
+func (p *Peer) setBacklog(bytes int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.backlog = bytes
+}
+
+// backlogBytes returns the number of bytes the log holds that the capture
+// did not acknowledge.
+//
+// The number is the one of the last round of the capture: the watchdog does
+// not wait for the lock of the spool, which the collection of the segments
+// may hold for a long time.
+func (p *Peer) backlogBytes() int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.backlog
+}
+
+// captureSuspended reports that the capture stands still on purpose.
+//
+// The snapshot of a peer and the operator hold the capture: the frames of the
+// log that wait for the capture grow while it stands still and the runtime
+// does not protect the primary database then.
+func (p *Peer) captureSuspended() bool {
+	p.gateMu.Lock()
+	defer p.gateMu.Unlock()
+	return p.suspends > 0
 }
 
 // transactionsOf turns the changes of the driver into the transactions of
@@ -465,9 +508,10 @@ func (p *Peer) breakStreamLocked(ctx context.Context, cause error) error {
 // over. The acknowledgements of the peers belong to the stream that is gone
 // and the state of the runtime that belongs to it is cleared.
 func (p *Peer) resetStream(ctx context.Context) error {
-	if err := p.sp.Reset(ctx); err != nil {
+	if err := p.sp.Reset(ctx, p.resetTarget()); err != nil {
 		return err
 	}
+	p.clearResetTarget()
 	// The marker describes a stream that is gone.
 	if err := removeMarker(p.markerPath()); err != nil {
 		return err
@@ -485,6 +529,39 @@ func (p *Peer) resetStream(ctx context.Context) error {
 	p.continuityChecked = false
 	p.mu.Unlock()
 	return nil
+}
+
+// resetTarget returns the epoch the stream of the segments is raised to.
+//
+// The target is fixed when the stream is given up: a retry of the reset does
+// not raise the epoch a second time.
+func (p *Peer) resetTarget() uint64 {
+	p.mu.Lock()
+	target := p.resetEpoch
+	p.mu.Unlock()
+	if target != 0 {
+		return target
+	}
+	// The stream is given up for the first time: the epoch above the one that
+	// is alive is the target of the reset.
+	target = p.sp.Epoch() + 1
+	p.mu.Lock()
+	if p.resetEpoch == 0 {
+		p.resetEpoch = target
+	} else {
+		target = p.resetEpoch
+	}
+	p.mu.Unlock()
+	return target
+}
+
+// clearResetTarget forgets the epoch of the stream that was given up. The
+// stream that is given up next is raised to the epoch above the one that is
+// alive.
+func (p *Peer) clearResetTarget() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.resetEpoch = 0
 }
 
 // abandonStream gives up the stream of the segments.

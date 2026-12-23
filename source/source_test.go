@@ -398,10 +398,10 @@ func TestCaptureStandsStillWhenTheSpoolIsFull(t *testing.T) {
 	// released and the capture continues.
 	ctx := context.Background()
 	seq := p.Stats().Spool.DurableSeq
-	if err := p.sp.SetPeerAck(ctx, "peer-1", seq); err != nil {
+	if err := p.sp.SetPeerAck(ctx, "peer-1", p.sp.Epoch(), seq); err != nil {
 		t.Fatalf("set the peer ack: %v", err)
 	}
-	if _, err := p.sp.GC(ctx, seq); err != nil {
+	if _, err := p.sp.GC(ctx, p.sp.Epoch(), seq); err != nil {
 		t.Fatalf("collect the segments: %v", err)
 	}
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq > st.CapturedSeq }) {

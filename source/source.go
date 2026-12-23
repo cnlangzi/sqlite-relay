@@ -257,6 +257,11 @@ type Peer struct {
 	// same time.
 	collectMu sync.Mutex
 
+	// isolateMu guards the state of the isolation.
+	isolateMu sync.Mutex
+	// isolating reports that the isolation of the peers is running.
+	isolating bool
+
 	// pendingMu serializes the writes of the transactions that did not fit
 	// into the spool. The capture, the collection and the watchdog of the
 	// primary database write them: a transaction that is written twice ends
@@ -306,12 +311,19 @@ type Peer struct {
 	// pressure of the primary database does not wait for the next tick when
 	// the spool refuses a transaction.
 	wake chan struct{}
-	// lastDurable is the durable sequence number of the spool of the last
+	// lastBacklog is the backlog of the round of the capture of the last
 	// check of the watchdog.
-	lastDurable uint64
-	// stalled is the number of checks the durable sequence number of the
-	// spool stood still.
+	lastBacklog int64
+	// backlog is the number of bytes the log held that the capture did not
+	// acknowledge. The capture samples it in every round: the watchdog reads
+	// it and it does not wait for the lock of the spool.
+	backlog int64
+	// stalled is the number of checks the capture stood still.
 	stalled int
+	// resetEpoch is the epoch the stream of the segments is raised to when it
+	// is given up. The epoch is fixed when the stream is given up: a retry of
+	// the reset does not raise the epoch a second time.
+	resetEpoch uint64
 	// threshold is the sequence number every peer that is not released
 	// acknowledged.
 	threshold uint64
@@ -370,7 +382,7 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 		// the spool starts a new stream and the peers need a new
 		// baseline.
 		broken = err.Error()
-		if err := sp.Reset(ctx); err != nil {
+		if err := sp.Reset(ctx, sp.Epoch()+1); err != nil {
 			_ = sp.Close()
 			return nil, err
 		}
@@ -453,14 +465,14 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 		_ = sp.Close()
 		return nil, err
 	}
-	p.threshold = p.gcThreshold(acks)
+	p.threshold = p.gcThreshold(sp.Epoch(), acks)
 
 	// The stream of the segments is alive when it holds the increments that
 	// were captured or when the peers of the stream are known. A stream that
 	// is not alive is of no use to anybody: it is reset once, the epoch is
 	// raised and the peers that hold an old baseline get a resync.
 	if !reset && ack.Seq == 0 && len(acks) == 0 {
-		if err := sp.Reset(ctx); err != nil {
+		if err := sp.Reset(ctx, sp.Epoch()+1); err != nil {
 			_ = sp.Close()
 			return nil, err
 		}

@@ -82,6 +82,10 @@ type protectionState struct {
 	probeUntil time.Time
 	// probeAnchoredAt is the time the anchor of the probe was taken.
 	probeAnchoredAt time.Time
+	// probeTargetSeq is the sequence number the stream had when the anchor of
+	// the probe was taken. The peer has to apply the increments that follow
+	// the baseline and the target does not move while it catches up.
+	probeTargetSeq uint64
 	// recoveredAt is the time the last protection was lifted.
 	recoveredAt time.Time
 }
@@ -102,7 +106,8 @@ func (p *Peer) watchdogLoop(ctx context.Context) {
 			// The spool is full: the pressure of the primary database is
 			// checked at once.
 		}
-		p.watchdogRound(ctx)
+		p.guardPrimary(ctx)
+		p.isolateTheStuckPeers(ctx)
 	}
 }
 
@@ -117,20 +122,37 @@ func (p *Peer) wakeWatchdog() {
 	}
 }
 
-// watchdogRound isolates the peers that do not make progress and protects the
-// primary database when the relay cannot keep up.
+// isolateTheStuckPeers isolates the peers that do not make progress.
 //
-// The isolation comes first: a peer that does not make progress is taken out
-// of the stream before the whole stream is given up.
-func (p *Peer) watchdogRound(ctx context.Context) {
-	p.noteProgress()
-	p.checkSnapshotSessions()
-	// The isolation is bounded: the watchdog may not wait for the spool or
-	// for the network.
-	rctx, cancel := context.WithTimeout(ctx, protectionRetryTimeout)
-	defer cancel()
-	p.isolateStuckPeers(rctx)
-	p.guardPrimary(ctx)
+// The isolation waits for the spool and for the collection of the segments:
+// it runs on a goroutine of its own and the watchdog of the primary database
+// does not wait for it. The primary database may not wait for a collection
+// that is stuck.
+func (p *Peer) isolateTheStuckPeers(ctx context.Context) {
+	p.isolateMu.Lock()
+	if p.isolating {
+		// The isolation of the last round is still running: it waits for the
+		// spool and the watchdog does not wait for it.
+		p.isolateMu.Unlock()
+		return
+	}
+	p.isolating = true
+	p.isolateMu.Unlock()
+
+	go func() {
+		defer func() {
+			p.isolateMu.Lock()
+			p.isolating = false
+			p.isolateMu.Unlock()
+		}()
+		p.noteProgress()
+		p.checkSnapshotSessions()
+		// The isolation is bounded: the watchdog may not wait for the spool or
+		// for the network.
+		rctx, cancel := context.WithTimeout(ctx, protectionRetryTimeout)
+		defer cancel()
+		p.isolateStuckPeers(rctx)
+	}()
 }
 
 // checkSnapshotSessions ends the downloads that may not continue.
@@ -178,10 +200,14 @@ func (p *Peer) oldestSeq() uint64 {
 // in the log: the log grows until the runtime protects the database.
 //
 // The protection is entered when the log is at its budget and the capture
-// stands still: the durable sequence number of the spool did not move for two
-// checks in a row. A log that is at its budget for a moment is not enough: a
-// big transaction and a reader that holds the log are not the fault of the
-// relay.
+// stands still: the frames of the log that wait for the capture fill the
+// budget of the log and they do not shrink. A log that is at its budget for a
+// moment is not enough: a big transaction and a reader that holds the log are
+// not the fault of the relay.
+//
+// The judgement does not wait for the spool: the collection of the segments
+// may hold the lock of the spool for a long time and the primary database may
+// not wait for it.
 func (p *Peer) guardPrimary(ctx context.Context) {
 	if p.isProtected() {
 		p.recoverProtection(ctx)
@@ -189,61 +215,89 @@ func (p *Peer) guardPrimary(ctx context.Context) {
 	}
 	st := p.drv.Stats()
 	budget := p.drv.WALMaxBytes()
-	if budget <= 0 || st.WALLiveBytes < budget || !p.drv.Capturing() {
-		// The log is below its budget or the relay does not hold the frames
-		// of the log: the driver writes them back on its own. The rounds that
-		// the log spent below its budget do not count: the protection needs
-		// two rounds at the budget.
-		p.resetDurable()
+	if budget <= 0 || !p.drv.Capturing() {
+		// The relay does not hold the frames of the log: the driver writes
+		// them back on its own. The rounds that follow start over.
+		p.resetStall()
 		return
 	}
-	if !p.noteDurable(p.spoolSeq()) {
+	if st.WALLiveBytes < budget {
+		// The log is below its budget: the business is not blocked yet. The
+		// rounds that follow start over: the protection needs two rounds at
+		// the budget.
+		p.resetStall()
+		return
+	}
+	if p.captureSuspended() {
+		// The capture stands still on purpose: the snapshot of a peer or the
+		// operator holds it. The frames of the log that wait for the capture
+		// grow and the runtime does not protect the primary database then.
+		p.resetStall()
+		return
+	}
+	if !p.noteStall(st.WALUnackedBytes, p.backlogBytes(), budget) {
 		// The capture moves: the log was at its budget for a moment.
 		return
 	}
 
-	// The log is at its budget and the capture stands still. The emergency
-	// reclaim writes the transactions that did not fit into the spool once
-	// more: the collection of the segments freed the room they need.
+	// The log is at its budget and the capture stands still. The protection
+	// stops the relay: it closes the admission and the capture at once and
+	// it does not wait for the spool. The cleanup of the stream of the
+	// segments follows and it may wait.
 	//
-	// The volume of the primary database is too full: the runtime does not
-	// wait for the reclaim, the protection follows at once. The log may grow
-	// to its budget while the capture stands still and the volume has to hold
-	// that space.
+	// The volume of the primary database is too full: the protection follows
+	// at once. The log may grow to its budget while the capture stands still
+	// and the volume has to hold that space.
+	reason := fmt.Sprintf("the write-ahead log holds %d bytes, the limit is %d bytes and the capture stands still",
+		st.WALLiveBytes, budget)
 	if p.diskMarginLow() {
-		pctx, cancel := context.WithTimeout(ctx, protectionTimeout)
-		defer cancel()
-		p.protect(pctx, fmt.Sprintf("the write-ahead log holds %d bytes, the limit is %d bytes, the capture stands still and the volume of the primary database is full",
-			st.WALLiveBytes, budget))
-		return
+		reason = fmt.Sprintf("the write-ahead log holds %d bytes, the limit is %d bytes, the capture stands still and the volume of the primary database is full",
+			st.WALLiveBytes, budget)
 	}
-
-	rctx, cancel := context.WithTimeout(ctx, protectionRetryTimeout)
-	moved, err := p.moveCapture(rctx)
-	cancel()
-	if err != nil {
-		p.setFailure(err)
-	}
-	if moved {
-		// The capture moves again: the space of the log is given back by
-		// itself.
-		return
-	}
-
-	// The protection stops the relay: it has a budget of its own.
 	pctx, cancel := context.WithTimeout(ctx, protectionTimeout)
 	defer cancel()
-	p.protect(pctx, fmt.Sprintf("the write-ahead log holds %d bytes, the limit is %d bytes and the capture stands still",
-		st.WALLiveBytes, budget))
+	p.protect(pctx, reason)
 }
 
-// resetDurable forgets the rounds the durable sequence number stood still.
+// resetStall forgets the rounds the capture stood still.
 //
 // The log is below its budget: the rounds that follow start over.
-func (p *Peer) resetDurable() {
+func (p *Peer) resetStall() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.stalled = 0
+}
+
+// noteStall remembers the state of the capture and reports whether the
+// capture stands still.
+//
+// The frames of the log that wait for the capture are the frames it did not
+// acknowledge. They fill the budget of the log when the capture does not keep
+// up with the business: the capture frees less space than the business takes
+// and the log grows with them.
+//
+// A capture that frees a little space in every round does not keep up with a
+// business that writes faster: the frames that wait for it grow and the log
+// grows all the same.
+//
+// A reader of the primary database that holds the log open does not hold the
+// capture back: the capture takes the frames of the log away and the frames
+// that wait for it shrink.
+//
+// The backlog of the round is the number of the frames that waited for the
+// capture when it started: the capture takes them away in every round of a
+// capture that keeps up and the number does not grow.
+func (p *Peer) noteStall(unacked, backlog int64, budget int64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	behind := unacked >= budget && backlog >= p.lastBacklog
+	if behind {
+		p.stalled++
+	} else {
+		p.stalled = 0
+	}
+	p.lastBacklog = backlog
+	return p.stalled >= protectionStallRounds
 }
 
 // diskMarginLow reports that the volume of the primary database is too full.
@@ -264,36 +318,6 @@ func (p *Peer) diskMarginLow() bool {
 	return st.DiskFreeBytes < margin
 }
 
-// noteDurable remembers the durable sequence number of the spool.
-//
-// It reports whether the durable sequence number stood still for the number of
-// checks the protection waits for.
-func (p *Peer) noteDurable(seq uint64) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.lastDurable == seq {
-		p.stalled++
-	} else {
-		p.lastDurable = seq
-		p.stalled = 0
-	}
-	return p.stalled >= protectionStallRounds
-}
-
-// spoolSeq returns the sequence number of the last transaction that is durable
-// in the spool.
-//
-// A spool that cannot be read counts as empty: the runtime protects the
-// primary database then.
-func (p *Peer) spoolSeq() uint64 {
-	ack, err := p.sp.Durable()
-	if err != nil {
-		p.setError(err)
-		return 0
-	}
-	return ack.Seq
-}
-
 // protect gives the primary database back to SQLite and stops the relay.
 //
 // The order of the steps is fixed:
@@ -302,13 +326,17 @@ func (p *Peer) spoolSeq() uint64 {
 //     baseline is produced.
 //  2. the sessions that run are cancelled: a write that blocks does not hold
 //     the protection up.
-//  3. the capture stands still: no increment enters the spool while the
-//     stream of the segments is given up.
-//  4. the marker is removed: the stream of the segments may not be continued.
-//  5. the spool is reset: the epoch is raised once and the segments are gone.
-//  6. the capture is closed: the driver has no consumer and SQLite writes the
+//  3. the capture is closed: the driver has no consumer and SQLite writes the
 //     frames of the log back on its own.
+//  4. the capture stands still: no increment enters the spool while the
+//     stream of the segments is given up.
+//  5. the marker is removed: the stream of the segments may not be continued.
+//  6. the spool is reset: the epoch is raised once and the segments are gone.
 //  7. the leftovers are dropped.
+//
+// The steps that release the primary database do not wait for the spool: the
+// cleanup of the stream of the segments follows them and it may wait for the
+// collection of the segments.
 //
 // The protection does not write the log back: the business does not stand
 // still while the log is written back. The driver writes the frames of the log
@@ -316,6 +344,19 @@ func (p *Peer) spoolSeq() uint64 {
 func (p *Peer) protect(ctx context.Context, reason string) {
 	p.beginProtection(reason)
 	p.giveUpTheStream(ctx, reason)
+}
+
+// stopTheRelay stops the relay to the peers.
+//
+// The sessions that run are cancelled and the capture is closed: the driver
+// has no consumer and SQLite writes the frames of the log back into the
+// database file.
+//
+// The steps do not wait for the spool: the primary database is out of the
+// danger before the cleanup of the stream of the segments begins.
+func (p *Peer) stopTheRelay(reason string) {
+	p.proto.CloseSessions(reason)
+	p.drv.StopCapture()
 }
 
 // giveUpTheStream gives the stream of the segments up.
@@ -330,9 +371,13 @@ func (p *Peer) protect(ctx context.Context, reason string) {
 //
 // It reports whether the stream of the segments is gone.
 func (p *Peer) giveUpTheStream(ctx context.Context, reason string) bool {
-	// The sessions that run are cancelled: a write that blocks does not hold
-	// the protection up.
-	p.proto.CloseSessions(reason)
+	// The relay stops at once: the sessions that run are cancelled and the
+	// capture is closed. The driver has no consumer and SQLite writes the
+	// frames of the log back into the database file.
+	//
+	// The steps do not wait for the spool: the primary database is out of the
+	// danger before the cleanup of the stream of the segments begins.
+	p.stopTheRelay(reason)
 
 	// The capture stands still: no increment enters the spool while the
 	// stream of the segments is given up.
@@ -342,14 +387,6 @@ func (p *Peer) giveUpTheStream(ctx context.Context, reason string) bool {
 		return false
 	}
 	defer resume()
-
-	// The capture is closed: the driver has no consumer and SQLite writes
-	// the frames of the log back into the database file.
-	//
-	// The capture is closed before the cleanup of the stream of the segments
-	// and not after it: the log of the primary database does not keep
-	// growing because the cleanup blocks or fails.
-	p.drv.StopCapture()
 
 	// The stream of the segments is gone: the marker is removed before the
 	// spool is reset, so that a runtime that crashes in between finds a
@@ -415,6 +452,7 @@ func (p *Peer) beginProtection(reason string) {
 	p.protection.probePeer = ""
 	p.protection.probeUntil = time.Time{}
 	p.protection.probeAnchoredAt = time.Time{}
+	p.protection.probeTargetSeq = 0
 }
 
 // isProtected reports whether the runtime protects the primary database.
@@ -438,12 +476,13 @@ func (p *Peer) resetForProtection(ctx context.Context) bool {
 	if err := removeMarker(p.markerPath()); err != nil {
 		p.setError(err)
 	}
-	if err := p.sp.Reset(ctx); err != nil {
+	if err := p.sp.Reset(ctx, p.resetTarget()); err != nil {
 		// The stream of the segments is not gone: the protection holds and
 		// the reset is tried again later.
 		p.setError(err)
 		return false
 	}
+	p.clearResetTarget()
 
 	p.mu.Lock()
 	p.snapshotRequired = true
@@ -482,7 +521,11 @@ func (p *Peer) recoverProtection(ctx context.Context) {
 		if time.Now().Before(st.cleanupAt) {
 			return
 		}
-		if !p.giveUpTheStream(ctx, st.reason) {
+		// The cleanup is bounded: the watchdog may not wait for a collection
+		// that writes the whole log back.
+		cctx, cancel := context.WithTimeout(ctx, protectionTimeout)
+		defer cancel()
+		if !p.giveUpTheStream(cctx, st.reason) {
 			p.protectMu.Lock()
 			p.protection.cleanupAt = time.Now().Add(protectionCooldown)
 			p.protectMu.Unlock()
@@ -504,6 +547,7 @@ func (p *Peer) recoverProtection(ctx context.Context) {
 			p.protection.probePeer = ""
 			p.protection.probeUntil = time.Time{}
 			p.protection.probeAnchoredAt = time.Time{}
+			p.protection.probeTargetSeq = 0
 			p.protection.nextProbeAt = time.Now().Add(protectionCooldown)
 			p.protectMu.Unlock()
 			// The session of the peer ends: it may not work on the epoch
@@ -566,6 +610,7 @@ func (p *Peer) liftProtection() {
 	p.protection.probePeer = ""
 	p.protection.probeUntil = time.Time{}
 	p.protection.probeAnchoredAt = time.Time{}
+	p.protection.probeTargetSeq = 0
 	p.protection.nextProbeAt = time.Time{}
 	p.protection.recoveredAt = time.Now()
 }
@@ -606,23 +651,26 @@ func (p *Peer) logPressure() int64 {
 // The peer acknowledges the stream of the new generation after it installed
 // the baseline. The acknowledgement is the proof that the relay works again.
 //
-// The peer has to catch up with the stream: an acknowledgement that comes
-// after the anchor but that is behind the stream is not proof. The peer has
-// to be on the line as well: the acknowledgement of a peer that went away
-// says nothing about the relay.
+// The peer has to apply the increments that follow the baseline: the
+// acknowledgement of the baseline alone says that the snapshot arrived. The
+// target of the probe is the sequence number the stream had when the anchor
+// was taken: the target does not move and the peer may catch up with it.
+//
+// The peer has to be on the line as well: the acknowledgement of a peer that
+// went away says nothing about the relay.
 func (p *Peer) probeSucceeded(peerID string) bool {
 	if peerID == "" {
 		return false
 	}
 	p.protectMu.Lock()
 	anchoredAt := p.protection.probeAnchoredAt
+	target := p.protection.probeTargetSeq
 	p.protectMu.Unlock()
 	if anchoredAt.IsZero() {
 		// The anchor of the probe was not taken yet: the peer holds no
 		// baseline.
 		return false
 	}
-	fmt.Printf("DBG probe: peer=%s anchored=%v connected=%v\n", peerID, !anchoredAt.IsZero(), slices.Contains(p.proto.ConnectedPeers(), peerID))
 	if !slices.Contains(p.proto.ConnectedPeers(), peerID) {
 		// The peer went away: its acknowledgement says nothing about the
 		// relay.
@@ -640,23 +688,13 @@ func (p *Peer) probeSucceeded(peerID string) bool {
 		if !ack.UpdatedAt.After(anchoredAt) {
 			// The acknowledgement comes from before the anchor: the peer
 			// holds no baseline.
-			fmt.Printf("DBG probe: the ack is older than the anchor (%v < %v)\n", ack.UpdatedAt, anchoredAt)
 			return false
 		}
 		applied = ack.Seq
 	}
-	if applied == 0 {
-		fmt.Printf("DBG probe: applied=0 peer=%s\n", peerID)
-		return false
-	}
-	// The peer caught up with the stream: it applied everything the source
-	// captured.
-	durable, err := p.sp.Durable()
-	if err != nil {
-		return false
-	}
-	if applied < durable.Seq {
-		fmt.Printf("DBG probe: applied=%d durable=%d\n", applied, durable.Seq)
+	if applied <= target {
+		// The peer installed the baseline and it did not apply an increment
+		// of the new generation yet: the relay to the peers is not proven.
 		return false
 	}
 	// The log of the primary database is out of the danger: the probe may
@@ -686,6 +724,7 @@ func (p *Peer) claimProbe(peerID string) bool {
 	p.protection.probePeer = peerID
 	p.protection.probeUntil = time.Now().Add(protectionProbeTimeout)
 	p.protection.probeAnchoredAt = time.Time{}
+	p.protection.probeTargetSeq = 0
 	// The probe is on the line: the admission closes again.
 	p.protection.probeGranted = false
 	return true
@@ -719,6 +758,10 @@ func (p *Peer) isProbePeer(peerID string) bool {
 // The peer that probes the stream acknowledges the stream of the new
 // generation after it installed the baseline: the acknowledgement that comes
 // after the anchor is the proof that the relay works again.
+//
+// The target of the probe is the sequence number the stream had when the
+// anchor was taken: the peer has to apply the increments that follow the
+// baseline and the target does not move while it catches up.
 func (p *Peer) noteProbeAnchor(peerID string) {
 	p.protectMu.Lock()
 	defer p.protectMu.Unlock()
@@ -726,6 +769,18 @@ func (p *Peer) noteProbeAnchor(peerID string) {
 		return
 	}
 	p.protection.probeAnchoredAt = time.Now()
+	p.protection.probeTargetSeq = p.durableSeqOf()
+}
+
+// durableSeqOf returns the sequence number of the last transaction that is
+// durable in the spool.
+func (p *Peer) durableSeqOf() uint64 {
+	ack, err := p.sp.Durable()
+	if err != nil {
+		p.setError(err)
+		return 0
+	}
+	return ack.Seq
 }
 
 // protectionState reports whether the runtime protects the primary database
