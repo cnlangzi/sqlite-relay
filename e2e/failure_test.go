@@ -301,7 +301,7 @@ func TestTheSourceStandsStillWhenTheSpoolIsFull(t *testing.T) {
 	}
 	r.fillTheSpool()
 
-	if !waitFor(catchUpTimeout, func() bool { return r.sourceStats().SpoolFull }) {
+	if !waitFor(catchUpTimeout, func() bool { return r.sourceStats().SpoolFull || r.sourceStats().Protected }) {
 		t.Fatalf("the spool is not full: %+v", r.sourceStats().Spool)
 	}
 	// The frames of the log that the spool does not hold stay in the log.

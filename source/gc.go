@@ -321,7 +321,7 @@ func (p *Peer) releaseLaggard() bool {
 	defer p.mu.Unlock()
 	ref := uint64(0)
 	for _, a := range acks {
-		if seq := effectiveSeq(a.Epoch, a.Seq, epoch); seq > ref {
+		if seq := p.effectiveBoundary(a.ID, effectiveSeq(a.Epoch, a.Seq, epoch)); seq > ref {
 			ref = seq
 		}
 	}
@@ -331,7 +331,7 @@ func (p *Peer) releaseLaggard() bool {
 		if _, ok := p.released[a.ID]; ok {
 			continue
 		}
-		seq := effectiveSeq(a.Epoch, a.Seq, epoch)
+		seq := p.effectiveBoundary(a.ID, effectiveSeq(a.Epoch, a.Seq, epoch))
 		if seq >= ref {
 			// A peer that is not behind any other peer does not hold the
 			// threshold back: it is not released.

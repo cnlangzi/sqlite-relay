@@ -37,6 +37,8 @@ type peerState struct {
 	seq uint64
 	// at is the time the peer made progress the last time.
 	at time.Time
+	// transferred counts the bytes of a snapshot that are on the wire.
+	transferred uint64
 	// isolated reports that the runtime isolated the peer.
 	isolated bool
 	// cooldownUntil is the time the peer may connect again.
@@ -68,7 +70,7 @@ func (p *Peer) isolateStuckPeers(ctx context.Context) {
 		if p.isReleased(a.ID) {
 			continue
 		}
-		if effectiveSeq(a.Epoch, a.Seq, epoch) != threshold {
+		if p.effectiveBoundary(a.ID, effectiveSeq(a.Epoch, a.Seq, epoch)) != threshold {
 			// The peer does not hold the threshold back: it is not the one
 			// that stops the collection.
 			continue
@@ -101,14 +103,10 @@ func (p *Peer) spoolUnderPressure() bool {
 // the isolation.
 //
 // The progress of a peer is the sequence number it applied: a heartbeat or a
-// repeated acknowledgement is not progress.
-//
-// A peer that transfers a snapshot is not stuck: the download takes time and
-// the peer holds the baseline when it is done.
+// repeated acknowledgement is not progress. The bytes of a snapshot that are
+// on the wire are progress as well: a download that moves is a peer that
+// works.
 func (p *Peer) peerStuck(peerID string) bool {
-	if p.peerTransfersSnapshot(peerID) {
-		return false
-	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	st, ok := p.states[peerID]
@@ -120,17 +118,29 @@ func (p *Peer) peerStuck(peerID string) bool {
 	return time.Since(st.at) > isolateWindow
 }
 
-// peerTransfersSnapshot reports whether a peer transfers a snapshot.
+// effectiveBoundary returns the sequence number the peer holds the collection
+// back at.
 //
-// The peer that downloads a baseline holds the threshold of the collection
-// back until it installed it. It is not stuck: it is working.
-func (p *Peer) peerTransfersSnapshot(peerID string) bool {
+// A peer that downloads a baseline holds the collection back at the baseline
+// of its download: the segments below it are of no use to the peer, the
+// baseline holds them. The collection and the isolation judge the peers by
+// the same boundary.
+func (p *Peer) effectiveBoundary(id string, seq uint64) uint64 {
+	epoch := p.sp.Epoch()
 	for _, sess := range p.proto.SnapshotSessions() {
-		if sess.PeerID == peerID && sess.Transferring {
-			return true
+		if sess.PeerID != id || sess.Mode == protocol.ModeFull {
+			continue
+		}
+		if sess.Epoch != epoch {
+			// The stream moved on: the baseline belongs to a stream that is
+			// gone.
+			continue
+		}
+		if sess.BaselineSeq > seq {
+			return sess.BaselineSeq
 		}
 	}
-	return false
+	return seq
 }
 
 // isolatePeer takes a peer out of the stream.
@@ -168,7 +178,12 @@ func (p *Peer) isolatePeer(ctx context.Context, peerID string) {
 
 	// The session of the peer ends: a write that blocks does not hold the
 	// isolation up.
-	p.proto.ClosePeer(peerID, "the peer did not apply the stream")
+	//
+	// The session that is closed is the one that was observed: a peer that
+	// comes back in the meantime takes the place of the session it had.
+	if id, ok := p.proto.SessionID(peerID); ok {
+		p.proto.CloseSession(id, "the peer did not apply the stream")
+	}
 }
 
 // isolateCooldown returns the time a peer has to wait before it may connect
@@ -223,6 +238,19 @@ func (p *Peer) noteProgress() {
 			continue
 		}
 		st.seq = seq
+	}
+	// The bytes of a snapshot that are on the wire are progress: a download
+	// that stands still is a peer that does not make progress.
+	for _, sess := range p.proto.SnapshotSessions() {
+		if sess.Mode == protocol.ModeFull {
+			continue
+		}
+		st := p.state(sess.PeerID)
+		if st.transferred >= sess.Transferred {
+			continue
+		}
+		st.transferred = sess.Transferred
+		st.at = now
 	}
 }
 

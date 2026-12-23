@@ -204,15 +204,30 @@ func TestTheCloseDoesNotMarkAStreamThatIsFull(t *testing.T) {
 	cfg := streamConfig(t, dir)
 	// The spool holds a few transactions only.
 	cfg.Spool.MaxBytes = 64 << 10
-	d, _ := smallSpoolDriver(t, dir)
+	// The periodic work of the driver writes the frames of the log back: the
+	// frames of the generation that is alive stay below the budget of the
+	// driver and the runtime does not protect the primary database.
+	d, _ := spoolDriverWithWork(t, dir, 32<<10)
 	cfg.Driver = d
 
 	p := startPeer(t, cfg)
 	createTable(t, d)
+	// The business writes until the spool is full: the runtime stops the
+	// capture and the stream does not cover the primary database.
+	//
+	// The business stops there: the log of the primary database does not
+	// grow past the budget of the driver and the runtime does not protect
+	// the primary database.
+	full := false
 	for i := range 50 {
 		insert(t, d, string(rune('a'+i)))
+		if p.Stats().SpoolFull {
+			full = true
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-	if !waitFor(t, func() bool { return p.Stats().SpoolFull }) {
+	if !full {
 		t.Fatal("the runtime did not report that the spool is full")
 	}
 	if err := p.Close(); err != nil {

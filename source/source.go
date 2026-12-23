@@ -302,6 +302,10 @@ type Peer struct {
 	released map[string]releasedPeer
 	// states holds the state of every peer the runtime watches.
 	states map[string]*peerState
+	// wake tells the watchdog that the spool is full. The check of the
+	// pressure of the primary database does not wait for the next tick when
+	// the spool refuses a transaction.
+	wake chan struct{}
 	// lastDurable is the durable sequence number of the spool of the last
 	// check of the watchdog.
 	lastDurable uint64
@@ -398,6 +402,7 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 		ackSeq:   map[string]uint64{},
 		released: map[string]releasedPeer{},
 		states:   map[string]*peerState{},
+		wake:     make(chan struct{}, 1),
 	}
 	// The runtime refuses the peers while it is paused and while it protects
 	// the primary database: the reason of the refusal is part of the answer

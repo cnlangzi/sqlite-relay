@@ -208,9 +208,12 @@ func (p *Peer) afterAnchor(peerID string) error {
 		return errPeersPaused
 	}
 	protected, probing := p.protectionState()
-	if protected && !probing {
+	if protected && (!probing || !p.isProbePeer(peerID)) {
 		// The anchor opened the capture: the runtime closes it again. The
 		// peers ask for a new anchor when the protection is lifted.
+		//
+		// The probe is on the line with one peer: the anchor of another peer
+		// does not open the capture of the epoch that is stopped.
 		p.drv.StopCapture()
 		return errProtected
 	}

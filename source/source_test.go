@@ -354,7 +354,7 @@ func TestCaptureStandsStillWhenTheSpoolIsFull(t *testing.T) {
 	// primary database is below it: the runtime does not protect the primary
 	// database while the spool is full and the capture stands still.
 	cfg.Spool.MaxBytes = 1 << 20
-	d, _ := spoolDriverWithWork(t, dir)
+	d, _ := spoolDriverWithWork(t, dir, 512<<10)
 	cfg.Driver = d
 
 	p := startPeer(t, cfg)

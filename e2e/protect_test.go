@@ -33,13 +33,27 @@ func TestTheSourceProtectsThePrimaryDatabaseWhenTheBackupIsGone(t *testing.T) {
 
 	// The business keeps writing: the frames of the log that the spool does
 	// not hold grow past the budget of the driver.
+	//
+	// The peak of the log and the time the protection took are recorded: the
+	// protection follows within a few scan intervals.
+	var peak int64
+	started := time.Now()
 	for range 20 {
 		r.insert(10)
+		if live := r.sourceStats().Driver.WALLiveBytes; live > peak {
+			peak = live
+		}
 	}
 	if !waitFor(catchUpTimeout, func() bool { return r.sourceStats().Protected }) {
 		t.Fatalf("the source does not protect the primary database: %+v", r.sourceStats())
 	}
+	delay := time.Since(started)
 	src := r.sourceStats()
+	if peak <= src.Driver.WALMaxBytes {
+		t.Errorf("the log of the primary database peaked at %d bytes, want more than the %d bytes of the budget",
+			peak, src.Driver.WALMaxBytes)
+	}
+	t.Logf("the log peaked at %d bytes, the protection took %v", peak, delay)
 	if src.Capturing {
 		t.Error("the source captures while it protects the primary database")
 	}

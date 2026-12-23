@@ -123,10 +123,10 @@ func smallSpoolDriver(t *testing.T, dir string) (*driver.Driver, string) {
 // capture acknowledged back into the database file: the frames that are in
 // the spool do not hold the log. The reclaim gives up quickly: the frames
 // that the capture did not take are not written back.
-func spoolDriverWithWork(t *testing.T, dir string) (*driver.Driver, string) {
+func spoolDriverWithWork(t *testing.T, dir string, walMax int64) (*driver.Driver, string) {
 	t.Helper()
 	return newTestDriverWith(t, dir,
-		driver.WithWALMaxBytes(512<<10),
+		driver.WithWALMaxBytes(walMax),
 		driver.WithReclaimTimeout(50*time.Millisecond),
 	)
 }

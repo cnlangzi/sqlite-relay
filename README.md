@@ -511,6 +511,8 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `source.Peer.Stats()` | `Pending` | the work the spool holds: the segments that are not published yet, the bytes of the closed segments, the bytes of the segment that is open, the age of the oldest one and whether the spool should sync |
 | `source.Peer.Stats()` | `SpoolFull` | the spool reached its limit and the capture stands still |
 | `source.Peer.Stats().Driver` (`driver.Stats`) | `WALUnackedBytes` | the bytes the log holds that the consumer did not acknowledge |
+| `source.Peer.Stats().Driver` (`driver.Stats`) | `WALLiveBytes` | the bytes the frames of the generation of the log that is alive hold |
+| `source.Peer.Stats().Driver` (`driver.Stats`) | `DiskFreeBytes` | the bytes that are left on the volume of the primary database |
 | `source.Peer.Stats()` | `Capturing` | the runtime captures the increments of the primary database |
 | `source.Peer.Stats()` | `Paused` | the relay to the peers is paused by the operator |
 | `source.Peer.Stats()` | `Protected` | the runtime protects the primary database: the admission is closed and the capture is closed |
@@ -610,14 +612,25 @@ back: the frames are of no use to anybody.
 
 The runtime protects the primary database when the log is at its budget and
 the capture stands still: the durable sequence number of the spool did not
-move while the log grew. The protection closes the admission: the peers that
-connect are refused and no baseline is produced for them. The sessions that
-run are ended, the capture is closed and the stream of the segments is gone:
-the epoch is raised and the peers take a new baseline when they come back. The
-log is not written back: the driver has no consumer and it gives the space of
-the log back on its own, the business does not stand still for the
-protection. The runtime lifts the protection on its own when the log is out
-of the danger: one peer probes the stream and takes a new baseline.
+move while the log grew. The check runs on its own: the spool tells the
+runtime at once that it refuses a transaction. The protection closes the
+admission: the peers that connect are refused and no baseline is produced for
+them. The sessions that run are ended, the capture is closed and the stream
+of the segments is gone: the epoch is raised and the peers take a new baseline
+when they come back. The log is not written back: the driver has no consumer
+and it gives the space of the log back on its own, the business does not stand
+still for the protection. The protection does not depend on the cleanup
+succeeding: the capture is closed even when the spool cannot empty itself.
+The runtime lifts the protection on its own when the log is out of the
+danger: one peer probes the stream and takes a new baseline. The pause of the
+operator holds: the runtime never lifts it.
+
+The volume of the primary database matters: the log may grow to its budget
+while the capture stands still. The runtime protects the primary database at
+once when the volume of the primary database does not hold that space any
+more. The volume of the spool and the volume of the snapshots are judged on
+their own: the space of the volume of the spool says nothing about the space
+of the volume of the primary database.
 
 A peer that does not apply the stream holds the threshold of the collection
 back: the segments it did not apply may not be collected and the spool grows.

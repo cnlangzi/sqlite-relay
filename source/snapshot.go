@@ -57,8 +57,17 @@ func (s *snapshotProvider) Snapshot(ctx context.Context) (protocol.SnapshotMeta,
 		}
 		return meta, r, nil
 	}
+	// The peer claims the probe: one peer holds it and it proves that the
+	// relay works again.
+	peerID := protocol.SnapshotPeer(ctx)
+	if !s.p.claimProbe(peerID) {
+		return protocol.SnapshotMeta{}, nil, errProbeTaken
+	}
 	meta, r, err := s.p.prod.Snapshot(ctx)
 	if err != nil {
+		// The snapshot did not come out: the probe is given back and the next
+		// peer may take the baseline.
+		s.p.releaseProbe(peerID)
 		s.p.setError(err)
 		return meta, r, err
 	}

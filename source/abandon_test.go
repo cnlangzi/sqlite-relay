@@ -182,17 +182,25 @@ func TestTheRuntimeProtectsThePrimaryDatabaseWhenTheFileOfTheLogIsBig(t *testing
 	// back and the spool fills up.
 	stop()
 
+	// The epoch of the stream before the protection: the protection raises it.
+	epoch := src.Stats().Spool.Epoch
+
 	// The business writes until the spool is full: the file of the log is the
 	// high water mark of the log and it is bigger than the limit of the
 	// spool.
+	full := false
 	for range 500 {
 		insert(t, d, "row")
 		if src.Stats().SpoolFull {
+			// The spool is full: the runtime reports it. The protection may
+			// follow right away and the runtime reports the spool as empty
+			// again: the report is kept.
+			full = true
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if !src.Stats().SpoolFull {
+	if !full {
 		t.Fatalf("the spool is not full: %+v", src.Stats().Spool)
 	}
 	st := src.Stats()
@@ -204,7 +212,6 @@ func TestTheRuntimeProtectsThePrimaryDatabaseWhenTheFileOfTheLogIsBig(t *testing
 	// The business keeps writing: the frames of the generation that is alive
 	// grow past the budget of the driver and the runtime protects the primary
 	// database.
-	epoch := src.Stats().Spool.Epoch
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		insert(t, d, "row")
@@ -405,13 +412,11 @@ func TestTheRuntimeProtectsThePrimaryDatabaseWhenTheLogCannotBeWrittenBack(t *te
 		if _, err := db.Exec("INSERT INTO t(v) VALUES('row')"); err != nil {
 			t.Fatalf("insert: %v", err)
 		}
-		st := src.Stats()
-		if st.SpoolFull && st.Driver.WALLiveBytes > abandonWALMaxBytes {
+		// The spool fills up, the capture stands still and the log of the
+		// primary database grows past its limit.
+		if src.Stats().Protected {
 			break
 		}
-	}
-	if !src.Stats().SpoolFull {
-		t.Fatal("the runtime did not report that the spool is full")
 	}
 
 	// The runtime protects the primary database: the protection does not

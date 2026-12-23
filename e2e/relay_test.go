@@ -371,12 +371,8 @@ func TestTheStatusReportsTheStateOfTheRelay(t *testing.T) {
 		// the segments of the spool when no peer ever connected.
 		r.startBackup()
 		r.createSchema()
-		r.fillTheSpool()
+		st := r.fillTheSpool()
 
-		if !waitFor(catchUpTimeout, func() bool { return r.sourceStats().SpoolFull }) {
-			t.Fatalf("the spool is not full: %+v", r.sourceStats().Spool)
-		}
-		st := r.sourceStats()
 		if st.LastError == "" {
 			t.Error("the source does not report the failure of the capture")
 		}

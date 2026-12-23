@@ -351,8 +351,10 @@ func (p *Peer) appendTo(ctx context.Context, txs []spool.Tx) ([]spool.Tx, error)
 		if err != nil {
 			if errors.Is(err, spool.ErrTxTooLarge) {
 				p.setTxTooLarge(spool.TxSize(tx))
-				return nil, err
 			}
+			// The transactions that did not fit wait for the room: they are
+			// not lost. A transaction that does not fit into the spool at all
+			// leaves a hole in the stream: the runtime gives the stream up.
 			return txs[i:], err
 		}
 	}
@@ -398,6 +400,11 @@ func (p *Peer) setPending(txs []spool.Tx, err error) {
 	defer p.mu.Unlock()
 	p.pending = txs
 	p.spoolFull = errors.Is(err, spool.ErrSpoolFull)
+	if p.spoolFull {
+		// The spool is full: the watchdog checks the pressure of the primary
+		// database at once. It does not wait for the next tick.
+		p.wakeWatchdog()
+	}
 	if err != nil {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			p.lastErr = err
