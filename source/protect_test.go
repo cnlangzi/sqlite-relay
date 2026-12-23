@@ -680,6 +680,8 @@ func TestTheTransactionsThatDidNotFitAreWrittenOnce(t *testing.T) {
 func TestTheRuntimeProtectsThePrimaryDatabaseWhileASlowPeerDownloads(t *testing.T) {
 	dir := t.TempDir()
 	cfg := abandonConfig(t, dir)
+	// The limit of the spool is bigger than the limit of the log: the spool
+	// fills up before the log of the primary database grows past its budget.
 	cfg.Spool.MaxBytes = 1 << 20
 	d, _ := newTestDriverWith(t, dir,
 		driver.WithWALMaxBytes(512<<10),
@@ -715,17 +717,28 @@ func TestTheRuntimeProtectsThePrimaryDatabaseWhileASlowPeerDownloads(t *testing.
 	defer db.Close()
 	epoch := src.Stats().Spool.Epoch
 	var peak int64
+	var slowest time.Duration
+	started := time.Now()
 	deadline := time.Now().Add(30 * time.Second)
-	for time.Now().Before(deadline) {
+	for i := 0; time.Now().Before(deadline); i++ {
+		write := time.Now()
 		if _, err := db.Exec("INSERT INTO t(v) VALUES('row')"); err != nil {
 			// The business must not fail because of the relay.
 			t.Fatalf("the business write failed: %v", err)
 		}
-		if live := src.Stats().Driver.WALLiveBytes; live > peak {
-			peak = live
+		if took := time.Since(write); took > slowest {
+			slowest = took
 		}
-		if src.Stats().Protected {
-			break
+		// The statistics of the runtime are read now and then: the read of
+		// the state of the spool waits for the collection of the segments and
+		// it slows the business down.
+		if i%10 == 0 {
+			if live := src.Stats().Driver.WALLiveBytes; live > peak {
+				peak = live
+			}
+			if src.Stats().Protected {
+				break
+			}
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -743,6 +756,8 @@ func TestTheRuntimeProtectsThePrimaryDatabaseWhileASlowPeerDownloads(t *testing.
 		t.Errorf("the log of the primary database peaked at %d bytes, want more than the %d bytes of the budget",
 			peak, 512<<10)
 	}
+	t.Logf("the log peaked at %d bytes, the protection took %v, the slowest write took %v",
+		peak, time.Since(started), slowest)
 
 	// The driver gives the space of the log back: the frames of the log are
 	// written back into the database file and the next write reuses them.
