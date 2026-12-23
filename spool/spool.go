@@ -87,6 +87,13 @@ var (
 	// ErrDatabaseMismatch reports that the directory belongs to another
 	// database.
 	ErrDatabaseMismatch = errors.New("spool: the directory belongs to another database")
+	// ErrWrongEpoch reports that the stream of the segments moved on.
+	//
+	// The acknowledgement of a peer and the threshold of the collection
+	// belong to the generation of the stream that was alive when they were
+	// read. The generation that is alive now is another one: they say
+	// nothing about it.
+	ErrWrongEpoch = errors.New("spool: the stream of the segments moved on")
 	// errClosed reports that the spool was closed.
 	errClosed = errors.New("spool: the spool is closed")
 )
@@ -327,6 +334,24 @@ type Spool struct {
 	// test replaces it to count the calls.
 	syncFile func(path string, f *os.File) error
 	syncDir  func(path string) error
+}
+
+// SetSync replaces the functions the spool syncs its files and its
+// directories with.
+//
+// The packages above the spool use it to hold the lock of the spool: the
+// emergency path of the runtime may not wait for it.
+func (s *Spool) SetSync(file func(path string, f *os.File) error, dir func(path string) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if file == nil {
+		file = defaultSyncFile
+	}
+	if dir == nil {
+		dir = defaultSyncDir
+	}
+	s.syncFile = file
+	s.syncDir = dir
 }
 
 // openSegment is the segment that is written.
@@ -785,6 +810,40 @@ func (s *Spool) Segments() ([]SegmentRef, error) {
 	return out, nil
 }
 
+// OldestSeq returns the lowest sequence number the spool can still provide.
+//
+// The segments of the spool hold the transactions that are durable. The lowest
+// sequence number of the first one is the lowest number the spool can provide.
+//
+// A segment that waits for the barrier holds transactions that are not
+// published yet: they are not gone and the lowest number of the spool is the
+// one of that segment.
+//
+// A spool that holds nothing at all was collected: the transactions it held
+// are gone. The lowest number it can provide is the number of the next
+// transaction: a peer whose baseline is below it has a gap that the spool
+// cannot close.
+//
+// The state is read under the lock of the spool: the segments and the number
+// of the next transaction belong to the same moment.
+func (s *Spool) OldestSeq() (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.broken {
+		return 0, s.brokenError()
+	}
+	if len(s.segs) > 0 {
+		return s.segs[0].SeqStart, nil
+	}
+	if len(s.pending) > 0 {
+		return s.pending[0].seqStart, nil
+	}
+	if s.open != nil {
+		return s.open.seqStart, nil
+	}
+	return s.nextSeq, nil
+}
+
 // Pending returns the work the spool holds.
 func (s *Spool) Pending() (Pending, error) {
 	s.mu.Lock()
@@ -838,9 +897,15 @@ func (s *Spool) due() bool {
 // segments that the acknowledgement covers may be removed by a garbage
 // collection.
 //
+// The epoch is the generation of the stream the peer applied: an
+// acknowledgement of another generation says nothing about the segments of
+// the generation that is alive and it is not written. The check and the write
+// happen under the lock of the spool: a stream that moves on between them
+// does not get the acknowledgement of the old stream.
+//
 // The name of the peer is the name of the file of its acknowledgement: it
 // may not hold a path separator.
-func (s *Spool) SetPeerAck(ctx context.Context, peerID string, seq uint64) error {
+func (s *Spool) SetPeerAck(ctx context.Context, peerID string, epoch uint64, seq uint64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -854,6 +919,11 @@ func (s *Spool) SetPeerAck(ctx context.Context, peerID string, seq uint64) error
 	}
 	if s.closed {
 		return errClosed
+	}
+	if epoch != s.epoch {
+		// The stream moved on: the acknowledgement belongs to a stream that is
+		// gone.
+		return fmt.Errorf("%w: the epoch is %d, want %d", ErrWrongEpoch, s.epoch, epoch)
 	}
 	return s.writeAckState(peerID, seq)
 }
@@ -888,7 +958,11 @@ func (s *Spool) PeerAcks() ([]PeerAck, error) {
 //
 // The threshold is the sequence number every peer acknowledged. The caller
 // decides which peers hold it back.
-func (s *Spool) GC(ctx context.Context, threshold uint64) (GCResult, error) {
+//
+// The epoch is the generation of the stream the threshold belongs to. The
+// check and the removal happen under the lock of the spool: a stream that
+// moves on between them keeps its segments.
+func (s *Spool) GC(ctx context.Context, epoch uint64, threshold uint64) (GCResult, error) {
 	if err := ctx.Err(); err != nil {
 		return GCResult{}, err
 	}
@@ -899,6 +973,10 @@ func (s *Spool) GC(ctx context.Context, threshold uint64) (GCResult, error) {
 	}
 	if s.closed {
 		return GCResult{}, errClosed
+	}
+	if epoch != s.epoch {
+		// The stream moved on: the threshold belongs to a stream that is gone.
+		return GCResult{}, fmt.Errorf("%w: the epoch is %d, want %d", ErrWrongEpoch, s.epoch, epoch)
 	}
 
 	now := time.Now()
@@ -984,7 +1062,12 @@ func (s *Spool) Collect(ctx context.Context) (GCResult, error) {
 // The segments and the temporary files are removed, the epoch is raised, the
 // sequence numbers start over and the acknowledgements are cleared. The stream
 // that was reset is gone, the peers need a new snapshot.
-func (s *Spool) Reset(ctx context.Context) error {
+//
+// The epoch of the stream is raised to the target: the caller fixes the target
+// of a reset, so that a reset that is retried after a failure does not raise
+// the epoch a second time. The stages of the reset are done again when it is
+// retried.
+func (s *Spool) Reset(ctx context.Context, target uint64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1006,7 +1089,9 @@ func (s *Spool) Reset(ctx context.Context) error {
 	s.barrierPending = false
 	s.broken = false
 	s.reason = ""
-	s.epoch++
+	if target > s.epoch {
+		s.epoch = target
+	}
 	s.nextSeq = 1
 	s.durable = Ack{}
 	s.bytesSinceBarrier = 0

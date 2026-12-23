@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/cnlangzi/sqlite-relay/internal/conn"
+	"github.com/cnlangzi/sqlite-relay/internal/diskfree"
 	"github.com/cnlangzi/sqlite-relay/internal/wal"
 )
 
@@ -287,6 +288,10 @@ type Driver struct {
 	dbPath   string
 	walPath  string
 	pageSize int
+	// diskFree and diskTotal are the bytes that are left on the volume of the
+	// primary database and the size of that volume.
+	diskFree  uint64
+	diskTotal uint64
 
 	events chan Notification
 
@@ -829,6 +834,9 @@ func (d *Driver) Stats() Stats {
 		AckPosition:          d.ack,
 		BackfillFrames:       d.walBackfillFrames,
 		WALFrames:            log,
+		PageSize:             d.pageSize,
+		DiskFreeBytes:        d.diskFree,
+		DiskTotalBytes:       d.diskTotal,
 		CommitFrames:         d.commitFrames,
 		WALMaxBytes:          d.cfg.WALMaxBytes,
 		WALLiveBytes:         live,
@@ -959,6 +967,12 @@ func (d *Driver) readPageSize() error {
 		return fmt.Errorf("driver: the database reports a page size of %d", size)
 	}
 	d.pageSize = size
+	// The space that is left on the volume of the primary database: the
+	// runtime protects the primary database when the volume fills up.
+	if free, total, err := diskfree.Space(d.dbPath); err == nil {
+		d.diskFree = free
+		d.diskTotal = total
+	}
 	return nil
 }
 

@@ -14,6 +14,12 @@ import (
 // status of the peer that the source is paused and not broken.
 var errPeersPaused = errors.New("source: the peers are paused by the operator")
 
+// errPeerIsolated reports that the runtime refuses a peer that it isolated.
+//
+// The peer does not apply the stream: it waits for its cooldown before it may
+// come back.
+var errPeerIsolated = errors.New("source: the peer is isolated and waits for its cooldown")
+
 // errNotReady reports that the runtime does not serve a peer.
 //
 // The reason of the refusal of the hook of the caller stays on this side: the
@@ -116,14 +122,15 @@ func (p *Peer) setPaused(paused bool) {
 	p.paused = paused
 }
 
-// refuseWhenPaused wraps the hook of the caller.
+// refuseWhenClosed wraps the hook of the caller.
 //
-// The peers that connect while the runtime is paused are refused: the reason
-// of the refusal is part of the answer of the handshake.
-func (p *Peer) refuseWhenPaused(hook func(context.Context, string, protocol.Mode) error) func(context.Context, string, protocol.Mode) error {
+// The peers that connect while the runtime is paused or while it protects the
+// primary database are refused: the reason of the refusal is part of the
+// answer of the handshake.
+func (p *Peer) refuseWhenClosed(hook func(context.Context, string, protocol.Mode) error) func(context.Context, string, protocol.Mode) error {
 	return func(ctx context.Context, peerID string, mode protocol.Mode) error {
-		if p.isPaused() {
-			return errPeersPaused
+		if err := p.admitPeer(peerID, mode); err != nil {
+			return err
 		}
 		if hook == nil {
 			return nil
@@ -139,13 +146,59 @@ func (p *Peer) refuseWhenPaused(hook func(context.Context, string, protocol.Mode
 	}
 }
 
+// admitPeer reports whether a peer may connect.
+//
+// The runtime refuses the peers while it is paused and while it protects the
+// primary database. The protection grants one peer the chance to probe the
+// stream: the peer takes a new baseline and the protection is lifted when it
+// caught up.
+//
+// A peer that was isolated waits for its cooldown: it may not come back right
+// away.
+func (p *Peer) admitPeer(peerID string, mode protocol.Mode) error {
+	if p.isPaused() {
+		return errPeersPaused
+	}
+	if p.inCooldown(peerID) {
+		// The peer waits for its cooldown: it may not come back right away.
+		return errPeerIsolated
+	}
+	if p.isProtected() {
+		if mode == protocol.ModeFull {
+			// A peer of the full mode takes a copy of the primary database: it
+			// proves nothing about the relay to the peers.
+			return errProtected
+		}
+		if !p.probeAllowed() {
+			return errProtected
+		}
+		return nil
+	}
+	return nil
+}
+
+// probeAllowed reports whether a peer may connect to probe the stream.
+//
+// The probe is not given up here: a peer that comes with an epoch that is
+// gone is told to take a new baseline and it takes no baseline now. The peer
+// that takes the baseline is the one that probes the stream.
+func (p *Peer) probeAllowed() bool {
+	p.protectMu.Lock()
+	defer p.protectMu.Unlock()
+	return p.protection.probeGranted
+}
+
 // afterAnchor settles the capture after the anchor of the chain.
 //
 // The anchor opens the capture of the driver: the runtime may not capture
-// while it is paused. The check, the closing of the capture and the clearing
-// of the flag happen under the lock of the pause. The lock of the pause comes
+// while it is paused and it may not capture while it protects the primary
+// database. The check, the closing of the capture and the clearing of the
+// flag happen under the lock of the pause. The lock of the pause comes
 // before the lock of the runtime.
-func (p *Peer) afterAnchor() error {
+//
+// The peer that took the baseline is the one that probes the stream: the
+// runtime remembers it.
+func (p *Peer) afterAnchor(peerID string) error {
 	p.pauseMu.Lock()
 	defer p.pauseMu.Unlock()
 	if p.paused {
@@ -154,6 +207,18 @@ func (p *Peer) afterAnchor() error {
 		p.drv.StopCapture()
 		return errPeersPaused
 	}
+	protected, probing := p.protectionState()
+	if protected && (!probing || !p.isProbePeer(peerID)) {
+		// The anchor opened the capture: the runtime closes it again. The
+		// peers ask for a new anchor when the protection is lifted.
+		//
+		// The probe is on the line with one peer: the anchor of another peer
+		// does not open the capture of the epoch that is stopped.
+		p.drv.StopCapture()
+		return errProtected
+	}
+	// The anchor of the probe proves that the relay works again.
+	p.noteProbeAnchor(peerID)
 	// The anchor is the baseline of the chain: the peers do not need a new
 	// one.
 	p.clearSnapshotRequired()

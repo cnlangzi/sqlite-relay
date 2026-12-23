@@ -93,6 +93,25 @@ func SnapshotMode(ctx context.Context) Mode {
 	return mode
 }
 
+// snapshotPeerKey is the key of the peer in the context.
+type snapshotPeerKey struct{}
+
+// WithSnapshotPeer puts the name of the peer into the context.
+//
+// The provider of the snapshots needs the name: the peer that takes a
+// baseline is the one that proves that the relay works again.
+func WithSnapshotPeer(ctx context.Context, peerID string) context.Context {
+	return context.WithValue(ctx, snapshotPeerKey{}, peerID)
+}
+
+// SnapshotPeer returns the name of the peer the context belongs to.
+//
+// A context without a name is the context of a peer that is not known.
+func SnapshotPeer(ctx context.Context) string {
+	peerID, _ := ctx.Value(snapshotPeerKey{}).(string)
+	return peerID
+}
+
 // MaxSegmentsPerBatch is the number of segments one batch may hold.
 const MaxSegmentsPerBatch = 64
 
@@ -218,7 +237,9 @@ type SegmentSource interface {
 	// Epoch returns the generation of the stream of the segments.
 	Epoch() uint64
 	// OldestSeq returns the lowest sequence number the source can still
-	// provide. It is zero when the source holds no segment.
+	// provide. A source that holds no segment provides the sequence number
+	// that follows the last transaction it holds: the increments below it
+	// are gone.
 	OldestSeq() uint64
 	// SegmentsAfter returns the published segments that hold a transaction
 	// after seq, ordered by the sequence number of their first

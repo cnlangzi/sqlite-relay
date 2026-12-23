@@ -115,6 +115,15 @@ func (p *Peer) round(ctx context.Context) error {
 	if !p.drv.Capturing() {
 		return nil
 	}
+	// The frames of the log that wait for the capture are the frames it did
+	// not acknowledge. The round samples them at its start: the watchdog
+	// reads the number and it does not wait for the lock of the spool.
+	//
+	// The sample belongs to the round and not to the tick of the watchdog:
+	// the capture takes the frames of the log away and the number of the
+	// frames that wait for it is the same in every round of a capture that
+	// keeps up.
+	p.setBacklog(p.drv.Stats().WALUnackedBytes)
 	// The transactions that did not fit into the spool are written first:
 	// they are older than the ones a new scan brings.
 	if err := p.writePending(ctx); err != nil {
@@ -171,6 +180,40 @@ func (p *Peer) round(ctx context.Context) error {
 		return nil
 	}
 	return p.drv.CaptureAck(ctx, toDriverPos(ack.Pos))
+}
+
+// setBacklog remembers the number of bytes the log holds that the capture did
+// not acknowledge.
+//
+// The watchdog reads it: the watchdog does not wait for the lock of the spool
+// when it judges the pressure of the primary database.
+func (p *Peer) setBacklog(bytes int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.backlog = bytes
+}
+
+// backlogBytes returns the number of bytes the log holds that the capture
+// did not acknowledge.
+//
+// The number is the one of the last round of the capture: the watchdog does
+// not wait for the lock of the spool, which the collection of the segments
+// may hold for a long time.
+func (p *Peer) backlogBytes() int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.backlog
+}
+
+// captureSuspended reports that the capture stands still on purpose.
+//
+// The snapshot of a peer and the operator hold the capture: the frames of the
+// log that wait for the capture grow while it stands still and the runtime
+// does not protect the primary database then.
+func (p *Peer) captureSuspended() bool {
+	p.gateMu.Lock()
+	defer p.gateMu.Unlock()
+	return p.suspends > 0
 }
 
 // transactionsOf turns the changes of the driver into the transactions of
@@ -351,8 +394,10 @@ func (p *Peer) appendTo(ctx context.Context, txs []spool.Tx) ([]spool.Tx, error)
 		if err != nil {
 			if errors.Is(err, spool.ErrTxTooLarge) {
 				p.setTxTooLarge(spool.TxSize(tx))
-				return nil, err
 			}
+			// The transactions that did not fit wait for the room: they are
+			// not lost. A transaction that does not fit into the spool at all
+			// leaves a hole in the stream: the runtime gives the stream up.
 			return txs[i:], err
 		}
 	}
@@ -360,7 +405,13 @@ func (p *Peer) appendTo(ctx context.Context, txs []spool.Tx) ([]spool.Tx, error)
 }
 
 // writePending writes the transactions that did not fit into the spool.
+//
+// The lock of the pending keeps the transactions written once: the capture,
+// the collection and the watchdog of the primary database write them.
 func (p *Peer) writePending(ctx context.Context) error {
+	p.pendingMu.Lock()
+	defer p.pendingMu.Unlock()
+
 	p.mu.Lock()
 	pending := p.pending
 	p.mu.Unlock()
@@ -392,6 +443,11 @@ func (p *Peer) setPending(txs []spool.Tx, err error) {
 	defer p.mu.Unlock()
 	p.pending = txs
 	p.spoolFull = errors.Is(err, spool.ErrSpoolFull)
+	if p.spoolFull {
+		// The spool is full: the watchdog checks the pressure of the primary
+		// database at once. It does not wait for the next tick.
+		p.wakeWatchdog()
+	}
 	if err != nil {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			p.lastErr = err
@@ -452,9 +508,10 @@ func (p *Peer) breakStreamLocked(ctx context.Context, cause error) error {
 // over. The acknowledgements of the peers belong to the stream that is gone
 // and the state of the runtime that belongs to it is cleared.
 func (p *Peer) resetStream(ctx context.Context) error {
-	if err := p.sp.Reset(ctx); err != nil {
+	if err := p.sp.Reset(ctx, p.resetTarget()); err != nil {
 		return err
 	}
+	p.clearResetTarget()
 	// The marker describes a stream that is gone.
 	if err := removeMarker(p.markerPath()); err != nil {
 		return err
@@ -472,6 +529,39 @@ func (p *Peer) resetStream(ctx context.Context) error {
 	p.continuityChecked = false
 	p.mu.Unlock()
 	return nil
+}
+
+// resetTarget returns the epoch the stream of the segments is raised to.
+//
+// The target is fixed when the stream is given up: a retry of the reset does
+// not raise the epoch a second time.
+func (p *Peer) resetTarget() uint64 {
+	p.mu.Lock()
+	target := p.resetEpoch
+	p.mu.Unlock()
+	if target != 0 {
+		return target
+	}
+	// The stream is given up for the first time: the epoch above the one that
+	// is alive is the target of the reset.
+	target = p.sp.Epoch() + 1
+	p.mu.Lock()
+	if p.resetEpoch == 0 {
+		p.resetEpoch = target
+	} else {
+		target = p.resetEpoch
+	}
+	p.mu.Unlock()
+	return target
+}
+
+// clearResetTarget forgets the epoch of the stream that was given up. The
+// stream that is given up next is raised to the epoch above the one that is
+// alive.
+func (p *Peer) clearResetTarget() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.resetEpoch = 0
 }
 
 // abandonStream gives up the stream of the segments.
@@ -556,58 +646,42 @@ func (p *Peer) moveCapture(ctx context.Context) (bool, error) {
 	return !p.hasPending(), nil
 }
 
-// abandonIfTooLarge gives the stream of the segments up when the write-ahead
-// log holds more bytes than the spool may hold and the capture stood still.
+// giveUpTheStreamThatDoesNotFit gives the stream of the segments up when a
+// transaction does not fit into the spool.
 //
-// The capture stands still when the spool is full: the frames of the log stay
-// in the log and the log grows.
+// A transaction that does not fit into the spool never fits into it: the
+// stream would have a hole and the peers would never get the frames of the
+// transaction. The runtime writes the log back and the peers get a new
+// baseline.
 //
-// The measure is the bytes of the log that are not in the spool yet: the
-// frames the consumer did not acknowledge. The size of the file of the log is
-// not the measure: it is the high water mark of the log and it does not
-// shrink when the frames are written back.
-//
-// The budget is the limit of the spool: the log may not hold more bytes than
-// the spool may hold.
-//
-// A spool that holds nothing that is durable has no stream of the segments to
-// give up: the epoch is not raised for an empty stream while the capture
-// moves. A capture that stands still is another case: the transactions that
-// do not fit into the spool wait for it and the frames of the log that the
-// spool does not take are of no use to anybody. The runtime writes the log
-// back and the space of the log is free again.
-func (p *Peer) abandonIfTooLarge(ctx context.Context) error {
-	st := p.drv.Stats()
-	if st.WALUnackedBytes <= p.spoolMax {
-		return nil
-	}
-	ack, err := p.sp.Durable()
-	if err != nil {
-		return err
-	}
-	if ack.Seq == 0 && !p.hasPending() {
-		// The spool holds nothing that is durable and the capture moves: there
-		// is no stream of the segments to give up.
+// The pressure of the write-ahead log is not a reason to give the stream up:
+// the watchdog of the primary database protects it without writing the log
+// back and without stopping the business.
+func (p *Peer) giveUpTheStreamThatDoesNotFit(ctx context.Context) error {
+	if !p.hasPending() {
 		return nil
 	}
 
 	p.abandonMu.Lock()
 	defer p.abandonMu.Unlock()
 
-	// The collection of the round before may have freed the space the
-	// transactions that did not fit into the spool need. The capture moves
-	// then and the log gives the space back by itself.
-	moved, err := p.moveCapture(ctx)
+	// The capture stands still: no increment enters the spool while the
+	// stream is given up.
+	resume, err := p.Suspend(ctx)
 	if err != nil {
-		// The spool does not take the transactions: the stream cannot
-		// continue. The transaction that does not fit and the failure of the
-		// spool leave the stream with a hole.
+		return err
+	}
+	defer resume()
+
+	if err := p.writePending(ctx); err != nil {
+		if !errors.Is(err, spool.ErrTxTooLarge) {
+			// The spool refused the transactions for a while: they are
+			// written again later.
+			return err
+		}
+		// The transaction does not fit into the spool and it never will: the
+		// stream is given up.
 		return p.giveUpStream(ctx, err)
 	}
-	if moved {
-		return nil
-	}
-	st = p.drv.Stats()
-	cause := fmt.Errorf("the write-ahead log holds %d bytes that are not in the spool yet, the limit is %d bytes", st.WALUnackedBytes, p.spoolMax)
-	return p.giveUpStream(ctx, cause)
+	return nil
 }

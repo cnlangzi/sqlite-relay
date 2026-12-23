@@ -453,6 +453,10 @@ before.
 The pause does not survive a restart of the application: the runtime comes up
 without a baseline and the peers take one.
 
+The pause of the operator and the protection of the primary database are two
+things apart. Both close the admission, and the runtime lifts the protection
+on its own. It never lifts the pause.
+
 ## On-disk layout
 
 The spool of the primary side, below `spool.Config.Root`:
@@ -499,11 +503,24 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `source.Peer.Stats().Peers` (`source.PeerStat`) | `UnackedSegments` | the published segments the peer did not apply |
 | `source.Peer.Stats().Peers` (`source.PeerStat`) | `UnackedBytes` | the bytes of those segments |
 | `source.Peer.Stats().Peers` (`source.PeerStat`) | `UnackedAge` | the age of the oldest of those segments |
+| `source.Peer.Stats().Peers` (`source.PeerStat`) | `Isolated` | the runtime isolated the peer: it does not hold the threshold of the collection back |
+| `source.Peer.Stats().Peers` (`source.PeerStat`) | `CooldownUntil` | when the peer may connect again |
+| `source.Peer.Stats().Peers` (`source.PeerStat`) | `CooldownStreak` | the number of times the peer was isolated in a row |
+| `source.Peer.Stats().Peers` (`source.PeerStat`) | `LastProgressSeq` | the sequence number the peer applied the last time it made progress |
+| `source.Peer.Stats().Peers` (`source.PeerStat`) | `LastProgressAt` | when the peer made progress the last time |
 | `source.Peer.Stats()` | `Pending` | the work the spool holds: the segments that are not published yet, the bytes of the closed segments, the bytes of the segment that is open, the age of the oldest one and whether the spool should sync |
 | `source.Peer.Stats()` | `SpoolFull` | the spool reached its limit and the capture stands still |
 | `source.Peer.Stats().Driver` (`driver.Stats`) | `WALUnackedBytes` | the bytes the log holds that the consumer did not acknowledge |
+| `source.Peer.Stats().Driver` (`driver.Stats`) | `WALLiveBytes` | the bytes the frames of the generation of the log that is alive hold |
+| `source.Peer.Stats().Driver` (`driver.Stats`) | `DiskFreeBytes` | the bytes that are left on the volume of the primary database |
 | `source.Peer.Stats()` | `Capturing` | the runtime captures the increments of the primary database |
 | `source.Peer.Stats()` | `Paused` | the relay to the peers is paused by the operator |
+| `source.Peer.Stats()` | `Protected` | the runtime protects the primary database: the admission is closed and the capture is closed |
+| `source.Peer.Stats()` | `ProtectionReason` | why the protection holds |
+| `source.Peer.Stats()` | `ProtectionSince` | when the protection began |
+| `source.Peer.Stats()` | `ProtectionCount` | the number of protections the runtime entered |
+| `source.Peer.Stats()` | `NextProbeAt` | when the next probe of the recovery may run |
+| `source.Peer.Stats()` | `RecoveredAt` | when the last protection was lifted |
 | `source.Peer.Stats()` | `SnapshotRequired` | the stream is broken and the peers need a new baseline |
 | `source.Peer.Stats()` | `SnapshotReason` | why the stream is broken |
 | `source.Peer.Stats()` | `Abandons` | the streams the runtime gave up |
@@ -584,25 +601,54 @@ driver in the meantime, so the frames of the write-ahead log stay in the log.
 
 The write-ahead log of the primary database has a limit of its own:
 `driver.WithWALMaxBytes` and `store.WithWALMaxBytes` set it, 512 megabytes by
-default. The driver reclaims the log over the limit while a consumer holds
+default. The limit of the spool has to be the bigger one: the spool and the
+log live on different disks and the runtime refuses a configuration whose
+limits contradict each other. The driver reclaims the log over the limit while a consumer holds
 the frames of the log: it waits for the acknowledgement of the consumer and
 writes the frames back when the consumer has taken them. A consumer that does
 not catch up keeps the log big: the frames stay in the log, the log grows and
 the runtime reports it. A driver that nobody consumes writes the whole log
 back: the frames are of no use to anybody.
 
-The runtime gives the stream of the segments up when the log holds more bytes
-that are not in the spool yet than the spool may hold. The log of the primary
-database does not wait for a peer that is gone: the runtime writes the log
-back into the primary database, raises the epoch and the peers take a new
-baseline. The limit of the spool is the budget of that decision: the spool and
-the log live on different disks and the runtime refuses a configuration whose
-limits contradict each other. A spool that holds nothing that is durable and a
-capture that moves has no stream to give up. A transaction that is bigger than
-the whole spool gives the stream up as well: it never fits into the spool. The
-peers need a new baseline then, they take a snapshot of the primary database
-when they come back. `source.Peer.Stats().Abandons` counts the streams that
-were given up.
+The runtime protects the primary database when the log is at its budget and
+the capture stands still: the frames of the log that the capture did not take
+away fill the budget of the log and they do not shrink. A capture that frees a
+little space in every round does not keep up with a business that writes
+faster: the sequence number of the spool moves and the log grows all the same.
+A reader of the primary database that holds the log open does not hold the
+capture back: the capture takes the frames of the log away. The check runs on
+its own: the spool tells the runtime at once that it refuses a transaction.
+The protection closes the admission: the peers that connect are refused and no
+baseline is produced for them. The sessions that run are ended, the capture is
+closed and the stream of the segments is gone: the epoch is raised and the peers
+take a new baseline when they come back. The log is not written back: the
+driver has no consumer and it gives the space of the log back on its own, the
+business does not stand still for the protection. The protection does not
+depend on the cleanup succeeding: the capture is closed even when the spool
+cannot empty itself. The runtime lifts the protection on its own when the log
+is out of the danger: one peer probes the stream and takes a new baseline. The
+pause of the operator holds: the runtime never lifts it.
+
+The volume of the primary database matters: the log may grow to its budget
+while the capture stands still. The runtime protects the primary database at
+once when the volume of the primary database does not hold that space any
+more. The volume of the spool and the volume of the snapshots are judged on
+their own: the space of the volume of the spool says nothing about the space
+of the volume of the primary database.
+
+A peer that does not apply the stream holds the threshold of the collection
+back: the segments it did not apply may not be collected and the spool grows.
+The runtime isolates such a peer: it takes the peer out of the threshold, it
+collects the segments and it ends the session of the peer. The peer waits for
+its cooldown before it may connect again: 30 seconds, a minute, 5 minutes and
+30 minutes at the most, the time grows with the number of failures in a row.
+The epoch of the stream does not change when a single peer is isolated.
+
+A transaction that is bigger than the whole spool gives the stream up: it
+never fits into the spool. The runtime writes the log back into the primary
+database, raises the epoch and the peers take a new baseline when they come
+back. `source.Peer.Stats().Abandons` counts the streams that were given up
+that way.
 
 SQLite has no slow query log. The store writes one when
 `store.WithSlowLog` is set: the threshold is the time a statement has to

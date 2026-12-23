@@ -2,6 +2,7 @@ package source
 
 import (
 	"context"
+	"errors"
 	"math"
 	"time"
 
@@ -28,16 +29,18 @@ func (p *Peer) gcLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 		}
-		if err := p.collect(ctx); err != nil {
+		p.collectMu.Lock()
+		err := p.collect(ctx)
+		p.collectMu.Unlock()
+		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
 			p.setError(err)
-			continue
 		}
-		// The stream of the segments is given up when the log of the primary
-		// database grew past its limit and the capture stands still.
-		if err := p.abandonIfTooLarge(ctx); err != nil {
+		// The stream of the segments is given up when a transaction does not
+		// fit into the spool: it never will.
+		if err := p.giveUpTheStreamThatDoesNotFit(ctx); err != nil {
 			if ctx.Err() != nil {
 				return
 			}
@@ -59,6 +62,9 @@ func (p *Peer) gcLoop(ctx context.Context) {
 // does not hold the threshold back when the spool holds more bytes than it
 // should. The peer finds the gap when it comes back and it takes a new
 // snapshot.
+//
+// The caller holds the lock of the collection: the loop of the collection and
+// the watchdog of the primary database collect at the same time.
 func (p *Peer) collect(ctx context.Context) error {
 	if err := p.storeAcks(ctx); err != nil {
 		return err
@@ -72,12 +78,23 @@ func (p *Peer) collect(ctx context.Context) error {
 	}
 	p.rejoinCaughtUp()
 	for {
-		threshold := p.gcThreshold(acks)
+		epoch := p.sp.Epoch()
+		threshold := p.gcThreshold(epoch, acks)
 		p.mu.Lock()
 		p.threshold = threshold
 		p.mu.Unlock()
-		if _, err := p.sp.GC(ctx, threshold); err != nil {
-			return err
+		if _, err := p.sp.GC(ctx, epoch, threshold); err != nil {
+			if !errors.Is(err, spool.ErrWrongEpoch) {
+				return err
+			}
+			// The stream moved on: the threshold belongs to a stream that is
+			// gone. The collection runs again with the acknowledgements of the
+			// stream that is alive.
+			acks, err = p.sp.PeerAcks()
+			if err != nil {
+				return err
+			}
+			continue
 		}
 		if !p.sp.Stats().Warn {
 			return nil
@@ -96,7 +113,10 @@ func (p *Peer) collect(ctx context.Context) error {
 				p.mu.Lock()
 				p.threshold = end
 				p.mu.Unlock()
-				if _, err := p.sp.GC(ctx, end); err != nil {
+				if _, err := p.sp.GC(ctx, epoch, end); err != nil {
+					if errors.Is(err, spool.ErrWrongEpoch) {
+						continue
+					}
 					return err
 				}
 			}
@@ -182,7 +202,12 @@ func (p *Peer) storeAcks(ctx context.Context) error {
 		if ok && written == ack.Seq {
 			continue
 		}
-		if err := p.sp.SetPeerAck(ctx, ack.ID, ack.Seq); err != nil {
+		if err := p.sp.SetPeerAck(ctx, ack.ID, epoch, ack.Seq); err != nil {
+			if errors.Is(err, spool.ErrWrongEpoch) {
+				// The stream moved on: the acknowledgements of the peers
+				// belong to a stream that is gone.
+				return nil
+			}
 			return err
 		}
 		p.mu.Lock()
@@ -198,18 +223,38 @@ func (p *Peer) storeAcks(ctx context.Context) error {
 // A peer whose acknowledgement belongs to another generation of the stream
 // counts as zero: it has to acknowledge the stream of the source again.
 //
+// A peer that downloads a baseline holds the threshold back at the baseline
+// of its download: the segments below it are of no use to the peer, the
+// baseline holds them.
+//
 // The threshold never names a sequence number that no peer acknowledged: the
 // segments at the end of the stream are needed by the peers that are on the
 // line. Every peer that is released is an exception: the stream belongs to
 // nobody then and the end of the stream may be collected.
-func (p *Peer) gcThreshold(acks []spool.PeerAck) uint64 {
-	epoch := p.sp.Epoch()
+func (p *Peer) gcThreshold(epoch uint64, acks []spool.PeerAck) uint64 {
+	inflight := p.snapshotBaselines(epoch)
 	min := uint64(math.MaxUint64)
+	seen := map[string]bool{}
 	for _, a := range acks {
+		seen[a.ID] = true
 		if p.isReleased(a.ID) {
 			continue
 		}
-		if seq := effectiveSeq(a.Epoch, a.Seq, epoch); seq < min {
+		seq := effectiveSeq(a.Epoch, a.Seq, epoch)
+		if b, ok := inflight[a.ID]; ok && b > seq {
+			seq = b
+		}
+		if seq < min {
+			min = seq
+		}
+	}
+	// A peer that downloads a baseline and that the spool does not know yet
+	// holds the threshold back as well.
+	for id, seq := range inflight {
+		if seen[id] || p.isReleased(id) {
+			continue
+		}
+		if seq < min {
 			min = seq
 		}
 	}
@@ -229,6 +274,32 @@ func (p *Peer) gcThreshold(acks []spool.PeerAck) uint64 {
 		return end
 	}
 	return min
+}
+
+// snapshotBaselines returns the baseline of the sessions that transfer a
+// snapshot.
+//
+// The baseline of a session is the boundary of the snapshot it transfers: the
+// segments below it are of no use to the peer, the snapshot holds them. The
+// baseline belongs to the session: it is not the acknowledgement of the peer
+// and it is not written to the disk.
+func (p *Peer) snapshotBaselines(epoch uint64) map[string]uint64 {
+	out := map[string]uint64{}
+	for _, sess := range p.proto.SnapshotSessions() {
+		if sess.Mode == protocol.ModeFull {
+			// A peer of the full mode takes a copy of the primary database: it
+			// consumes no segment of the stream and its copy holds the
+			// threshold back for nothing.
+			continue
+		}
+		if sess.Epoch != epoch {
+			// The stream moved on: the baseline belongs to a stream that is
+			// gone.
+			continue
+		}
+		out[sess.PeerID] = sess.BaselineSeq
+	}
+	return out
 }
 
 // durableSeq returns the sequence number of the last transaction that is
@@ -269,7 +340,7 @@ func (p *Peer) releaseLaggard() bool {
 	defer p.mu.Unlock()
 	ref := uint64(0)
 	for _, a := range acks {
-		if seq := effectiveSeq(a.Epoch, a.Seq, epoch); seq > ref {
+		if seq := p.effectiveBoundary(a.ID, effectiveSeq(a.Epoch, a.Seq, epoch)); seq > ref {
 			ref = seq
 		}
 	}
@@ -279,7 +350,7 @@ func (p *Peer) releaseLaggard() bool {
 		if _, ok := p.released[a.ID]; ok {
 			continue
 		}
-		seq := effectiveSeq(a.Epoch, a.Seq, epoch)
+		seq := p.effectiveBoundary(a.ID, effectiveSeq(a.Epoch, a.Seq, epoch))
 		if seq >= ref {
 			// A peer that is not behind any other peer does not hold the
 			// threshold back: it is not released.
@@ -307,14 +378,20 @@ const stuckThreshold = 5 * time.Second
 // The peer has been on the line for a while and it did not acknowledge
 // anything: it is gone or it is stuck. The stream of the segments is of no use
 // to it and the space of the spool is free again.
+//
+// A peer that downloads a baseline holds the collection back at the baseline
+// of its download: the segments below it are of no use to the peer and the
+// baseline holds them. Such a peer does not hold the collection back for
+// nothing and the stream is of no use to it neither.
 func (p *Peer) singlePeerStuck() bool {
 	acks, err := p.sp.PeerAcks()
 	if err != nil || len(acks) != 1 {
 		return false
 	}
 	a := acks[0]
-	if a.Seq != 0 {
-		// The peer applies the stream.
+	epoch := p.sp.Epoch()
+	if p.effectiveBoundary(a.ID, effectiveSeq(a.Epoch, a.Seq, epoch)) != 0 {
+		// The peer applies the stream or it downloads a baseline.
 		return false
 	}
 	return time.Since(a.UpdatedAt) > stuckThreshold

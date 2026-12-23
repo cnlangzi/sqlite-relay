@@ -350,9 +350,11 @@ func TestCaptureContinuesAfterASegmentIsFull(t *testing.T) {
 func TestCaptureStandsStillWhenTheSpoolIsFull(t *testing.T) {
 	dir := t.TempDir()
 	cfg := streamConfig(t, dir)
-	// The spool holds a few transactions only.
-	cfg.Spool.MaxBytes = 64 << 10
-	d, _ := smallSpoolDriver(t, dir)
+	// The spool holds a few transactions only. The limit of the log of the
+	// primary database is below it: the runtime does not protect the primary
+	// database while the spool is full and the capture stands still.
+	cfg.Spool.MaxBytes = 1 << 20
+	d, _ := spoolDriverWithWork(t, dir, 512<<10)
 	cfg.Driver = d
 
 	p := startPeer(t, cfg)
@@ -360,11 +362,16 @@ func TestCaptureStandsStillWhenTheSpoolIsFull(t *testing.T) {
 	// The business writes until the spool is full: the log of the primary
 	// database may not grow past the limit of the driver, or the stream is
 	// given up with the frames that the capture did not acknowledge.
-	for i := range 50 {
+	//
+	// The business writes slowly: the driver writes the frames that the
+	// capture acknowledged back into the database file and the frames of the
+	// generation that is alive stay below the limit of the driver.
+	for i := range 300 {
 		insert(t, d, string(rune('a'+i)))
 		if p.Stats().SpoolFull {
 			break
 		}
+		time.Sleep(5 * time.Millisecond)
 	}
 
 	if !waitFor(t, func() bool { return p.Stats().SpoolFull }) {
@@ -391,10 +398,10 @@ func TestCaptureStandsStillWhenTheSpoolIsFull(t *testing.T) {
 	// released and the capture continues.
 	ctx := context.Background()
 	seq := p.Stats().Spool.DurableSeq
-	if err := p.sp.SetPeerAck(ctx, "peer-1", seq); err != nil {
+	if err := p.sp.SetPeerAck(ctx, "peer-1", p.sp.Epoch(), seq); err != nil {
 		t.Fatalf("set the peer ack: %v", err)
 	}
-	if _, err := p.sp.GC(ctx, seq); err != nil {
+	if _, err := p.sp.GC(ctx, p.sp.Epoch(), seq); err != nil {
 		t.Fatalf("collect the segments: %v", err)
 	}
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq > st.CapturedSeq }) {

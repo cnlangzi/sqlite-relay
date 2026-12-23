@@ -42,10 +42,17 @@ type peerSink struct {
 	meta protocol.SnapshotMeta
 	// data holds the bytes of the baseline the sink took.
 	data bytes.Buffer
+	// delay is the time the sink takes for every transaction of the stream.
+	// A sink with a delay holds the threshold of the collection back: it
+	// applies the transactions one at a time.
+	delay time.Duration
 }
 
 // Apply applies a transaction of the stream.
 func (s *peerSink) Apply(ctx context.Context, tx segment.Tx) error {
+	if s.delay > 0 {
+		time.Sleep(s.delay)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if tx.Seq > s.limit {
@@ -94,6 +101,13 @@ func (s *peerSink) CommitSnapshot(ctx context.Context) error {
 	s.applied = s.meta.BaselineSeq
 	s.epoch = s.meta.Epoch
 	return nil
+}
+
+// appliedSeq returns the sequence number the sink applied.
+func (s *peerSink) appliedSeq() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.applied
 }
 
 // baseline returns the bytes of the baseline the sink took.

@@ -77,14 +77,14 @@ func abandon(t *testing.T, src *Peer, d *driver.Driver) {
 	t.Fatalf("the runtime did not give the stream up: %+v", src.Stats())
 }
 
-// TestTheRuntimeGivesTheStreamUpWhenTheLogGrowsPastItsLimit checks that the
-// runtime gives the stream of the segments up when the log of the primary
-// database grows past its limit while the capture stands still.
+// TestTheRuntimeProtectsThePrimaryDatabaseWhenTheLogGrowsPastItsLimit
+// checks that the runtime protects the primary database when the log of the
+// primary database grows past its limit while the capture stands still.
 //
-// The log does not wait for a peer that is gone: the runtime writes it back
-// into the primary database and starts a new stream. The peers need a new
-// baseline.
-func TestTheRuntimeGivesTheStreamUpWhenTheLogGrowsPastItsLimit(t *testing.T) {
+// The log does not wait for a peer that is gone: the runtime stops the relay
+// and the driver gives the space of the log back on its own. The peers need a
+// new baseline.
+func TestTheRuntimeProtectsThePrimaryDatabaseWhenTheLogGrowsPastItsLimit(t *testing.T) {
 	dir := t.TempDir()
 	cfg := abandonConfig(t, dir)
 	d, _ := abandonDriver(t, dir)
@@ -116,13 +116,16 @@ func TestTheRuntimeGivesTheStreamUpWhenTheLogGrowsPastItsLimit(t *testing.T) {
 	before := src.Stats()
 
 	abandon(t, src, d)
-	if !waitFor(t, func() bool { return src.Stats().Abandons > 0 }) {
-		t.Fatalf("the runtime did not give the stream up: %+v", src.Stats())
+	if !waitFor(t, func() bool { return src.Stats().Protected }) {
+		t.Fatalf("the runtime did not protect the primary database: %+v", src.Stats())
 	}
 
 	st := src.Stats()
-	if st.Abandons != 1 {
-		t.Errorf("the runtime gave %d streams up, want 1", st.Abandons)
+	if st.ProtectionCount != 1 {
+		t.Errorf("the runtime protected the primary database %d times, want 1", st.ProtectionCount)
+	}
+	if st.Abandons != 0 {
+		t.Errorf("the runtime gave %d streams up, want none", st.Abandons)
 	}
 	if st.Spool.Epoch == before.Spool.Epoch {
 		t.Errorf("the epoch of the spool is %d, want more than %d", st.Spool.Epoch, before.Spool.Epoch)
@@ -131,52 +134,39 @@ func TestTheRuntimeGivesTheStreamUpWhenTheLogGrowsPastItsLimit(t *testing.T) {
 		t.Error("the runtime does not report that the peers need a new baseline")
 	}
 	var size, limit int64
-	if _, err := fmt.Sscanf(st.SnapshotReason, "the write-ahead log holds %d bytes that are not in the spool yet, the limit is %d bytes", &size, &limit); err != nil {
-		t.Fatalf("the reason does not name the size of the log and the limit: %q", st.SnapshotReason)
+	if _, err := fmt.Sscanf(st.ProtectionReason,
+		"the write-ahead log holds %d bytes, the limit is %d bytes and the capture stands still",
+		&size, &limit); err != nil {
+		t.Fatalf("the reason does not name the size of the log and the limit: %q", st.ProtectionReason)
 	}
-	if limit != cfg.Spool.MaxBytes {
-		t.Errorf("the reason names the limit %d, want %d", limit, cfg.Spool.MaxBytes)
+	if limit != abandonWALMaxBytes {
+		t.Errorf("the reason names the limit %d, want %d", limit, abandonWALMaxBytes)
 	}
-	if size <= cfg.Spool.MaxBytes {
-		t.Errorf("the reason names the size %d, want more than %d", size, cfg.Spool.MaxBytes)
+	if size < abandonWALMaxBytes {
+		t.Errorf("the reason names the size %d, want at least %d", size, abandonWALMaxBytes)
 	}
-	// The log was written back into the primary database: it does not hold
-	// the frames any more.
-	if st.Driver.WALBytes*2 >= size {
-		t.Errorf("the log holds %d bytes after the rotation, want less than half of %d",
-			st.Driver.WALBytes, size)
-	}
-	if !st.Driver.Reclaim.Truncated {
-		t.Errorf("the driver did not shrink the log: %+v", st.Driver.Reclaim)
+	// The log was not written back: the business does not stand still for the
+	// protection and the driver gives the space of the log back on its own.
+	if st.Driver.Reclaim.Truncated {
+		t.Errorf("the driver wrote the log back: %+v", st.Driver.Reclaim)
 	}
 
 	// The stream has no baseline: the capture is closed.
-	if src.Stats().Capturing {
+	if st.Capturing {
 		t.Error("the runtime captures without a baseline")
-	}
-
-	// The peer takes a new baseline: the new stream holds the increments that
-	// follow the rotation.
-	startBaselinePeer(t, cfg, "peer-2", &peerSink{epoch: src.Stats().Spool.Epoch, limit: math.MaxUint64}, addr)
-	insert(t, d, "later")
-	if !waitFor(t, func() bool {
-		st := src.Stats()
-		return st.CapturedSeq > 0 && st.Spool.Segments > 0
-	}) {
-		t.Errorf("the runtime captured %d transactions into %d segments after the rotation, want a new stream",
-			src.Stats().CapturedSeq, src.Stats().Spool.Segments)
 	}
 }
 
-// TestTheRuntimeKeepsTheStreamWhenTheFileOfTheLogIsBig checks that the
-// runtime does not give the stream up when the file of the write-ahead log is
-// bigger than the limit of the spool.
+// TestTheRuntimeProtectsThePrimaryDatabaseWhenTheFileOfTheLogIsBig checks
+// that the runtime protects the primary database when the file of the
+// write-ahead log is bigger than the budget of the driver.
 //
 // The file of the log keeps the frames of the generations that are gone: it
 // is the high water mark of the log and it does not shrink when the frames
-// are written back. The runtime compares the bytes that are not in the spool
-// yet with the limit of the spool and not the size of the file.
-func TestTheRuntimeKeepsTheStreamWhenTheFileOfTheLogIsBig(t *testing.T) {
+// are written back. The runtime measures the frames of the generation that is
+// alive: the log holds more than the budget of the driver and the capture
+// stands still.
+func TestTheRuntimeProtectsThePrimaryDatabaseWhenTheFileOfTheLogIsBig(t *testing.T) {
 	dir := t.TempDir()
 	cfg := abandonConfig(t, dir)
 	d, _ := abandonDriver(t, dir)
@@ -188,21 +178,29 @@ func TestTheRuntimeKeepsTheStreamWhenTheFileOfTheLogIsBig(t *testing.T) {
 	if !waitFor(t, func() bool { return src.Stats().Capturing }) {
 		t.Fatal("the peer did not start the capture")
 	}
-	// The peer goes away: its acknowledgement holds the segments of the
-	// spool back and the spool fills up.
+	// The peer goes away: its acknowledgement holds the segments of the spool
+	// back and the spool fills up.
 	stop()
+
+	// The epoch of the stream before the protection: the protection raises it.
+	epoch := src.Stats().Spool.Epoch
 
 	// The business writes until the spool is full: the file of the log is the
 	// high water mark of the log and it is bigger than the limit of the
 	// spool.
+	full := false
 	for range 500 {
 		insert(t, d, "row")
 		if src.Stats().SpoolFull {
+			// The spool is full: the runtime reports it. The protection may
+			// follow right away and the runtime reports the spool as empty
+			// again: the report is kept.
+			full = true
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if !src.Stats().SpoolFull {
+	if !full {
 		t.Fatalf("the spool is not full: %+v", src.Stats().Spool)
 	}
 	st := src.Stats()
@@ -210,35 +208,25 @@ func TestTheRuntimeKeepsTheStreamWhenTheFileOfTheLogIsBig(t *testing.T) {
 		t.Fatalf("the file of the log holds %d bytes, want more than the %d bytes of the limit",
 			st.Driver.WALBytes, cfg.Spool.MaxBytes)
 	}
-	// The stream is not given up: the log holds less than the limit of the
-	// spool outside of the spool.
-	if st.Driver.WALUnackedBytes > cfg.Spool.MaxBytes {
-		t.Fatalf("the log holds %d bytes that are not in the spool yet, want at most %d",
-			st.Driver.WALUnackedBytes, cfg.Spool.MaxBytes)
-	}
-	if st.Abandons != 0 {
-		t.Errorf("the runtime gave %d streams up, want none", st.Abandons)
-	}
-	if st.SnapshotRequired {
-		t.Error("the runtime reports that the peers need a new baseline")
-	}
 
-	// The business keeps writing: the frames that are not in the spool yet
-	// grow past the limit of the spool and the runtime gives the stream up.
+	// The business keeps writing: the frames of the generation that is alive
+	// grow past the budget of the driver and the runtime protects the primary
+	// database.
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		insert(t, d, "row")
-		if src.Stats().Abandons > 0 {
+		if src.Stats().Protected {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	waitForProtection(t, src, epoch)
 	st = src.Stats()
-	if st.Abandons != 1 {
-		t.Fatalf("the runtime gave %d streams up, want 1: %+v", st.Abandons, st.Driver)
+	if st.Abandons != 0 {
+		t.Errorf("the runtime gave %d streams up, want none", st.Abandons)
 	}
 	if !st.SnapshotRequired {
-		t.Error("the runtime does not report that the peers need a new baseline")
+		t.Errorf("the runtime does not report that the peers need a new baseline: %+v", st)
 	}
 }
 
@@ -280,10 +268,11 @@ func TestTheRuntimeDoesNotGiveTheStreamUpWithoutDurableContent(t *testing.T) {
 	}
 
 	// The stream is not given up: there is nothing in the spool to give up.
-	if err := src.abandonIfTooLarge(ctx); err != nil {
-		t.Fatalf("abandonIfTooLarge: %v", err)
-	}
+	time.Sleep(200 * time.Millisecond)
 	st := src.Stats()
+	if st.Protected {
+		t.Errorf("the runtime protects the primary database: %+v", st)
+	}
 	if st.Abandons != 0 {
 		t.Errorf("the runtime gave %d streams up, want none", st.Abandons)
 	}
@@ -293,8 +282,7 @@ func TestTheRuntimeDoesNotGiveTheStreamUpWithoutDurableContent(t *testing.T) {
 }
 
 // TestTheRuntimeGivesTheStreamUpWhenTheSpoolTakesNothing checks that the
-// runtime gives the stream up when the log holds more bytes than the spool
-// may hold and the spool takes nothing.
+// runtime gives the stream up when a transaction does not fit into the spool.
 //
 // The transactions that do not fit into the spool wait for it and the frames
 // of the log that the spool does not take are of no use to anybody. The log
@@ -339,8 +327,8 @@ func TestTheRuntimeGivesTheStreamUpWhenTheSpoolTakesNothing(t *testing.T) {
 
 	// The stream is given up: the log is written back and the space of the
 	// log is free again.
-	if err := src.abandonIfTooLarge(ctx); err != nil {
-		t.Fatalf("abandonIfTooLarge: %v", err)
+	if err := src.giveUpTheStreamThatDoesNotFit(ctx); err != nil {
+		t.Fatalf("giveUpTheStreamThatDoesNotFit: %v", err)
 	}
 	st := src.Stats()
 	if st.Abandons != 1 {
@@ -385,14 +373,14 @@ func TestTheRuntimeKeepsTheStreamWhenTheLogGrowsAndTheCaptureMoves(t *testing.T)
 	}
 }
 
-// TestTheRuntimeKeepsTheStreamWhenTheLogCannotBeWrittenBack checks that the
-// runtime does not give the stream up when the log of the primary database
-// cannot be written back.
+// TestTheRuntimeProtectsThePrimaryDatabaseWhenTheLogCannotBeWrittenBack
+// checks that the runtime protects the primary database when the log of the
+// primary database cannot be written back.
 //
-// The frames that are in the log are not in the database file: the peers
-// would get a baseline that does not hold them. The runtime tries again in
-// the next round of the collection.
-func TestTheRuntimeKeepsTheStreamWhenTheLogCannotBeWrittenBack(t *testing.T) {
+// The protection does not write the log back: the driver gives the space of
+// the log back on its own once it has no consumer. The business does not
+// stand still for the protection.
+func TestTheRuntimeProtectsThePrimaryDatabaseWhenTheLogCannotBeWrittenBack(t *testing.T) {
 	dir := t.TempDir()
 	cfg := abandonConfig(t, dir)
 	// The driver cannot hold the business: it cannot write the log back.
@@ -424,23 +412,19 @@ func TestTheRuntimeKeepsTheStreamWhenTheLogCannotBeWrittenBack(t *testing.T) {
 		if _, err := db.Exec("INSERT INTO t(v) VALUES('row')"); err != nil {
 			t.Fatalf("insert: %v", err)
 		}
-		st := src.Stats()
-		if st.SpoolFull && st.Driver.WALLiveBytes > abandonWALMaxBytes {
+		// The spool fills up, the capture stands still and the log of the
+		// primary database grows past its limit.
+		if src.Stats().Protected {
 			break
 		}
 	}
-	if !src.Stats().SpoolFull {
-		t.Fatal("the runtime did not report that the spool is full")
-	}
 
-	// The runtime tries to give the stream up and fails: the epoch is not
-	// raised.
-	if !waitFor(t, func() bool { return src.Stats().LastError != "" }) {
-		t.Fatal("the runtime did not report the failure of the abandon")
-	}
+	// The runtime protects the primary database: the protection does not
+	// depend on the log being written back into the database file.
+	waitForProtection(t, src, epoch)
 	st := src.Stats()
-	if st.Spool.Epoch != epoch {
-		t.Errorf("the epoch of the spool is %d, want %d", st.Spool.Epoch, epoch)
+	if st.Spool.Epoch == epoch {
+		t.Errorf("the epoch of the spool is %d, want more than %d", st.Spool.Epoch, epoch)
 	}
 	if st.Abandons != 0 {
 		t.Errorf("the runtime gave %d streams up, want none", st.Abandons)
@@ -502,8 +486,8 @@ func TestTheCollectionGivesTheStreamUpWhenATransactionDoesNotFit(t *testing.T) {
 	// into it now and the big one does not fit into it at all.
 	src.setPending([]spool.Tx{testTx(1, 1), testTx(2, 32)}, spool.ErrSpoolFull)
 
-	if err := src.abandonIfTooLarge(ctx); err != nil {
-		t.Fatalf("abandonIfTooLarge: %v", err)
+	if err := src.giveUpTheStreamThatDoesNotFit(ctx); err != nil {
+		t.Fatalf("giveUpTheStreamThatDoesNotFit: %v", err)
 	}
 	st := src.Stats()
 	if st.Abandons != 1 {
@@ -574,7 +558,15 @@ func TestThePeerThatComesBackAfterTheRotationNeedsANewBaseline(t *testing.T) {
 	// spool back.
 	stop()
 
-	abandon(t, src, d)
+	// The transaction does not fit into the spool: the stream is given up and
+	// the epoch is raised.
+	insertBlob(t, d, 128<<10)
+	if !waitFor(t, func() bool { return src.Stats().Abandons > 0 }) {
+		t.Fatalf("the runtime did not give the stream up: %+v", src.Stats())
+	}
+	if src.Stats().Spool.Epoch == epoch {
+		t.Fatalf("the epoch of the spool is %d, want more than %d", src.Stats().Spool.Epoch, epoch)
+	}
 
 	// The peer that comes back with the epoch of the old stream ends with the
 	// resync of the protocol: it holds a baseline that does not belong to the

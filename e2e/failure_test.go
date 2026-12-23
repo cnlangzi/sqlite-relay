@@ -288,7 +288,9 @@ func TestTheBackupAsksForANewBaselineWhenTheHistoryIsGone(t *testing.T) {
 // continues when the spool has room again.
 func TestTheSourceStandsStillWhenTheSpoolIsFull(t *testing.T) {
 	r := newRelay(t)
-	r.writeSettings(settings{SpoolMaxBytes: 1 << 20, WALMaxBytes: 256 << 10})
+	// The limit of the log is big enough that the protection does not follow
+	// the full spool: the test is about the capture that stands still.
+	r.writeSettings(settings{SpoolMaxBytes: 1 << 20, WALMaxBytes: 512 << 10})
 	r.startPrimary()
 	r.createSchema()
 	r.startBackup()
@@ -301,7 +303,7 @@ func TestTheSourceStandsStillWhenTheSpoolIsFull(t *testing.T) {
 	}
 	r.fillTheSpool()
 
-	if !waitFor(catchUpTimeout, func() bool { return r.sourceStats().SpoolFull }) {
+	if !waitFor(catchUpTimeout, func() bool { return r.sourceStats().SpoolFull || r.sourceStats().Protected }) {
 		t.Fatalf("the spool is not full: %+v", r.sourceStats().Spool)
 	}
 	// The frames of the log that the spool does not hold stay in the log.

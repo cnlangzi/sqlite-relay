@@ -122,7 +122,7 @@ func TestCrashDuringTheAckUpdateLeavesABrokenAckFile(t *testing.T) {
 	cfg := Config{Root: root, DatabaseID: "app.db", Mode: ModeFull}
 	s := newTestSpool(t, cfg)
 	fillSpool(t, s, 2)
-	if err := s.SetPeerAck(context.Background(), "peer-1", 2); err != nil {
+	if err := s.SetPeerAck(context.Background(), "peer-1", s.Epoch(), 2); err != nil {
 		t.Fatalf("SetPeerAck: %v", err)
 	}
 
@@ -138,7 +138,7 @@ func TestCrashDuringTheAckUpdateLeavesABrokenAckFile(t *testing.T) {
 	if ack != 0 {
 		t.Errorf("the acknowledgement is %d, want 0", ack)
 	}
-	res, err := s2.GC(context.Background(), ack)
+	res, err := s2.GC(context.Background(), s2.Epoch(), ack)
 	if err != nil {
 		t.Fatalf("GC: %v", err)
 	}

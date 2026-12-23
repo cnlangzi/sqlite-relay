@@ -20,7 +20,11 @@ import (
 // The chain has no anchor: the first peer that asks for one starts the
 // production and the peers that ask while it runs join it. A runtime that
 // releases the anchor of the chain while it is produced writes a second file
-// of the baseline and the primary database is copied twice.
+// of the baseline at the same time and the primary database is copied twice.
+//
+// A peer that asks for a baseline after the last reader closed the file of
+// the anchor gets a new anchor: the chain moved on and the file of the old
+// anchor is gone.
 func TestThePeersThatAskForABaselineShareTheAnchor(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
@@ -81,9 +85,12 @@ func TestThePeersThatAskForABaselineShareTheAnchor(t *testing.T) {
 		}
 	}
 
-	seen := names()
-	if len(seen) != 1 {
-		t.Errorf("the runtime wrote %d files of a baseline, want one: %v", len(seen), seen)
+	seen, most := names()
+	if most > 1 {
+		t.Errorf("the runtime wrote %d files of a baseline at the same time, want one: %v", most, seen)
+	}
+	if len(seen) == 0 {
+		t.Error("the runtime wrote no file of a baseline")
 	}
 }
 
@@ -259,11 +266,18 @@ func TestThePeerThatTakesItsBaselineWhileTheBusinessWritesDoesNotNeedASecondOne(
 // watchSnapshotNames watches the directory of the snapshots.
 //
 // The returned function stops the watcher and returns the names of the files
-// it has seen.
-func watchSnapshotNames(t *testing.T, dir string) func() []string {
+// it has seen and the largest number of files that were on the disk at the
+// same time.
+//
+// A peer that asks for a baseline after the last reader closed the file of
+// the anchor gets a new anchor: the chain moved on and the file of the old
+// anchor is gone. Two files on the disk at the same time mean that the
+// anchor was released while it was produced.
+func watchSnapshotNames(t *testing.T, dir string) func() ([]string, int) {
 	t.Helper()
 	var mu sync.Mutex
 	names := map[string]bool{}
+	most := 0
 	done := make(chan struct{})
 	go func() {
 		for {
@@ -277,17 +291,22 @@ func watchSnapshotNames(t *testing.T, dir string) func() []string {
 				continue
 			}
 			mu.Lock()
+			live := 0
 			for _, e := range entries {
 				if filepath.Ext(e.Name()) == ".db" {
 					names[e.Name()] = true
+					live++
 				}
+			}
+			if live > most {
+				most = live
 			}
 			mu.Unlock()
 			time.Sleep(time.Millisecond)
 		}
 	}()
 	var once sync.Once
-	stop := func() []string {
+	stop := func() ([]string, int) {
 		once.Do(func() { close(done) })
 		mu.Lock()
 		defer mu.Unlock()
@@ -295,7 +314,7 @@ func watchSnapshotNames(t *testing.T, dir string) func() []string {
 		for name := range names {
 			out = append(out, name)
 		}
-		return out
+		return out, most
 	}
 	t.Cleanup(func() { stop() })
 	return stop
