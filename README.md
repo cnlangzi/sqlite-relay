@@ -64,7 +64,8 @@ go get github.com/cnlangzi/sqlite-relay@latest
 ```
 
 The releases of the repository carry the program `sqlite-relay` as a prebuilt
-binary. Every release holds four archives:
+binary. A release holds the four archives below; the archives of macOS are
+absent from a release whose build of macOS failed:
 
 | Archive | Platform |
 |---|---|
