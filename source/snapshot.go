@@ -45,7 +45,8 @@ func (s *snapshotProvider) Snapshot(ctx context.Context) (protocol.SnapshotMeta,
 	//
 	// The peer that probes the stream takes a new baseline: the runtime
 	// produces the snapshot for it.
-	if s.p.isProtected() && !s.p.probeInFlight() {
+	protected, probing := s.p.protectionState()
+	if protected && !probing {
 		return protocol.SnapshotMeta{}, nil, errProtected
 	}
 	if protocol.SnapshotMode(ctx) == protocol.ModeFull {
@@ -63,7 +64,7 @@ func (s *snapshotProvider) Snapshot(ctx context.Context) (protocol.SnapshotMeta,
 	}
 	// The anchor opened the capture of the driver: the runtime may not
 	// capture while it is paused.
-	if err := s.p.afterAnchor(); err != nil {
+	if err := s.p.afterAnchor(protocol.SnapshotPeer(ctx)); err != nil {
 		_ = r.Close()
 		return protocol.SnapshotMeta{}, nil, err
 	}

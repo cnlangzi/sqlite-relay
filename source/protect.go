@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/cnlangzi/sqlite-relay/protocol"
 )
 
 // The watchdog that protects the primary database.
@@ -21,6 +23,8 @@ const (
 	protectionStallRounds = 2
 	// protectionRetryTimeout bounds the emergency reclaim.
 	protectionRetryTimeout = 5 * time.Second
+	// protectionTimeout bounds the protection of the primary database.
+	protectionTimeout = 10 * time.Second
 	// protectionCooldown is the time the runtime waits before it lets a peer
 	// probe the stream again.
 	protectionCooldown = 30 * time.Second
@@ -60,7 +64,9 @@ type protectionState struct {
 	nextProbeAt time.Time
 	// probeGranted reports that a peer may connect to probe the stream.
 	probeGranted bool
-	// probePeer is the name of the peer that probes the stream.
+	// probeAt is the time the probe was granted.
+	probeAt time.Time
+	// probePeer is the name of the peer that took the new baseline.
 	probePeer string
 	// probeUntil is the time the probe has to make progress.
 	probeUntil time.Time
@@ -112,6 +118,12 @@ func (p *Peer) checkSnapshotSessions() {
 	epoch := p.sp.Epoch()
 	oldest := p.oldestSeq()
 	for _, sess := range p.proto.SnapshotSessions() {
+		if sess.Mode == protocol.ModeFull {
+			// A peer of the full mode takes a copy of the primary database:
+			// the copy holds every increment on its own and the stream of the
+			// segments is of no use to it.
+			continue
+		}
 		switch {
 		case sess.Epoch != epoch:
 			// The stream of the segments moved on: the baseline of the
@@ -131,14 +143,7 @@ func (p *Peer) checkSnapshotSessions() {
 // gone. The lowest sequence number it can still provide is the one that
 // follows the last transaction it holds.
 func (p *Peer) oldestSeq() uint64 {
-	refs, err := p.sp.Segments()
-	if err != nil {
-		return 0
-	}
-	if len(refs) == 0 {
-		return p.spoolSeq() + 1
-	}
-	return refs[0].SeqStart
+	return p.spoolSrc.OldestSeq()
 }
 
 // guardPrimary protects the primary database when the relay cannot keep up.
@@ -162,8 +167,10 @@ func (p *Peer) guardPrimary(ctx context.Context) {
 	budget := p.drv.WALMaxBytes()
 	if budget <= 0 || st.WALLiveBytes < budget || !p.drv.Capturing() {
 		// The log is below its budget or the relay does not hold the frames
-		// of the log: the driver writes them back on its own.
-		p.noteDurable(p.spoolSeq())
+		// of the log: the driver writes them back on its own. The rounds that
+		// the log spent below its budget do not count: the protection needs
+		// two rounds at the budget.
+		p.resetDurable()
 		return
 	}
 	if !p.noteDurable(p.spoolSeq()) {
@@ -172,21 +179,34 @@ func (p *Peer) guardPrimary(ctx context.Context) {
 	}
 
 	// The log is at its budget and the capture stands still. The emergency
-	// reclaim gives the space of the spool back and writes the transactions
-	// that did not fit into it once more.
+	// reclaim writes the transactions that did not fit into the spool once
+	// more: the collection of the segments freed the room they need.
 	rctx, cancel := context.WithTimeout(ctx, protectionRetryTimeout)
-	defer cancel()
-	moved, err := p.emergencyReclaim(rctx)
+	moved, err := p.moveCapture(rctx)
+	cancel()
 	if err != nil {
-		p.setError(err)
+		p.setFailure(err)
 	}
 	if moved {
 		// The capture moves again: the space of the log is given back by
 		// itself.
 		return
 	}
-	p.protect(rctx, fmt.Sprintf("the write-ahead log holds %d bytes, the limit is %d bytes and the capture stands still",
+
+	// The protection stops the relay: it has a budget of its own.
+	pctx, cancel := context.WithTimeout(ctx, protectionTimeout)
+	defer cancel()
+	p.protect(pctx, fmt.Sprintf("the write-ahead log holds %d bytes, the limit is %d bytes and the capture stands still",
 		st.WALLiveBytes, budget))
+}
+
+// resetDurable forgets the rounds the durable sequence number stood still.
+//
+// The log is below its budget: the rounds that follow start over.
+func (p *Peer) resetDurable() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stalled = 0
 }
 
 // noteDurable remembers the durable sequence number of the spool.
@@ -219,19 +239,6 @@ func (p *Peer) spoolSeq() uint64 {
 	return ack.Seq
 }
 
-// emergencyReclaim writes the transactions that did not fit into the spool
-// once more.
-//
-// The collection of the segments freed the room the transactions need: the
-// collection runs in its own loop and the isolation of a peer that does not
-// make progress collects the segments as well.
-//
-// It reports whether the capture moves: the transactions fit into the spool
-// now and the space of the log is given back by itself.
-func (p *Peer) emergencyReclaim(ctx context.Context) (bool, error) {
-	return p.moveCapture(ctx)
-}
-
 // protect gives the primary database back to SQLite and stops the relay.
 //
 // The order of the steps is fixed:
@@ -253,6 +260,26 @@ func (p *Peer) emergencyReclaim(ctx context.Context) (bool, error) {
 // back on its own once it has no consumer.
 func (p *Peer) protect(ctx context.Context, reason string) {
 	p.beginProtection(reason)
+	p.giveUpTheStream(ctx, reason)
+}
+
+// giveUpTheStream gives the stream of the segments up.
+//
+// The lock of the abandon keeps the stream given up once: the pause of the
+// operator and the collection do not break it at the same time. The lock is
+// taken with a deadline: the watchdog may not wait for a reclaim that writes
+// the whole log back.
+//
+// The capture stands still while the stream is given up: no increment enters
+// the spool.
+//
+// It reports whether the stream of the segments is gone.
+func (p *Peer) giveUpTheStream(ctx context.Context, reason string) bool {
+	if !p.lockAbandon(ctx) {
+		p.setFailure(ctx.Err())
+		return false
+	}
+	defer p.abandonMu.Unlock()
 
 	// The sessions that run are cancelled: a write that blocks does not hold
 	// the protection up.
@@ -262,15 +289,17 @@ func (p *Peer) protect(ctx context.Context, reason string) {
 	// stream of the segments is given up.
 	resume, err := p.Suspend(ctx)
 	if err != nil {
-		p.setError(err)
-		return
+		p.setFailure(err)
+		return false
 	}
 	defer resume()
 
 	// The stream of the segments is gone: the marker is removed before the
 	// spool is reset, so that a runtime that crashes in between finds a
 	// stream that it may not continue.
-	p.resetForProtection(ctx)
+	if !p.resetForProtection(ctx) {
+		return false
+	}
 
 	// The capture is closed: the driver has no consumer and SQLite writes
 	// the frames of the log back into the database file.
@@ -281,6 +310,24 @@ func (p *Peer) protect(ctx context.Context, reason string) {
 	p.setPending(nil, nil)
 	// The files of the snapshots are gone: the peers take a new baseline.
 	p.prod.Release()
+	return true
+}
+
+// lockAbandon takes the lock of the abandon.
+//
+// The lock is taken with a deadline: the watchdog may not wait for a reclaim
+// that writes the whole log back.
+func (p *Peer) lockAbandon(ctx context.Context) bool {
+	for {
+		if p.abandonMu.TryLock() {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 }
 
 // beginProtection closes the admission and records the protection.
@@ -302,6 +349,7 @@ func (p *Peer) beginProtection(reason string) {
 	p.protection.cleanupAt = time.Time{}
 	p.protection.nextProbeAt = now.Add(protectionCooldown)
 	p.protection.probeGranted = false
+	p.protection.probeAt = time.Time{}
 	p.protection.probePeer = ""
 	p.protection.probeUntil = time.Time{}
 	p.protection.probeAnchoredAt = time.Time{}
@@ -367,12 +415,12 @@ func (p *Peer) recoverProtection(ctx context.Context) {
 	p.protectMu.Unlock()
 
 	if !st.cleaned {
-		// The stream of the segments was not given up: the reset is tried
-		// again. The protection holds until it succeeded.
+		// The stream of the segments was not given up: it is given up again.
+		// The protection holds until it succeeded.
 		if time.Now().Before(st.cleanupAt) {
 			return
 		}
-		if !p.resetForProtection(ctx) {
+		if !p.giveUpTheStream(ctx, st.reason) {
 			p.protectMu.Lock()
 			p.protection.cleanupAt = time.Now().Add(protectionCooldown)
 			p.protectMu.Unlock()
@@ -380,7 +428,7 @@ func (p *Peer) recoverProtection(ctx context.Context) {
 		return
 	}
 	if st.probePeer != "" {
-		// A peer probes the stream: it has to catch up with the stream of
+		// A peer took the new baseline: it has to catch up with the stream of
 		// the new generation.
 		if p.probeSucceeded(st.probePeer) {
 			p.liftProtection()
@@ -402,19 +450,29 @@ func (p *Peer) recoverProtection(ctx context.Context) {
 		return
 	}
 	if st.probeGranted {
-		// A peer may connect to probe the stream.
+		// A peer may connect to probe the stream. The probe is given up when
+		// no peer takes a new baseline in time.
+		if time.Now().After(st.probeAt.Add(protectionProbeTimeout)) {
+			p.protectMu.Lock()
+			p.protection.probeGranted = false
+			p.protection.nextProbeAt = time.Now().Add(protectionCooldown)
+			p.protectMu.Unlock()
+		}
 		return
 	}
 	if time.Now().Before(st.nextProbeAt) {
 		return
 	}
-	if p.drv.Stats().WALLiveBytes >= p.recoveryLevel() {
-		// The log is still at its budget: the protection holds.
+	if p.logPressure() >= p.recoveryLevel() {
+		// The log still holds the frames that are not written back: the
+		// protection holds.
 		return
 	}
 	// One peer may probe the stream.
 	p.protectMu.Lock()
 	p.protection.probeGranted = true
+	p.protection.probeAt = time.Now()
+	p.protection.probeUntil = time.Now().Add(protectionProbeTimeout)
 	p.protectMu.Unlock()
 }
 
@@ -440,14 +498,35 @@ func (p *Peer) liftProtection() {
 	p.protection.recoveredAt = time.Now()
 }
 
-// recoveryLevel returns the number of bytes the live frames of the
-// write-ahead log have to fall below before a peer may probe the stream.
+// recoveryLevel returns the number of bytes the frames that the write-ahead
+// log holds have to fall below before a peer may probe the stream.
 func (p *Peer) recoveryLevel() int64 {
 	budget := p.drv.WALMaxBytes()
 	if budget <= 0 {
 		return 0
 	}
 	return budget / protectionRecoverDivisor
+}
+
+// logPressure returns the number of bytes the write-ahead log holds that
+// SQLite has not written back into the database file.
+//
+// The frames of the generation that is alive are the high water mark of the
+// log: they stay in the file when they are written back and the file does not
+// shrink. The space the log takes is the space of the frames that are not
+// written back: SQLite reuses it when the next write starts a new generation
+// of the log.
+func (p *Peer) logPressure() int64 {
+	st := p.drv.Stats()
+	if st.BackfillFrames < 0 || st.WALFrames < 0 || st.PageSize <= 0 {
+		// SQLite could not report the state of the log: the pressure is
+		// unknown and the protection holds.
+		return p.drv.WALMaxBytes()
+	}
+	if st.WALFrames <= st.BackfillFrames {
+		return 0
+	}
+	return int64(st.WALFrames-st.BackfillFrames) * int64(st.PageSize)
 }
 
 // probeSucceeded reports whether the peer that probes the stream caught up.
@@ -479,26 +558,29 @@ func (p *Peer) probeSucceeded(peerID string) bool {
 	return false
 }
 
-// noteProbeAnchor remembers that the anchor of the probe was taken.
+// noteProbeAnchor remembers that the peer took the new baseline.
 //
 // The peer that probes the stream acknowledges the stream of the new
 // generation after it installed the baseline: the acknowledgement that comes
 // after the anchor is the proof that the relay works again.
-func (p *Peer) noteProbeAnchor() {
+func (p *Peer) noteProbeAnchor(peerID string) {
 	p.protectMu.Lock()
 	defer p.protectMu.Unlock()
-	if p.protection.probePeer == "" {
+	if !p.protection.probeGranted || p.protection.probePeer != "" {
 		return
 	}
+	p.protection.probePeer = peerID
 	p.protection.probeAnchoredAt = time.Now()
+	// The probe is on the line: the admission closes again.
+	p.protection.probeGranted = false
 }
 
-// probeInFlight reports whether a peer probes the stream.
+// protectionState reports whether the runtime protects the primary database
+// and whether a peer probes the stream.
 //
-// The peer that probes the stream takes a new baseline: the runtime produces
-// the snapshot for it and lets it open the capture again.
-func (p *Peer) probeInFlight() bool {
+// The two flags are read together: the protection may end between two reads.
+func (p *Peer) protectionState() (protected, probing bool) {
 	p.protectMu.Lock()
 	defer p.protectMu.Unlock()
-	return p.protection.probePeer != ""
+	return p.protection.active, p.protection.probeGranted || p.protection.probePeer != ""
 }

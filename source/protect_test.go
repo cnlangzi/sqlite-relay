@@ -13,6 +13,7 @@ import (
 
 	"github.com/cnlangzi/sqlite-relay/driver"
 	"github.com/cnlangzi/sqlite-relay/protocol"
+	"github.com/cnlangzi/sqlite-relay/spool"
 )
 
 // TestTheRuntimeProtectsThePrimaryDatabaseWhenTheCaptureStalls checks that
@@ -317,9 +318,9 @@ func TestTheRuntimeLiftsTheProtectionWhenTheDatabaseIsOutOfTheDanger(t *testing.
 	// The live frames of the log fall below the recovery level: the driver
 	// writes them back once it has no consumer.
 	if !waitForIn(t, 30*time.Second, func() bool {
-		return src.drv.Stats().WALLiveBytes < src.recoveryLevel()
+		return src.logPressure() < src.recoveryLevel()
 	}) {
-		t.Fatalf("the log still holds %d bytes: %+v", src.drv.Stats().WALLiveBytes, src.drv.Stats())
+		t.Fatalf("the log still holds %d bytes: %+v", src.logPressure(), src.drv.Stats())
 	}
 
 	// One peer probes the stream: it takes a new baseline and the protection
@@ -505,5 +506,136 @@ func TestTheRuntimeThatRestartsAfterTheProtectionNeedsANewBaseline(t *testing.T)
 	insert(t, d2, "later")
 	if !waitFor(t, func() bool { return src2.Stats().CapturedSeq > 0 }) {
 		t.Fatalf("the runtime captured %d transactions, want some", src2.Stats().CapturedSeq)
+	}
+}
+
+// TestTheCopyOfAFullPeerDoesNotHoldTheThresholdOfTheCollection checks that a
+// peer of the full mode does not hold the threshold of the collection back.
+//
+// A full peer takes a copy of the primary database: it consumes no segment of
+// the stream. The copy that is on the wire may not keep the segments of the
+// spool on the disk.
+func TestTheCopyOfAFullPeerDoesNotHoldTheThresholdOfTheCollection(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+	createTable(t, d)
+
+	src, addr := startPeerAt(t, cfg)
+	// The peer that consumes the stream acknowledges the increments.
+	sink := &peerSink{epoch: streamEpoch(src), limit: math.MaxUint64}
+	startBaselinePeer(t, cfg, "peer-1", sink, addr)
+	for i := range 5 {
+		insert(t, d, fmt.Sprintf("row-%d", i))
+	}
+	if !waitFor(t, func() bool { return sink.appliedSeq() > 0 }) {
+		t.Fatal("the peer did not apply the stream")
+	}
+
+	// The peer of the full mode takes a copy: the copy stands still while
+	// the test holds it back.
+	full := &fullSink{release: make(chan struct{}), begun: make(chan struct{})}
+	defer close(full.release)
+	startFullPeer(t, cfg, "peer-2", full, addr)
+	if !waitFor(t, func() bool {
+		select {
+		case <-full.begun:
+			return true
+		default:
+			return false
+		}
+	}) {
+		t.Fatal("the peer did not start the copy")
+	}
+
+	// The peer that consumes the stream applies more increments while the
+	// copy is on the wire.
+	for i := range 5 {
+		insert(t, d, fmt.Sprintf("later-%d", i))
+	}
+	if !waitFor(t, func() bool { return sink.appliedSeq() > 5 }) {
+		t.Fatal("the peer did not apply the increments that follow the copy")
+	}
+
+	// The spool knows the acknowledgement of the peer that consumes the
+	// stream.
+	if !waitFor(t, func() bool {
+		acks, err := src.sp.PeerAcks()
+		if err != nil {
+			return false
+		}
+		for _, a := range acks {
+			if a.ID == "peer-1" && a.Seq >= sink.appliedSeq() {
+				return true
+			}
+		}
+		return false
+	}) {
+		t.Fatal("the spool does not know the acknowledgement of the peer")
+	}
+
+	// The copy holds the threshold of the collection back for nothing: the
+	// segments that the peer acknowledged are collected.
+	acks, err := src.sp.PeerAcks()
+	if err != nil {
+		t.Fatalf("the acknowledgements of the spool: %v", err)
+	}
+	threshold := src.gcThreshold(acks)
+	if threshold < sink.appliedSeq() {
+		t.Errorf("the threshold of the collection is %d, want the %d the peer applied",
+			threshold, sink.appliedSeq())
+	}
+}
+
+// TestTheTransactionsThatDidNotFitAreWrittenOnce checks that the transactions
+// that did not fit into the spool are written once.
+//
+// The capture, the collection and the watchdog of the primary database write
+// them: a transaction that is written twice ends up in the stream twice.
+func TestTheTransactionsThatDidNotFitAreWrittenOnce(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+
+	src, _ := startPeerAt(t, cfg)
+
+	// The transactions that did not fit into the spool.
+	const n = 200
+	txs := make([]spool.Tx, 0, n)
+	for i := range n {
+		txs = append(txs, testTx(uint64(i+1), 1))
+	}
+	src.setPending(txs, spool.ErrSpoolFull)
+
+	// The capture, the collection and the watchdog write them at the same
+	// time.
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if err := src.writePending(context.Background()); err != nil {
+				t.Errorf("writePending: %v", err)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if err := src.sp.Flush(context.Background()); err != nil {
+		t.Fatalf("flush the spool: %v", err)
+	}
+	got := segmentTxs(t, cfg.Spool.Root)
+	if len(got) != n {
+		t.Fatalf("the spool holds %d transactions, want %d", len(got), n)
+	}
+	for i, tx := range got {
+		if tx.Seq != uint64(i+1) {
+			t.Fatalf("the transaction %d has the sequence number %d, want %d", i, tx.Seq, i+1)
+		}
 	}
 }

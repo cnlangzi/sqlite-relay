@@ -231,6 +231,9 @@ type Peer struct {
 	sp    *spool.Spool
 	prod  *snapshot.Producer
 	proto *protocol.Source
+	// spoolSrc gives the segments of the spool to the protocol. It knows the
+	// lowest sequence number the spool can still provide.
+	spoolSrc *protocol.SpoolSource
 
 	// gateMu guards the state of the capture gate.
 	gateMu sync.Mutex
@@ -253,6 +256,12 @@ type Peer struct {
 	// collection and the watchdog of the primary database collect at the
 	// same time.
 	collectMu sync.Mutex
+
+	// pendingMu serializes the writes of the transactions that did not fit
+	// into the spool. The capture, the collection and the watchdog of the
+	// primary database write them: a transaction that is written twice ends
+	// up in the stream twice.
+	pendingMu sync.Mutex
 
 	// protectMu guards the state of the protection of the primary database.
 	protectMu sync.Mutex
@@ -407,12 +416,14 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 	}
 	p.prod = prod
 
-	src, err := protocol.NewSourceWithSnapshot(cfg.Protocol, protocol.NewSpoolSource(sp), &snapshotProvider{p: p})
+	spoolSrc := protocol.NewSpoolSource(sp)
+	src, err := protocol.NewSourceWithSnapshot(cfg.Protocol, spoolSrc, &snapshotProvider{p: p})
 	if err != nil {
 		_ = sp.Close()
 		return nil, err
 	}
 	p.proto = src
+	p.spoolSrc = spoolSrc
 
 	// The runtime continues from the durable acknowledgement of the spool:
 	// the increments it holds are captured again.
@@ -851,6 +862,21 @@ func (p *Peer) setError(err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.lastErr = err
+}
+
+// setFailure remembers the error of a failure.
+//
+// A context that ended is not a failure of the runtime: the watchdog bounds
+// its work with a deadline and the round of the capture is cancelled when the
+// runtime stops.
+func (p *Peer) setFailure(err error) {
+	if err == nil {
+		return
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
+	p.setError(err)
 }
 
 // toDriverPos turns the position of the spool into the position of the

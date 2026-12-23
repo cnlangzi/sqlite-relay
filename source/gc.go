@@ -267,6 +267,12 @@ func (p *Peer) gcThreshold(acks []spool.PeerAck) uint64 {
 func (p *Peer) snapshotBaselines(epoch uint64) map[string]uint64 {
 	out := map[string]uint64{}
 	for _, sess := range p.proto.SnapshotSessions() {
+		if sess.Mode == protocol.ModeFull {
+			// A peer of the full mode takes a copy of the primary database: it
+			// consumes no segment of the stream and its copy holds the
+			// threshold back for nothing.
+			continue
+		}
 		if sess.Epoch != epoch {
 			// The stream moved on: the baseline belongs to a stream that is
 			// gone.

@@ -126,7 +126,7 @@ func (p *Peer) peerStuck(peerID string) bool {
 // back until it installed it. It is not stuck: it is working.
 func (p *Peer) peerTransfersSnapshot(peerID string) bool {
 	for _, sess := range p.proto.SnapshotSessions() {
-		if sess.PeerID == peerID {
+		if sess.PeerID == peerID && sess.Transferring {
 			return true
 		}
 	}
@@ -158,12 +158,12 @@ func (p *Peer) isolatePeer(ctx context.Context, peerID string) {
 	err := p.collect(ctx)
 	p.collectMu.Unlock()
 	if err != nil {
-		p.setError(err)
+		p.setFailure(err)
 	}
 
 	// The transactions that did not fit into the spool are written again.
 	if _, err := p.moveCapture(ctx); err != nil {
-		p.setError(err)
+		p.setFailure(err)
 	}
 
 	// The session of the peer ends: a write that blocks does not hold the

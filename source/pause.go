@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/cnlangzi/sqlite-relay/protocol"
 )
@@ -130,7 +129,7 @@ func (p *Peer) setPaused(paused bool) {
 // answer of the handshake.
 func (p *Peer) refuseWhenClosed(hook func(context.Context, string, protocol.Mode) error) func(context.Context, string, protocol.Mode) error {
 	return func(ctx context.Context, peerID string, mode protocol.Mode) error {
-		if err := p.admitPeer(peerID); err != nil {
+		if err := p.admitPeer(peerID, mode); err != nil {
 			return err
 		}
 		if hook == nil {
@@ -156,44 +155,37 @@ func (p *Peer) refuseWhenClosed(hook func(context.Context, string, protocol.Mode
 //
 // A peer that was isolated waits for its cooldown: it may not come back right
 // away.
-func (p *Peer) admitPeer(peerID string) error {
+func (p *Peer) admitPeer(peerID string, mode protocol.Mode) error {
 	if p.isPaused() {
 		return errPeersPaused
 	}
+	if p.inCooldown(peerID) {
+		// The peer waits for its cooldown: it may not come back right away.
+		return errPeerIsolated
+	}
 	if p.isProtected() {
-		if !p.allowProbe() {
+		if mode == protocol.ModeFull {
+			// A peer of the full mode takes a copy of the primary database: it
+			// proves nothing about the relay to the peers.
 			return errProtected
 		}
-		p.noteProbe(peerID)
+		if !p.probeAllowed() {
+			return errProtected
+		}
 		return nil
-	}
-	if p.inCooldown(peerID) {
-		return errPeerIsolated
 	}
 	return nil
 }
 
-// allowProbe reports whether a peer may connect to probe the stream.
+// probeAllowed reports whether a peer may connect to probe the stream.
 //
-// The probe is granted once: the peer that takes the new baseline proves that
-// the relay works again.
-func (p *Peer) allowProbe() bool {
+// The probe is not given up here: a peer that comes with an epoch that is
+// gone is told to take a new baseline and it takes no baseline now. The peer
+// that takes the baseline is the one that probes the stream.
+func (p *Peer) probeAllowed() bool {
 	p.protectMu.Lock()
 	defer p.protectMu.Unlock()
-	if !p.protection.probeGranted {
-		return false
-	}
-	p.protection.probeGranted = false
-	return true
-}
-
-// noteProbe remembers the peer that probes the stream.
-func (p *Peer) noteProbe(peerID string) {
-	p.protectMu.Lock()
-	defer p.protectMu.Unlock()
-	p.protection.probePeer = peerID
-	p.protection.probeUntil = time.Now().Add(protectionProbeTimeout)
-	p.protection.probeAnchoredAt = time.Time{}
+	return p.protection.probeGranted
 }
 
 // afterAnchor settles the capture after the anchor of the chain.
@@ -203,7 +195,10 @@ func (p *Peer) noteProbe(peerID string) {
 // database. The check, the closing of the capture and the clearing of the
 // flag happen under the lock of the pause. The lock of the pause comes
 // before the lock of the runtime.
-func (p *Peer) afterAnchor() error {
+//
+// The peer that took the baseline is the one that probes the stream: the
+// runtime remembers it.
+func (p *Peer) afterAnchor(peerID string) error {
 	p.pauseMu.Lock()
 	defer p.pauseMu.Unlock()
 	if p.paused {
@@ -212,14 +207,15 @@ func (p *Peer) afterAnchor() error {
 		p.drv.StopCapture()
 		return errPeersPaused
 	}
-	if p.isProtected() && !p.probeInFlight() {
+	protected, probing := p.protectionState()
+	if protected && !probing {
 		// The anchor opened the capture: the runtime closes it again. The
 		// peers ask for a new anchor when the protection is lifted.
 		p.drv.StopCapture()
 		return errProtected
 	}
 	// The anchor of the probe proves that the relay works again.
-	p.noteProbeAnchor()
+	p.noteProbeAnchor(peerID)
 	// The anchor is the baseline of the chain: the peers do not need a new
 	// one.
 	p.clearSnapshotRequired()

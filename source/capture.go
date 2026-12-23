@@ -360,7 +360,13 @@ func (p *Peer) appendTo(ctx context.Context, txs []spool.Tx) ([]spool.Tx, error)
 }
 
 // writePending writes the transactions that did not fit into the spool.
+//
+// The lock of the pending keeps the transactions written once: the capture,
+// the collection and the watchdog of the primary database write them.
 func (p *Peer) writePending(ctx context.Context) error {
+	p.pendingMu.Lock()
+	defer p.pendingMu.Unlock()
+
 	p.mu.Lock()
 	pending := p.pending
 	p.mu.Unlock()

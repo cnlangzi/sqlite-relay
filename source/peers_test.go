@@ -96,6 +96,13 @@ func (s *peerSink) CommitSnapshot(ctx context.Context) error {
 	return nil
 }
 
+// appliedSeq returns the sequence number the sink applied.
+func (s *peerSink) appliedSeq() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.applied
+}
+
 // baseline returns the bytes of the baseline the sink took.
 func (s *peerSink) baseline() []byte {
 	s.mu.Lock()
