@@ -120,6 +120,19 @@ type PeerStat struct {
 	// garbage collection back: the source let it go when the spool grew
 	// too large.
 	Released bool
+	// Isolated reports that the runtime isolated the peer: it does not hold
+	// the threshold of the collection back and it has to wait for its
+	// cooldown before it may connect again.
+	Isolated bool
+	// CooldownUntil is the time the peer may connect again.
+	CooldownUntil time.Time
+	// CooldownStreak is the number of times the peer was isolated in a row.
+	CooldownStreak int
+	// LastProgressSeq is the sequence number the peer applied the last time
+	// it made progress.
+	LastProgressSeq uint64
+	// LastProgressAt is the time the peer made progress the last time.
+	LastProgressAt time.Time
 }
 
 // Stats is a snapshot of the state of the runtime.
@@ -178,6 +191,24 @@ type Stats struct {
 	// if it had no peer. A pause that could not break the stream holds: the
 	// peers stay refused and the runtime reports the failure.
 	Paused bool
+	// Protected reports that the runtime protects the primary database: the
+	// relay cannot keep up and the runtime stopped it. The admission is
+	// closed, the capture is closed and the peers have to take a new
+	// baseline.
+	//
+	// The protection is not the pause of the operator: the runtime lifts it
+	// on its own when the primary database is out of the danger.
+	Protected bool
+	// ProtectionReason explains why the protection holds.
+	ProtectionReason string
+	// ProtectionSince is the time the protection began.
+	ProtectionSince time.Time
+	// ProtectionCount is the number of protections the runtime entered.
+	ProtectionCount uint64
+	// NextProbeAt is the time the next probe of the recovery may run.
+	NextProbeAt time.Time
+	// RecoveredAt is the time the last protection was lifted.
+	RecoveredAt time.Time
 	// SnapshotRequired reports that the stream is broken and that the peers
 	// need a new baseline.
 	SnapshotRequired bool
@@ -200,10 +231,6 @@ type Peer struct {
 	sp    *spool.Spool
 	prod  *snapshot.Producer
 	proto *protocol.Source
-	// spoolMax is the size the spool may not grow beyond. It is the budget
-	// of the runtime: the log may not hold more bytes outside of the spool
-	// than the spool may hold.
-	spoolMax int64
 
 	// gateMu guards the state of the capture gate.
 	gateMu sync.Mutex
@@ -221,6 +248,16 @@ type Peer struct {
 	// same time: the stream is given up once. The pause of the peers breaks
 	// the stream as well.
 	abandonMu sync.Mutex
+
+	// collectMu serializes the collection of the segments: the loop of the
+	// collection and the watchdog of the primary database collect at the
+	// same time.
+	collectMu sync.Mutex
+
+	// protectMu guards the state of the protection of the primary database.
+	protectMu sync.Mutex
+	// protection is the state of the protection.
+	protection protectionState
 
 	// pauseMu guards the state of the pause.
 	pauseMu sync.Mutex
@@ -254,6 +291,14 @@ type Peer struct {
 	// released holds the peers that do not hold the threshold of the
 	// garbage collection back.
 	released map[string]releasedPeer
+	// states holds the state of every peer the runtime watches.
+	states map[string]*peerState
+	// lastDurable is the durable sequence number of the spool of the last
+	// check of the watchdog.
+	lastDurable uint64
+	// stalled is the number of checks the durable sequence number of the
+	// spool stood still.
+	stalled int
 	// threshold is the sequence number every peer that is not released
 	// acknowledged.
 	threshold uint64
@@ -341,13 +386,14 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 	p := &Peer{
 		drv:      cfg.Driver,
 		sp:       sp,
-		spoolMax: spoolMax,
 		ackSeq:   map[string]uint64{},
 		released: map[string]releasedPeer{},
+		states:   map[string]*peerState{},
 	}
-	// The runtime refuses the peers while it is paused: the reason of the
-	// refusal is part of the answer of the handshake.
-	cfg.Protocol.OnPeerConnected = p.refuseWhenPaused(cfg.Protocol.OnPeerConnected)
+	// The runtime refuses the peers while it is paused and while it protects
+	// the primary database: the reason of the refusal is part of the answer
+	// of the handshake.
+	cfg.Protocol.OnPeerConnected = p.refuseWhenClosed(cfg.Protocol.OnPeerConnected)
 	p.cfg = cfg
 
 	prod, err := snapshot.New(snapshot.Config{
@@ -439,7 +485,7 @@ func (p *Peer) Run(ctx context.Context, ln net.Listener) error {
 		p.runMu.Unlock()
 		return errors.New("source: the runtime is closed")
 	}
-	p.wg.Add(2)
+	p.wg.Add(3)
 	p.runMu.Unlock()
 
 	go func() {
@@ -449,6 +495,10 @@ func (p *Peer) Run(ctx context.Context, ln net.Listener) error {
 	go func() {
 		defer p.wg.Done()
 		p.gcLoop(rctx)
+	}()
+	go func() {
+		defer p.wg.Done()
+		p.watchdogLoop(rctx)
 	}()
 
 	err := p.proto.Serve(rctx, ln)
@@ -477,6 +527,16 @@ func (p *Peer) Stats() Stats {
 	// The state of the pause is read outside of the lock of the runtime: the
 	// lock of the pause comes before the lock of the runtime.
 	st.Paused = p.isPaused()
+	// The state of the protection is read outside of the lock of the runtime
+	// as well.
+	p.protectMu.Lock()
+	st.Protected = p.protection.active
+	st.ProtectionReason = p.protection.reason
+	st.ProtectionSince = p.protection.since
+	st.ProtectionCount = p.protection.count
+	st.NextProbeAt = p.protection.nextProbeAt
+	st.RecoveredAt = p.protection.recoveredAt
+	p.protectMu.Unlock()
 
 	st.Driver = p.drv.Stats()
 	st.Spool = p.sp.Stats()
@@ -575,6 +635,7 @@ func (p *Peer) peerStats() []PeerStat {
 		if p.isReleased(st.ID) {
 			st.Released = true
 		}
+		p.noteIsolation(st)
 		out = append(out, *st)
 	}
 	slices.SortFunc(out, func(a, b PeerStat) int { return cmp.Compare(a.ID, b.ID) })

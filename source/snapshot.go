@@ -40,6 +40,14 @@ func (s *snapshotProvider) Snapshot(ctx context.Context) (protocol.SnapshotMeta,
 	if s.p.isPaused() {
 		return protocol.SnapshotMeta{}, nil, errPeersPaused
 	}
+	// The runtime protects the primary database: it produces no anchor. The
+	// peer asks again when the protection is lifted.
+	//
+	// The peer that probes the stream takes a new baseline: the runtime
+	// produces the snapshot for it.
+	if s.p.isProtected() && !s.p.probeInFlight() {
+		return protocol.SnapshotMeta{}, nil, errProtected
+	}
 	if protocol.SnapshotMode(ctx) == protocol.ModeFull {
 		meta, r, err := s.p.prod.Copy(ctx)
 		if err != nil {
