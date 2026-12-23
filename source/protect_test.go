@@ -42,6 +42,7 @@ func TestTheRuntimeProtectsThePrimaryDatabaseWhenTheCaptureStalls(t *testing.T) 
 	stop()
 
 	writeUntilProtected(t, src, d)
+	waitForProtection(t, src, epoch)
 
 	st := src.Stats()
 	if st.ProtectionCount != 1 {
@@ -151,6 +152,20 @@ func TestTheRuntimeDoesNotProtectThePrimaryDatabaseWhenTheCaptureMoves(t *testin
 	}
 	if !st.Capturing {
 		t.Error("the runtime does not capture while the stream is alive")
+	}
+}
+
+// waitForProtection waits until the runtime protects the primary database.
+//
+// The protection closes the admission first and gives the stream of the
+// segments up afterwards: the test waits for the whole of it.
+func waitForProtection(t *testing.T, src *Peer, epoch uint64) {
+	t.Helper()
+	if !waitFor(t, func() bool {
+		st := src.Stats()
+		return st.Protected && st.Spool.Epoch != epoch && st.SnapshotRequired && !st.Capturing
+	}) {
+		t.Fatalf("the runtime did not protect the primary database: %+v", src.Stats())
 	}
 }
 
@@ -477,7 +492,9 @@ func TestTheRuntimeThatRestartsAfterTheProtectionNeedsANewBaseline(t *testing.T)
 	}
 	stop()
 
+	epoch := src.Stats().Spool.Epoch
 	writeUntilProtected(t, src, d)
+	waitForProtection(t, src, epoch)
 
 	// The runtime stops: the marker of the stream of the segments is gone.
 	if err := src.Close(); err != nil {

@@ -446,10 +446,9 @@ func TestTheLimitOfTheLogHoldsWhileTheSnapshotCopiesTheDatabase(t *testing.T) {
 	acknowledge(t, d)
 	waitForReclaim(t, d)
 
-	hold.resume()
-	if err := <-done; err != nil {
-		t.Fatalf("Copy: %v", err)
-	}
+	// The state is read while the copy holds the log: the reclaim that
+	// follows the copy may take the write lock, the snapshot does not hold
+	// the log any more then.
 	stats := d.Stats()
 	if stats.Reclaim.At.IsZero() {
 		t.Fatal("the driver did not try to give the space of the log back")
@@ -459,6 +458,11 @@ func TestTheLimitOfTheLogHoldsWhileTheSnapshotCopiesTheDatabase(t *testing.T) {
 	}
 	if stats.ReclaimWriteLocks != 0 {
 		t.Errorf("the reclaim took the write lock %d times while the snapshot held the log", stats.ReclaimWriteLocks)
+	}
+
+	hold.resume()
+	if err := <-done; err != nil {
+		t.Fatalf("Copy: %v", err)
 	}
 }
 

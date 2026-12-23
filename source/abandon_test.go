@@ -204,6 +204,7 @@ func TestTheRuntimeProtectsThePrimaryDatabaseWhenTheFileOfTheLogIsBig(t *testing
 	// The business keeps writing: the frames of the generation that is alive
 	// grow past the budget of the driver and the runtime protects the primary
 	// database.
+	epoch := src.Stats().Spool.Epoch
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		insert(t, d, "row")
@@ -212,15 +213,13 @@ func TestTheRuntimeProtectsThePrimaryDatabaseWhenTheFileOfTheLogIsBig(t *testing
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	waitForProtection(t, src, epoch)
 	st = src.Stats()
-	if !st.Protected {
-		t.Fatalf("the runtime did not protect the primary database: %+v", st.Driver)
-	}
 	if st.Abandons != 0 {
 		t.Errorf("the runtime gave %d streams up, want none", st.Abandons)
 	}
 	if !st.SnapshotRequired {
-		t.Error("the runtime does not report that the peers need a new baseline")
+		t.Errorf("the runtime does not report that the peers need a new baseline: %+v", st)
 	}
 }
 
@@ -417,9 +416,7 @@ func TestTheRuntimeProtectsThePrimaryDatabaseWhenTheLogCannotBeWrittenBack(t *te
 
 	// The runtime protects the primary database: the protection does not
 	// depend on the log being written back into the database file.
-	if !waitFor(t, func() bool { return src.Stats().Protected }) {
-		t.Fatalf("the runtime did not protect the primary database: %+v", src.Stats())
-	}
+	waitForProtection(t, src, epoch)
 	st := src.Stats()
 	if st.Spool.Epoch == epoch {
 		t.Errorf("the epoch of the spool is %d, want more than %d", st.Spool.Epoch, epoch)

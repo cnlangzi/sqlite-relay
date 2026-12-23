@@ -117,17 +117,16 @@ func smallSpoolDriver(t *testing.T, dir string) (*driver.Driver, string) {
 	)
 }
 
-// smallSpoolDriverWithWork opens the driver of a runtime whose spool holds a
-// few transactions only and whose periodic work runs.
+// spoolDriverWithWork opens the driver of a runtime whose periodic work runs.
 //
 // The periodic work of the driver writes the frames of the log that the
 // capture acknowledged back into the database file: the frames that are in
 // the spool do not hold the log. The reclaim gives up quickly: the frames
 // that the capture did not take are not written back.
-func smallSpoolDriverWithWork(t *testing.T, dir string) (*driver.Driver, string) {
+func spoolDriverWithWork(t *testing.T, dir string) (*driver.Driver, string) {
 	t.Helper()
 	return newTestDriverWith(t, dir,
-		driver.WithWALMaxBytes(32<<10),
+		driver.WithWALMaxBytes(512<<10),
 		driver.WithReclaimTimeout(50*time.Millisecond),
 	)
 }
