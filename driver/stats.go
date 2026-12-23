@@ -65,6 +65,9 @@ type Stats struct {
 	// WALFrames is the number of frames SQLite reports for the WAL: the
 	// frames that are committed in the current generation.
 	WALFrames int
+	// PageSize is the size of the pages of the database. The frames of the
+	// log hold a page each.
+	PageSize int
 	// CommitFrames is the number of frames of the current WAL generation
 	// that are committed: the boundary of the last complete transaction in
 	// the log. The driver reads the boundary out of the WAL bytes while it

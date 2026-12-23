@@ -829,6 +829,7 @@ func (d *Driver) Stats() Stats {
 		AckPosition:          d.ack,
 		BackfillFrames:       d.walBackfillFrames,
 		WALFrames:            log,
+		PageSize:             d.pageSize,
 		CommitFrames:         d.commitFrames,
 		WALMaxBytes:          d.cfg.WALMaxBytes,
 		WALLiveBytes:         live,
