@@ -187,6 +187,7 @@ jobs:
           mkdir -p out
           packaged=()
           missing=()
+          linux_missing=0
           report() {
             {
               echo "## The archives of the release"
@@ -205,8 +206,9 @@ jobs:
                 # The pair of Linux is mandatory: a release without it
                 # would be worse than no release at all.
                 if [ "$goos" = linux ]; then
+                  linux_missing=1
                   echo "::error::the binary of ${goos}/${goarch} is missing: the release is not published"
-                  exit 1
+                  continue
                 fi
                 echo "::warning::the binary of ${goos}/${goarch} is missing: the archive is skipped"
                 continue
@@ -220,7 +222,12 @@ jobs:
               packaged+=("${goos}/${goarch}")
             done
           done
-          (cd out && sha256sum sqlite-relay_*.tar.gz > checksums.txt)
+          if [ "${#packaged[@]}" -gt 0 ]; then
+            (cd out && sha256sum sqlite-relay_*.tar.gz > checksums.txt)
+          fi
+          if [ "$linux_missing" = 1 ]; then
+            exit 1
+          fi
       - name: Publish the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
