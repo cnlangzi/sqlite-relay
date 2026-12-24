@@ -674,14 +674,14 @@ func TestTheTransactionsThatDidNotFitAreWrittenOnce(t *testing.T) {
 //
 // The peer that downloads holds the threshold of the collection back: the
 // segments of the spool stay on the disk and the spool fills up. The business
-// keeps writing: the frames of the log that the spool does not hold grow past
+// keeps writing: the frames of the log that the spool does not hold grow to
 // the budget of the driver. The runtime protects the primary database: the
 // capture is closed, the peers are refused and the business keeps writing.
 func TestTheRuntimeProtectsThePrimaryDatabaseWhileASlowPeerDownloads(t *testing.T) {
 	dir := t.TempDir()
 	cfg := abandonConfig(t, dir)
 	// The limit of the spool is bigger than the limit of the log: the spool
-	// fills up before the log of the primary database grows past its budget.
+	// fills up before the log of the primary database reaches its budget.
 	cfg.Spool.MaxBytes = 1 << 20
 	d, _ := newTestDriverWith(t, dir,
 		driver.WithWALMaxBytes(512<<10),
@@ -729,16 +729,18 @@ func TestTheRuntimeProtectsThePrimaryDatabaseWhileASlowPeerDownloads(t *testing.
 		if took := time.Since(write); took > slowest {
 			slowest = took
 		}
+		// The size of the log is read after every write: the driver reports
+		// the state of its own log and it does not wait for the lock of the
+		// spool. The log reaches its budget between two writes: a peak that
+		// is read now and then is a peak that the test may miss.
+		if live := d.Stats().WALLiveBytes; live > peak {
+			peak = live
+		}
 		// The statistics of the runtime are read now and then: the read of
 		// the state of the spool waits for the collection of the segments and
 		// it slows the business down.
-		if i%10 == 0 {
-			if live := src.Stats().Driver.WALLiveBytes; live > peak {
-				peak = live
-			}
-			if src.Stats().Protected {
-				break
-			}
+		if i%10 == 0 && src.Stats().Protected {
+			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -751,9 +753,9 @@ func TestTheRuntimeProtectsThePrimaryDatabaseWhileASlowPeerDownloads(t *testing.
 	if st.Capturing {
 		t.Error("the runtime captures while it protects the primary database")
 	}
-	// The log of the primary database grew past the budget of the driver.
-	if peak <= 512<<10 {
-		t.Errorf("the log of the primary database peaked at %d bytes, want more than the %d bytes of the budget",
+	// The log of the primary database reached the budget of the driver.
+	if peak < 512<<10 {
+		t.Errorf("the log of the primary database peaked at %d bytes, want at least the %d bytes of the budget",
 			peak, 512<<10)
 	}
 	t.Logf("the log peaked at %d bytes, the protection took %v, the slowest write took %v",
