@@ -1646,6 +1646,9 @@ func (d *Driver) maybeLimitReclaim(ctx context.Context) bool {
 		d.nextForce = time.Time{}
 		d.forcedBytes = 0
 		d.mu.Unlock()
+		// The log is below its limit: the failure of the reclaim that did
+		// not free the space is over.
+		d.heal(driverReclaim)
 		return false
 	}
 	if !next.IsZero() && time.Now().Before(next) {
@@ -1729,9 +1732,6 @@ func (d *Driver) setReclaimStats(res reclaimResult) {
 // The kind names the operation the failure belongs to: the failure is over
 // when an operation of that kind worked.
 func (d *Driver) fail(kind driverKind, err error) {
-	if err == nil {
-		return
-	}
 	d.failures.Fail(kind, err)
 }
 

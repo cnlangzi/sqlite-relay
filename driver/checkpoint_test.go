@@ -1065,6 +1065,47 @@ func TestTheFailureOfTheLogThatGrewOverItsLimitIsOverWhenAReclaimWorks(t *testin
 	}
 }
 
+// TestTheFailureOfTheLogThatGrewOverItsLimitIsOverWhenTheLogShrinks checks
+// that the failure of a log that grew over its limit is over when the log is
+// below its limit again.
+//
+// The frames that the consumer acknowledged are written back into the database
+// file: the log starts over and the driver does not report a log it does not
+// hold any more.
+func TestTheFailureOfTheLogThatGrewOverItsLimitIsOverWhenTheLogShrinks(t *testing.T) {
+	d, db, _ := newTestDriver(t,
+		WithScanInterval(time.Hour),
+		WithWALMaxBytes(4*testPageSize),
+		WithReclaimInterval(time.Millisecond),
+		WithReclaimTimeout(time.Second),
+	)
+	createTable(t, db)
+	// The consumer takes the increments of the log and acknowledges nothing:
+	// the reclaim waits for the acknowledgement and gives up.
+	scanAll(t, d)
+	for range 20 {
+		insert(t, db, "a")
+	}
+
+	d.maybeLimitReclaim(context.Background())
+	if st := d.Stats(); st.LastError == "" {
+		t.Fatal("the driver does not report the log it cannot reclaim")
+	}
+
+	// The consumer acknowledges the frames: the checkpoint writes them back
+	// and the next write starts a new generation of the log.
+	ackAll(t, d)
+	if _, err := d.runCheckpoint(context.Background()); err != nil {
+		t.Fatalf("checkpoint: %v", err)
+	}
+	insert(t, db, "a")
+
+	d.maybeLimitReclaim(context.Background())
+	if st := d.Stats(); st.LastError != "" {
+		t.Errorf("the driver holds the failure %q although the log is below its limit", st.LastError)
+	}
+}
+
 // TestTruncateLeavesARestartedWALAlone checks that a truncate does not
 // shrink a WAL that a write restarted after the reclaim gave the write lock
 // back.

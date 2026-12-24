@@ -135,8 +135,11 @@ type Stats struct {
 	// when an operation of the same kind worked once. A checkpoint that
 	// works does not clear the failure of a snapshot that did not come out.
 	//
-	// A reclaim that gave up is not a failure of the driver: the outcome of
-	// the attempt is reported in Reclaim with Done, Reason, Stall and At.
+	// A reclaim that gave up because the business was busy is not a failure
+	// of the driver: the outcome of the attempt is reported in Reclaim with
+	// Done, Reason, Stall and At. A log that grew over its limit is a
+	// failure of the driver: it is over when the log is below its limit
+	// again or when a reclaim gives the space of the log back.
 	LastError string
 	// LastErrorAt is the time of the last failure of the driver. It stays
 	// when the failure is over.

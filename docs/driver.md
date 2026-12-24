@@ -632,7 +632,9 @@ A reclaim that gave up because the business was busy is not a failure of the
 driver. A reader held the log, or the consumer did not acknowledge the frames
 in time. The log is given back when the reclaim interval has passed and the
 outcome of the attempt is reported in `Stats.Reclaim` with `Done`, `Reason`,
-`Stall` and `At`.
+`Stall` and `At`. A log that grew over its limit is a failure of the driver:
+it is over when the log is below its limit again or when a reclaim gives the
+space of the log back.
 
 ## Not supported
 
