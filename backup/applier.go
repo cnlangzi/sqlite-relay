@@ -98,6 +98,9 @@ type applier struct {
 	// applyErrors is the number of the transactions that could not be
 	// applied.
 	applyErrors uint64
+	// onInstalled is called when a snapshot was installed. It is nil when
+	// the peer does not watch the baseline.
+	onInstalled func()
 }
 
 // open opens the file of the backup database.

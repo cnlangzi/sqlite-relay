@@ -125,15 +125,20 @@ type Stats struct {
 	// hook. A panic is caught by the driver so that the commit it belongs
 	// to still succeeds.
 	HookPanics int
-	// LastError holds the failure of the driver itself: a broken invariant
-	// of a managed connection, a checkpoint that failed, a panic in the WAL
-	// hook, a snapshot that did not come out, a log that grew over its
-	// limit. It is empty while the driver has no such failure.
+	// LastError holds the failure of the driver itself that is not over yet:
+	// a broken invariant of a managed connection, a checkpoint that failed,
+	// a panic in the WAL hook, a snapshot that did not come out, a log that
+	// grew over its limit. It is empty while the driver has no such
+	// failure.
 	//
-	// It is the state of the driver and not the history of every failure it
-	// ran into: a failure of the business that is over does not go there. A
-	// reclaim that gave up is one of them, the outcome of the attempt is
-	// reported in Reclaim with Done, Reason, Stall and At. A reclaim that
-	// works does not clear LastError.
+	// A failure belongs to the operation it happened in: the failure is over
+	// when an operation of the same kind worked once. A checkpoint that
+	// works does not clear the failure of a snapshot that did not come out.
+	//
+	// A reclaim that gave up is not a failure of the driver: the outcome of
+	// the attempt is reported in Reclaim with Done, Reason, Stall and At.
 	LastError string
+	// LastErrorAt is the time of the last failure of the driver. It stays
+	// when the failure is over.
+	LastErrorAt time.Time
 }

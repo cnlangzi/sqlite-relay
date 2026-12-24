@@ -51,6 +51,10 @@ func (a *applier) CommitSnapshot(ctx context.Context) error {
 	a.snapshotBytes = int64(a.st.SnapshotBytes)
 	a.snapshots++
 	a.dirty = false
+	// The replica holds a new baseline: the failure of the old one is over.
+	if a.onInstalled != nil {
+		a.onInstalled()
+	}
 
 	if err := a.openLog(); err != nil {
 		return err

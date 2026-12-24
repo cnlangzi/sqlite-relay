@@ -23,8 +23,22 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cnlangzi/sqlite-relay/internal/failure"
 	"github.com/cnlangzi/sqlite-relay/protocol"
 	"github.com/cnlangzi/sqlite-relay/relay"
+)
+
+// The kinds of the failures of a backup.
+//
+// A failure belongs to the operation it happened in: the failure is over when
+// an operation of the same kind worked once.
+type backupKind int
+
+const (
+	// backupPause is the kind of the failures of the pause and of the resume.
+	backupPause backupKind = iota
+	// backupSnapshot is the kind of the failures of the baseline.
+	backupSnapshot
 )
 
 // The names of the files of a backup.
@@ -85,8 +99,12 @@ type Stats struct {
 	// CorruptSegments is the number of the segments that did not hold what
 	// they said.
 	CorruptSegments uint64
-	// LastError is the error of the last failure.
+	// LastError is the description of the failure that is not over yet. It is
+	// empty while the backup has no such failure.
 	LastError string
+	// LastErrorAt is the time of the last failure. It stays when the failure
+	// is over.
+	LastErrorAt time.Time
 	// LastSnapshot is the time of the last snapshot that was installed.
 	LastSnapshot time.Time
 	// LastSnapshotBytes is the size of the last snapshot that was
@@ -117,8 +135,8 @@ type Peer struct {
 	mu sync.Mutex
 	// paused reports that the backup does not touch its database.
 	paused bool
-	// lastErr is the error of the last failure.
-	lastErr error
+	// failures holds the failures of the backup that are not over yet.
+	failures failure.Tracker[backupKind]
 	// snapshotRequired is the number of the times the backup asked for a
 	// snapshot.
 	snapshotRequired int
@@ -192,6 +210,7 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 		}
 	}
 	p := &Peer{cfg: cfg, dir: dir, app: app, paused: st.Paused}
+	app.onInstalled = p.snapshotInstalled
 	runner, err := relay.NewRunner(cfg.Protocol, app, p.requireSnapshot)
 	if err != nil {
 		return nil, err
@@ -216,7 +235,7 @@ func (p *Peer) Run(ctx context.Context, addr string) error {
 			return err
 		}
 		if err := p.runner.Pause(ctx, applied); err != nil {
-			p.setError(err)
+			p.fail(backupPause, err)
 			return err
 		}
 	}
@@ -244,13 +263,15 @@ func (p *Peer) Pause(ctx context.Context) error {
 	p.paused = true
 	p.mu.Unlock()
 	if perr != nil {
-		p.setError(perr)
+		p.fail(backupPause, perr)
 		return perr
 	}
 	if aerr != nil {
-		p.setError(aerr)
+		p.fail(backupPause, aerr)
 		return aerr
 	}
+	// The pause worked: the failure of an earlier pause is over.
+	p.heal(backupPause)
 	return nil
 }
 
@@ -280,20 +301,25 @@ func (p *Peer) Resume(ctx context.Context) error {
 		return aerr
 	}
 	if err != nil && !errors.Is(err, ErrSnapshotRequired) {
-		p.setError(err)
+		p.fail(backupPause, err)
 		return err
 	}
 	// The source pushes the increments again. A backup that needs a new
 	// baseline gets it with them.
 	if perr := p.runner.Resume(ctx, applied); perr != nil {
-		p.setError(perr)
+		p.fail(backupPause, perr)
 		return perr
 	}
+	// The source pushes the increments again: the failure of an earlier pause
+	// is over.
+	p.heal(backupPause)
 	p.mu.Lock()
 	p.paused = false
 	p.mu.Unlock()
 	if err != nil {
-		p.setError(err)
+		// The baseline of the backup is not valid any more: a new snapshot
+		// brings the backup back.
+		p.fail(backupSnapshot, err)
 		return err
 	}
 	return nil
@@ -324,13 +350,20 @@ func (p *Peer) Stats() Stats {
 		SnapshotRequired: p.snapshotRequired,
 		SnapshotReason:   p.snapshotReason,
 	}
-	if p.lastErr != nil {
-		st.LastError = p.lastErr.Error()
-	}
 	p.mu.Unlock()
-	if st.LastError == "" {
-		if err := p.runner.LastError(); err != nil {
+
+	// The failure of the backup itself comes first: the connection failure
+	// of the runner is reported when the backup has none.
+	if entry, ok := p.failures.Current(); ok {
+		st.LastError = entry.Err.Error()
+	}
+	st.LastErrorAt = p.failures.LastAt()
+	if err := p.runner.LastError(); err != nil {
+		if st.LastError == "" {
 			st.LastError = err.Error()
+		}
+		if at := p.runner.LastErrorAt(); at.After(st.LastErrorAt) {
+			st.LastErrorAt = at
 		}
 	}
 
@@ -354,14 +387,29 @@ func (p *Peer) requireSnapshot(err error) {
 	p.mu.Lock()
 	p.snapshotRequired++
 	p.snapshotReason = err.Error()
-	p.lastErr = err
 	p.mu.Unlock()
+	p.fail(backupSnapshot, err)
 	p.app.requireSnapshot()
 }
 
-// setError remembers the error of the last failure.
-func (p *Peer) setError(err error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.lastErr = err
+// snapshotInstalled ends the failure of the baseline: the backup holds a new
+// one.
+func (p *Peer) snapshotInstalled() {
+	p.heal(backupSnapshot)
+}
+
+// fail remembers a failure of the backup.
+//
+// The kind names the operation the failure belongs to: the failure is over
+// when an operation of that kind worked.
+func (p *Peer) fail(kind backupKind, err error) {
+	if err == nil {
+		return
+	}
+	p.failures.Fail(kind, err)
+}
+
+// heal ends the failure of the kind: an operation of that kind worked.
+func (p *Peer) heal(kind backupKind) {
+	p.failures.Heal(kind)
 }

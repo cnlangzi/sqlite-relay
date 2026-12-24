@@ -193,6 +193,39 @@ func TestSourceRemembersTheErrorOfTheLastConnection(t *testing.T) {
 	}
 }
 
+// TestTheSourceForgetsTheFailureOfAConnectionThatWorksAgain checks that the
+// failure of the source is over when a peer is on the line again.
+func TestTheSourceForgetsTheFailureOfAConnectionThatWorksAgain(t *testing.T) {
+	cfg := testConfig(t)
+	src := &fakeSource{}
+	addr, source, _ := startSource(t, cfg, src)
+
+	// A peer that does not prove itself: the connection fails.
+	cl := dialClient(t, addr)
+	cl.write(testHello(t, cfg, "the token of another deployment"))
+	cl.readUntilClose()
+	if !waitFor(t, 5*time.Second, func() bool { return source.LastError() != nil }) {
+		t.Fatal("the source did not remember the error of the connection")
+	}
+	at := source.LastErrorAt()
+	if at.IsZero() {
+		t.Fatal("the source does not remember when the connection failed")
+	}
+
+	// A peer that proves itself: the failure is over.
+	cl = dialClient(t, addr)
+	cl.write(testHello(t, cfg, testToken))
+	if _, _, err := cl.read(); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if !waitFor(t, 5*time.Second, func() bool { return source.LastError() == nil }) {
+		t.Errorf("the source holds the error %v although a peer is on the line", source.LastError())
+	}
+	if !source.LastErrorAt().Equal(at) {
+		t.Errorf("the source holds the time %v of the failure, want %v", source.LastErrorAt(), at)
+	}
+}
+
 func TestSourceRemembersTheResyncOfThePeer(t *testing.T) {
 	cfg := testConfig(t)
 	src := &fakeSource{}

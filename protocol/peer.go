@@ -11,7 +11,17 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cnlangzi/sqlite-relay/internal/failure"
 	"github.com/cnlangzi/sqlite-relay/segment"
+)
+
+// The kinds of the failures of a peer.
+type peerKind int
+
+const (
+	// peerConnection is the kind of the failures of the connection to the
+	// source.
+	peerConnection peerKind = iota
 )
 
 // The errors of the full mode.
@@ -43,7 +53,9 @@ type Peer struct {
 	paused   bool
 	pauseAck bool
 	pauseSeq uint64
-	lastErr  error
+
+	// failures holds the failures of the peer that are not over yet.
+	failures failure.Tracker[peerKind]
 
 	// attempts counts the connections the peer opened.
 	attempts uint64
@@ -157,9 +169,11 @@ func (b *Peer) Run(ctx context.Context, addr string) error {
 // The error of a connection that ended the way it should is forgotten: it is
 // not a failure of the peer.
 func (b *Peer) setLastError(err error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.lastErr = err
+	if err == nil {
+		b.failures.Heal(peerConnection)
+		return
+	}
+	b.failures.Fail(peerConnection, err)
 }
 
 // Epoch returns the generation of the stream the source is part of.
@@ -187,11 +201,24 @@ func (b *Peer) setLastAck(t time.Time) {
 	b.lastAck = t
 }
 
-// LastError returns the error the last connection ended with.
+// LastError returns the failure of the peer that is not over yet.
+//
+// It is nil while the peer has no such failure: a connection that works again
+// ends the failure of the connection that broke.
 func (b *Peer) LastError() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.lastErr
+	entry, ok := b.failures.Current()
+	if !ok {
+		return nil
+	}
+	return entry.Err
+}
+
+// LastErrorAt returns the time of the last failure of the peer.
+//
+// The time stays when the failure is over: it tells when the peer ran into
+// trouble the last time.
+func (b *Peer) LastErrorAt() time.Time {
+	return b.failures.LastAt()
 }
 
 // LastAck returns the time of the last acknowledgement the peer sent.
@@ -493,6 +520,9 @@ func (sess *peerSession) handshake(ctx context.Context) error {
 	sess.b.sourceEpoch = ack.Epoch
 	sess.b.sess = sess
 	sess.b.mu.Unlock()
+	// The peer is on the line: the failure of the connection that broke is
+	// over.
+	sess.b.failures.Heal(peerConnection)
 	if sess.b.cfg.Mode == ModeFull && !sess.b.needsSnapshot() {
 		// The sink stopped wanting a copy while the connection was opened:
 		// the session ends and the peer comes back later.

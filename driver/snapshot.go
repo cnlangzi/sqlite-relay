@@ -128,9 +128,12 @@ func (d *Driver) snapshot(ctx context.Context, dst string, mode snapshotMode) (*
 		var snap *Snapshot
 		snap, err = d.snapshotOnce(ctx, dst, mode)
 		if err == nil {
+			// The snapshot came out: the failure of an earlier snapshot is
+			// over.
+			d.heal(driverSnapshot)
 			return snap, nil
 		}
-		d.recordSnapshotError(err)
+		d.fail(driverSnapshot, err)
 	}
 	return nil, fmt.Errorf("driver: snapshot failed after %d attempts: %w", d.cfg.SnapshotRetries, err)
 }
@@ -556,13 +559,6 @@ func (d *Driver) holdMark() {
 	if d.markHook != nil {
 		d.markHook()
 	}
-}
-
-// recordSnapshotError remembers why a snapshot attempt failed.
-func (d *Driver) recordSnapshotError(err error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.lastErr = err
 }
 
 // readBaseline reads the state of the database file that a copy has to match.

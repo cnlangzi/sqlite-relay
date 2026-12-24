@@ -33,7 +33,28 @@ import (
 
 	"github.com/cnlangzi/sqlite-relay/internal/conn"
 	"github.com/cnlangzi/sqlite-relay/internal/diskfree"
+	"github.com/cnlangzi/sqlite-relay/internal/failure"
 	"github.com/cnlangzi/sqlite-relay/internal/wal"
+)
+
+// The kinds of the failures of the driver.
+//
+// A failure belongs to the operation it happened in: the failure is over when
+// an operation of the same kind worked once.
+type driverKind int
+
+const (
+	// driverCheckpoint is the kind of the failures of the checkpoints.
+	driverCheckpoint driverKind = iota
+	// driverInvariant is the kind of the failures of the invariants of the
+	// managed connections.
+	driverInvariant
+	// driverReclaim is the kind of the failures of the reclaims.
+	driverReclaim
+	// driverSnapshot is the kind of the failures of the snapshots.
+	driverSnapshot
+	// driverHook is the kind of the failures of the WAL hook.
+	driverHook
 )
 
 // ErrSnapshotRequired reports that the increments of the primary database
@@ -319,11 +340,12 @@ type Driver struct {
 	ckptStats     CheckpointStats
 	reclaimStats  ReclaimStats
 	fatalErr      error
-	lastErr       error
-	hookPanics    int
-	seq           uint64
-	walHighWater  int64
-	lastReclaim   time.Time
+	// failures holds the failures of the driver that are not over yet.
+	failures     failure.Tracker[driverKind]
+	hookPanics   int
+	seq          uint64
+	walHighWater int64
+	lastReclaim  time.Time
 	// reclaimSkipped reports that the last reclaim was skipped because a
 	// snapshot held the log: the attempt took no write lock and the next
 	// attempt may run on the next round.
@@ -851,9 +873,10 @@ func (d *Driver) Stats() Stats {
 		Reclaim:              d.reclaimStats,
 		HookPanics:           d.hookPanics,
 	}
-	if d.lastErr != nil {
-		st.LastError = d.lastErr.Error()
+	if entry, ok := d.failures.Current(); ok {
+		st.LastError = entry.Err.Error()
 	}
+	st.LastErrorAt = d.failures.LastAt()
 	return st
 }
 
@@ -1517,7 +1540,10 @@ func (d *Driver) tick() {
 	// set wal_autocheckpoint on a managed connection replaced the WAL hook
 	// of that connection and the driver has to report that.
 	if err := d.checkInvariants(); err != nil {
-		d.recordError(err)
+		d.fail(driverInvariant, err)
+	} else {
+		// The invariants hold: the failure of an earlier round is over.
+		d.heal(driverInvariant)
 	}
 	if log := d.noteBoundary(ctx); log >= 0 {
 		if d.Capturing() && uint64(log) > d.cursorPosition().Frame {
@@ -1525,7 +1551,7 @@ func (d *Driver) tick() {
 		}
 	}
 	if _, err := d.runCheckpoint(ctx); err != nil {
-		d.recordError(err)
+		d.fail(driverCheckpoint, err)
 	}
 	if !limited {
 		d.maybeReclaim(ctx)
@@ -1652,7 +1678,7 @@ func (d *Driver) maybeLimitReclaim(ctx context.Context) bool {
 		d.nextForce = time.Now().Add(d.cfg.ReclaimInterval)
 		d.mu.Unlock()
 	}
-	d.recordError(fmt.Errorf("driver: the write-ahead log holds %d bytes, the limit is %d bytes and the reclaim did not free the space", size, d.cfg.WALMaxBytes))
+	d.fail(driverReclaim, fmt.Errorf("driver: the write-ahead log holds %d bytes, the limit is %d bytes and the reclaim did not free the space", size, d.cfg.WALMaxBytes))
 	return true
 }
 
@@ -1672,7 +1698,15 @@ func (d *Driver) noteReclaim(res reclaimResult, err error) {
 	}
 	d.mu.Unlock()
 	d.setReclaimStats(res)
-	d.recordError(err)
+	if err != nil {
+		d.fail(driverReclaim, err)
+		return
+	}
+	if res.Done {
+		// The reclaim gave the space of the log back: the failure of an
+		// earlier reclaim is over.
+		d.heal(driverReclaim)
+	}
 }
 
 // setReclaimStats remembers the result of the last attempt to give the WAL
@@ -1690,12 +1724,18 @@ func (d *Driver) setReclaimStats(res reclaimResult) {
 	}
 }
 
-// recordError remembers the last error of the driver.
-func (d *Driver) recordError(err error) {
+// fail remembers a failure of the driver.
+//
+// The kind names the operation the failure belongs to: the failure is over
+// when an operation of that kind worked.
+func (d *Driver) fail(kind driverKind, err error) {
 	if err == nil {
 		return
 	}
-	d.mu.Lock()
-	d.lastErr = err
-	d.mu.Unlock()
+	d.failures.Fail(kind, err)
+}
+
+// heal ends the failure of the kind: an operation of that kind worked.
+func (d *Driver) heal(kind driverKind) {
+	d.failures.Heal(kind)
 }

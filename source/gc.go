@@ -36,7 +36,10 @@ func (p *Peer) gcLoop(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			p.setError(err)
+			p.fail(sourceCollect, err)
+		} else {
+			// The collection worked: the failure of an earlier round is over.
+			p.heal(sourceCollect)
 		}
 		// The stream of the segments is given up when a transaction does not
 		// fit into the spool: it never will.
@@ -44,7 +47,7 @@ func (p *Peer) gcLoop(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			p.setError(err)
+			p.fail(sourceCollect, err)
 		}
 	}
 }

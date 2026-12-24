@@ -341,9 +341,11 @@ func TestHookIsRestoredAfterAutocheckpoint(t *testing.T) {
 // connection whose automatic checkpoint was switched on.
 //
 // The connection replaced the WAL hook of the driver: the commits of the
-// business do not reach the consumer any more.
+// business do not reach the consumer any more. The driver puts the hook back
+// and the failure is over when the invariant holds again.
 func TestTheDriverReportsABrokenInvariant(t *testing.T) {
-	d, db, _ := newTestDriver(t)
+	// The rounds of the driver do not run: the test drives them.
+	d, db, _ := newTestDriver(t, WithScanInterval(time.Hour))
 	createTable(t, db)
 
 	conn, err := db.Conn(context.Background())
@@ -356,17 +358,21 @@ func TestTheDriverReportsABrokenInvariant(t *testing.T) {
 	}
 
 	// The driver checks the invariants of its connections on every round.
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if st := d.Stats(); st.LastError != "" {
-			if !contains(st.LastError, "wal_autocheckpoint") {
-				t.Fatalf("the driver reports %q, want the automatic checkpoint", st.LastError)
-			}
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	d.tick()
+	st := d.Stats()
+	if !contains(st.LastError, "wal_autocheckpoint") {
+		t.Fatalf("the driver reports %q, want the automatic checkpoint", st.LastError)
 	}
-	t.Fatalf("the driver did not report the automatic checkpoint: %+v", d.Stats())
+	if st.LastErrorAt.IsZero() {
+		t.Error("the driver does not remember when the invariant broke")
+	}
+
+	// The driver put the hook back: the invariant holds again and the
+	// failure is over.
+	d.tick()
+	if st := d.Stats(); st.LastError != "" {
+		t.Errorf("the driver holds the failure %q although the invariant holds again", st.LastError)
+	}
 }
 
 // TestCaptureAckOfAnOlderGenerationIsIgnored checks that a late

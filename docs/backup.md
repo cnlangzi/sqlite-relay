@@ -454,7 +454,8 @@ stream and a new baseline is one automatic step.
 | `Attempts` | the number of the connections the backup opened since it started |
 | `ApplyErrors` | the number of the transactions that could not be applied to the backup database |
 | `CorruptSegments` | the number of the segments that did not hold what they said |
-| `LastError` | the description of the last failure |
+| `LastError` | the failure of the backup that is not over yet |
+| `LastErrorAt` | when the last failure of the backup happened |
 | `LastSnapshot` | the time of the last snapshot that was installed |
 | `LastSnapshotBytes` | the size of the last snapshot that was installed |
 | `Snapshots` | the number of the snapshots that were installed |

@@ -324,8 +324,13 @@ func TestPeerReconnectsWithTheAppliedSequence(t *testing.T) {
 	if !waitFor(t, 5*time.Second, func() bool { return srv.helloCount() == 2 }) {
 		t.Fatal("the peer did not connect again")
 	}
-	if b.LastError() == nil {
-		t.Error("the peer did not remember the error of the broken connection")
+	// The connection works again: the failure of the broken one is over. The
+	// time of the failure stays.
+	if !waitFor(t, 5*time.Second, func() bool { return b.LastError() == nil }) {
+		t.Errorf("the peer holds the error %v of a connection that works again", b.LastError())
+	}
+	if b.LastErrorAt().IsZero() {
+		t.Error("the peer does not remember when the broken connection failed")
 	}
 	hello, ok := srv.lastHello()
 	if !ok {

@@ -25,6 +25,8 @@ func (d *Driver) walHook(dbName string, frames int) (rc int) {
 	}()
 	d.noteWALFrames(frames)
 	d.announce(Notification{DBName: dbName, Frames: frames})
+	// The hook worked: the failure of an earlier panic is over.
+	d.heal(driverHook)
 	return 0
 }
 
@@ -69,11 +71,14 @@ func (d *Driver) notify(n Notification) {
 }
 
 // recordHookPanic remembers a panic that happened inside the WAL hook.
+//
+// The panic is counted for ever: the count tells how many commits ran into
+// it. The failure is over when a commit runs the hook without a panic.
 func (d *Driver) recordHookPanic(r any) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	d.hookPanics++
-	d.lastErr = &hookPanicError{value: r}
+	d.mu.Unlock()
+	d.fail(driverHook, &hookPanicError{value: r})
 }
 
 // hookPanicError reports a panic that was caught inside the WAL hook.

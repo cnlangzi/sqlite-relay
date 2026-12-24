@@ -59,7 +59,7 @@ func (p *Peer) isolateStuckPeers(ctx context.Context) {
 	}
 	acks, err := p.sp.PeerAcks()
 	if err != nil {
-		p.setError(err)
+		p.fail(sourcePeer, err)
 		return
 	}
 	epoch := p.sp.Epoch()
@@ -168,12 +168,12 @@ func (p *Peer) isolatePeer(ctx context.Context, peerID string) {
 	err := p.collect(ctx)
 	p.collectMu.Unlock()
 	if err != nil {
-		p.setFailure(err)
+		p.failOperation(sourceCollect, err)
 	}
 
 	// The transactions that did not fit into the spool are written again.
 	if _, err := p.moveCapture(ctx); err != nil {
-		p.setFailure(err)
+		p.failOperation(sourceCapture, err)
 	}
 
 	// The session of the peer ends: a write that blocks does not hold the

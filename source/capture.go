@@ -35,6 +35,13 @@ func (p *Peer) captureLoop(ctx context.Context) {
 		}
 		err := p.captureRound(ctx)
 		if err == nil {
+			// The round worked: the failure of an earlier round is over. The
+			// capture stands still while the runtime protects the primary
+			// database: a round that returns without an error then says
+			// nothing about the capture.
+			if p.drv.Capturing() {
+				p.heal(sourceCapture)
+			}
 			continue
 		}
 		if ctx.Err() != nil {
@@ -56,14 +63,14 @@ func (p *Peer) handleRoundError(ctx context.Context, err error) {
 		// The transaction does not fit into the spool and it never will: the
 		// stream is given up.
 		if rerr := p.abandonStream(ctx, err); rerr != nil {
-			p.setError(rerr)
+			p.fail(sourceCapture, rerr)
 		}
 	case errors.Is(err, driver.ErrSnapshotRequired), errors.Is(err, errStreamBroken):
 		if rerr := p.breakStream(ctx, err); rerr != nil {
-			p.setError(rerr)
+			p.fail(sourceCapture, rerr)
 		}
 	default:
-		p.setError(err)
+		p.fail(sourceCapture, err)
 	}
 }
 
@@ -357,7 +364,7 @@ func (p *Peer) capturedByThisRun(ack spool.Ack) bool {
 func (p *Peer) changeCounters() (primary, stream changeCounter) {
 	value, err := p.drv.ChangeCounter()
 	if err != nil {
-		p.setError(err)
+		p.fail(sourceCapture, err)
 		return changeCounter{}, streamChangeCounter(p.sp)
 	}
 	return changeCounter{value: value, known: true}, streamChangeCounter(p.sp)
@@ -450,13 +457,23 @@ func (p *Peer) setPending(txs []spool.Tx, err error) {
 	}
 	if err != nil {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			p.lastErr = err
+			p.failures.Fail(sourceSpool, err)
 		}
 		return
 	}
-	if errors.Is(p.lastErr, spool.ErrSpoolFull) {
-		p.lastErr = nil
-	}
+	// The transactions fit into the spool: the failure of the spool is over.
+	p.failures.Heal(sourceSpool)
+}
+
+// dropPending forgets the transactions that did not fit into the spool.
+//
+// The transactions belong to a stream that is gone: they are given up with it
+// and the failure of the spool stays until a write works again.
+func (p *Peer) dropPending() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pending = nil
+	p.spoolFull = false
 }
 
 // setTxTooLarge remembers the size of the transaction that did not fit into
@@ -620,7 +637,7 @@ func (p *Peer) giveUpStream(ctx context.Context, cause error) error {
 
 	// The transactions that did not fit into the spool belong to the stream
 	// that is gone.
-	p.setPending(nil, nil)
+	p.dropPending()
 
 	p.mu.Lock()
 	p.abandons++

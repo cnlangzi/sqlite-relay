@@ -37,9 +37,36 @@ import (
 	"time"
 
 	"github.com/cnlangzi/sqlite-relay/driver"
+	"github.com/cnlangzi/sqlite-relay/internal/failure"
 	"github.com/cnlangzi/sqlite-relay/protocol"
 	"github.com/cnlangzi/sqlite-relay/snapshot"
 	"github.com/cnlangzi/sqlite-relay/spool"
+)
+
+// The kinds of the failures of the runtime.
+//
+// A failure belongs to the operation it happened in: the failure is over when
+// an operation of the same kind worked once.
+type sourceKind int
+
+const (
+	// sourceCapture is the kind of the failures of the capture of the
+	// increments of the primary database.
+	sourceCapture sourceKind = iota
+	// sourceSpool is the kind of the failures of the writes into the spool.
+	sourceSpool
+	// sourceCollect is the kind of the failures of the collection of the
+	// segments.
+	sourceCollect
+	// sourceSnapshot is the kind of the failures of the snapshots.
+	sourceSnapshot
+	// sourceProtect is the kind of the failures of the protection of the
+	// primary database.
+	sourceProtect
+	// sourcePeer is the kind of the failures of the peers.
+	sourcePeer
+	// sourceClose is the kind of the failures of the close of the runtime.
+	sourceClose
 )
 
 // Defaults of the configuration.
@@ -216,8 +243,12 @@ type Stats struct {
 	SnapshotReason string
 	// Abandons is the number of the streams the runtime gave up.
 	Abandons uint64
-	// LastError is the description of the last failure.
+	// LastError is the description of the failure that is not over yet. It is
+	// empty while the runtime has no such failure.
 	LastError string
+	// LastErrorAt is the time of the last failure. It stays when the failure
+	// is over.
+	LastErrorAt time.Time
 }
 
 // Peer is the primary end of a relay.
@@ -297,8 +328,8 @@ type Peer struct {
 	snapshotReason string
 	// abandons is the number of the streams the runtime gave up.
 	abandons uint64
-	// lastErr is the error of the last failure.
-	lastErr error
+	// failures holds the failures of the runtime that are not over yet.
+	failures failure.Tracker[sourceKind]
 	// ackSeq holds the sequence number that was written into the
 	// acknowledgement of every peer of the spool.
 	ackSeq map[string]uint64
@@ -547,10 +578,14 @@ func (p *Peer) Stats() Stats {
 		Capturing:        p.drv.Capturing(),
 		Abandons:         p.abandons,
 	}
-	if p.lastErr != nil {
-		st.LastError = p.lastErr.Error()
-	}
 	p.mu.Unlock()
+
+	// The failure that is not over yet is the one the operator has to look
+	// at: the failures of the other operations are over.
+	if entry, ok := p.failures.Current(); ok {
+		st.LastError = entry.Err.Error()
+	}
+	st.LastErrorAt = p.failures.LastAt()
 
 	// The state of the pause is read outside of the lock of the runtime: the
 	// lock of the pause comes before the lock of the runtime.
@@ -721,7 +756,7 @@ func (p *Peer) Close() error {
 		ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
 		defer cancel()
 		if err := p.finishStream(ctx); err != nil {
-			p.setError(err)
+			p.fail(sourceClose, err)
 		}
 		// The file of the baseline is gone: the disk holds nothing of the
 		// stream any more.
@@ -871,29 +906,32 @@ func (p *Peer) clearSnapshotRequired() {
 	p.snapshotReason = ""
 }
 
-// setError remembers the error of the last failure.
-func (p *Peer) setError(err error) {
+// fail remembers a failure of the runtime.
+//
+// The kind names the operation the failure belongs to: the failure is over
+// when an operation of that kind worked.
+func (p *Peer) fail(kind sourceKind, err error) {
 	if err == nil {
 		return
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.lastErr = err
+	p.failures.Fail(kind, err)
 }
 
-// setFailure remembers the error of a failure.
+// failOperation remembers a failure of an operation of the runtime.
 //
 // A context that ended is not a failure of the runtime: the watchdog bounds
 // its work with a deadline and the round of the capture is cancelled when the
 // runtime stops.
-func (p *Peer) setFailure(err error) {
-	if err == nil {
-		return
-	}
+func (p *Peer) failOperation(kind sourceKind, err error) {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return
 	}
-	p.setError(err)
+	p.fail(kind, err)
+}
+
+// heal ends the failure of the kind: an operation of that kind worked.
+func (p *Peer) heal(kind sourceKind) {
+	p.failures.Heal(kind)
 }
 
 // toDriverPos turns the position of the spool into the position of the
