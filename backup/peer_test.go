@@ -212,6 +212,14 @@ func TestPeerAsksForANewSnapshotWhenTheStreamIsBroken(t *testing.T) {
 	if p.Stats().SnapshotRequired == 0 {
 		t.Error("the backup did not ask for a snapshot")
 	}
+	// The backup holds a new baseline: the failure of the old one is over.
+	// The time of the failure stays.
+	if !waitFor(t, func() bool { return p.Stats().LastError == "" }) {
+		t.Errorf("the backup holds the failure %q although it holds a new baseline", p.Stats().LastError)
+	}
+	if p.Stats().LastErrorAt.IsZero() {
+		t.Error("the backup does not remember when the baseline broke")
+	}
 }
 
 func TestPeerStaysResumableWhenTheSourceDoesNotAnswerThePause(t *testing.T) {

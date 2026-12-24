@@ -598,6 +598,8 @@ checkpoint, the reclaim and the failure of the driver.
 | `WALUnackedBytes` | the bytes the log holds that the consumer did not acknowledge |
 | `WALMaxBytes` | the size of the log above which the driver gives the space of the log back |
 | `ReclaimWriteLocks` | the number of times a reclaim took the write lock of the database |
+| `LastError` | the failure of the driver that is not over yet |
+| `LastErrorAt` | when the last failure of the driver happened |
 
 The counters tell how the commits of the primary database reached the
 consumer. A notification that the full channel did not take costs a wake-up:
@@ -611,18 +613,28 @@ the log at the moment the statistics are taken. The two agree unless the log
 moved between the two reads. The frames of a transaction that did not commit
 are in neither of them.
 
-`LastError` holds the failure of the driver itself: a broken invariant of a
-managed connection, a checkpoint that failed, a panic in the WAL hook, a
-snapshot that did not come out, a log that grew over its limit. It is the
-state of the driver and not the history of every failure it ran into: a
-failure of the business that is over does not go there. It is empty while the
-driver has no such failure.
+`LastError` holds the failure of the driver itself that is not over yet: a
+broken invariant of a managed connection, a checkpoint that failed, a panic in
+the WAL hook, a snapshot that did not come out, a log that grew over its
+limit. It is empty while the driver has no such failure.
 
-A reclaim that gave up is a failure of the business that is over. A reader
-held the log, or the consumer did not acknowledge the frames in time. The
-log is given back when the reclaim interval has passed and the outcome of the
-attempt is reported in `Stats.Reclaim` with `Done`, `Reason`, `Stall` and
-`At`. A reclaim that works does not clear `LastError`.
+A failure belongs to the operation it happened in: the failure is over when
+an operation of the same kind worked once. A checkpoint that works does not
+clear the failure of a snapshot that did not come out. A reclaim that gave
+the space of the log back clears the failure of the log that grew over its
+limit.
+
+`LastErrorAt` is the time of the last failure of the driver. The time stays
+when the failure is over: it tells when the driver ran into trouble the last
+time.
+
+A reclaim that gave up because the business was busy is not a failure of the
+driver. A reader held the log, or the consumer did not acknowledge the frames
+in time. The log is given back when the reclaim interval has passed and the
+outcome of the attempt is reported in `Stats.Reclaim` with `Done`, `Reason`,
+`Stall` and `At`. A log that grew over its limit is a failure of the driver:
+it is over when the log is below its limit again or when a reclaim gives the
+space of the log back.
 
 ## Not supported
 

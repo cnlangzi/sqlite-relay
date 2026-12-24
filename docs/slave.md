@@ -338,7 +338,8 @@ skipped.
 | `Attempts` | the number of the connections the replica opened since it started |
 | `ApplyErrors` | the number of the transactions that could not be applied to the replica |
 | `CorruptSegments` | the number of the segments that did not hold what they said |
-| `LastError` | the description of the last failure |
+| `LastError` | the failure of the replica that is not over yet |
+| `LastErrorAt` | when the last failure of the replica happened |
 | `LastSnapshot` | the time of the last snapshot that was installed |
 | `LastSnapshotBytes` | the size of the last snapshot that was installed |
 | `Snapshots` | the number of the snapshots that were installed |

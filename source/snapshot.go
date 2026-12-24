@@ -52,9 +52,11 @@ func (s *snapshotProvider) Snapshot(ctx context.Context) (protocol.SnapshotMeta,
 	if protocol.SnapshotMode(ctx) == protocol.ModeFull {
 		meta, r, err := s.p.prod.Copy(ctx)
 		if err != nil {
-			s.p.setError(err)
+			s.p.fail(sourceSnapshot, err)
 			return meta, r, err
 		}
+		// The copy came out: the failure of an earlier snapshot is over.
+		s.p.heal(sourceSnapshot)
 		return meta, r, nil
 	}
 	// The peer claims the probe: one peer holds it and it proves that the
@@ -68,9 +70,11 @@ func (s *snapshotProvider) Snapshot(ctx context.Context) (protocol.SnapshotMeta,
 		// The snapshot did not come out: the probe is given back and the next
 		// peer may take the baseline.
 		s.p.releaseProbe(peerID)
-		s.p.setError(err)
+		s.p.fail(sourceSnapshot, err)
 		return meta, r, err
 	}
+	// The snapshot came out: the failure of an earlier snapshot is over.
+	s.p.heal(sourceSnapshot)
 	// The anchor opened the capture of the driver: the runtime may not
 	// capture while it is paused.
 	if err := s.p.afterAnchor(protocol.SnapshotPeer(ctx)); err != nil {

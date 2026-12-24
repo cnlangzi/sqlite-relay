@@ -193,6 +193,71 @@ func TestSourceRemembersTheErrorOfTheLastConnection(t *testing.T) {
 	}
 }
 
+// TestTheSourceForgetsTheFailureOfAConnectionThatWorksAgain checks that the
+// failure of the source is over when a peer is on the line again.
+func TestTheSourceForgetsTheFailureOfAConnectionThatWorksAgain(t *testing.T) {
+	cfg := testConfig(t)
+	src := &fakeSource{}
+	addr, source, _ := startSource(t, cfg, src)
+
+	// A peer that does not prove itself: the connection fails.
+	cl := dialClient(t, addr)
+	cl.write(testHello(t, cfg, "the token of another deployment"))
+	cl.readUntilClose()
+	if !waitFor(t, 5*time.Second, func() bool { return source.LastError() != nil }) {
+		t.Fatal("the source did not remember the error of the connection")
+	}
+	at := source.LastErrorAt()
+	if at.IsZero() {
+		t.Fatal("the source does not remember when the connection failed")
+	}
+
+	// A peer that proves itself: the failure is over.
+	cl = dialClient(t, addr)
+	cl.write(testHello(t, cfg, testToken))
+	if _, _, err := cl.read(); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if !waitFor(t, 5*time.Second, func() bool { return source.LastError() == nil }) {
+		t.Errorf("the source holds the error %v although a peer is on the line", source.LastError())
+	}
+	if !source.LastErrorAt().Equal(at) {
+		t.Errorf("the source holds the time %v of the failure, want %v", source.LastErrorAt(), at)
+	}
+}
+
+// TestTheSourceForgetsTheFailureOfTheSessionThatWasReplaced checks that the
+// session that a newer session of the same peer replaced does not report a
+// failure.
+//
+// The peer comes back: the source ends the session it had and the peer is on
+// the line with the new one.
+func TestTheSourceForgetsTheFailureOfTheSessionThatWasReplaced(t *testing.T) {
+	cfg := testConfig(t)
+	src := &fakeSource{}
+	addr, source, _ := startSource(t, cfg, src)
+
+	// The peer is on the line.
+	cl := dialClient(t, addr)
+	cl.write(testHelloOf(t, cfg, "peer-1", testToken))
+	if _, _, err := cl.read(); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+
+	// The peer comes back: the source ends the session it had.
+	cl2 := dialClient(t, addr)
+	cl2.write(testHelloOf(t, cfg, "peer-1", testToken))
+	if _, _, err := cl2.read(); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	// The old session is over: its failure is not the one of the peer.
+	cl.readUntilClose()
+
+	if err := source.LastError(); err != nil {
+		t.Errorf("the source holds the error %v although the peer is on the line", err)
+	}
+}
+
 func TestSourceRemembersTheResyncOfThePeer(t *testing.T) {
 	cfg := testConfig(t)
 	src := &fakeSource{}

@@ -3,6 +3,7 @@ package source
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -406,6 +407,48 @@ func TestCaptureStandsStillWhenTheSpoolIsFull(t *testing.T) {
 	}
 	if !waitFor(t, func() bool { return p.Stats().CapturedSeq > st.CapturedSeq }) {
 		t.Errorf("the runtime captured %d transactions, want more than %d", p.Stats().CapturedSeq, st.CapturedSeq)
+	}
+	// The spool has room again: the failure of the spool is over. The time
+	// of the failure stays.
+	if !waitFor(t, func() bool { return p.Stats().LastError == "" }) {
+		t.Errorf("the runtime reports the failure %q although the spool has room again", p.Stats().LastError)
+	}
+	if p.Stats().LastErrorAt.IsZero() {
+		t.Error("the runtime does not remember when the spool was full")
+	}
+}
+
+// TestTheFailureOfTheSnapshotStaysWhenTheCaptureWorks checks that a capture
+// that works does not clear the failure of a snapshot that did not come out.
+//
+// The failure belongs to the operation it happened in: a capture that works
+// says nothing about the snapshots.
+func TestTheFailureOfTheSnapshotStaysWhenTheCaptureWorks(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(t, dir)
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+
+	p := startPeer(t, cfg)
+	createTable(t, d)
+
+	// The snapshot of a peer did not come out.
+	p.fail(sourceSnapshot, errors.New("the snapshot did not come out"))
+	if st := p.Stats(); st.LastError == "" {
+		t.Fatal("the runtime does not report the failure of the snapshot")
+	}
+
+	// The capture works: the failure of the snapshot stays.
+	insert(t, d, "a")
+	if !waitFor(t, func() bool { return p.Stats().CapturedSeq > 0 }) {
+		t.Fatal("the runtime did not capture the increment")
+	}
+	st := p.Stats()
+	if !strings.Contains(st.LastError, "the snapshot did not come out") {
+		t.Errorf("the runtime reports %q, want the failure of the snapshot", st.LastError)
+	}
+	if st.LastErrorAt.IsZero() {
+		t.Error("the runtime does not remember when the snapshot failed")
 	}
 }
 

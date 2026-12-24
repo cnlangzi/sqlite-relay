@@ -555,7 +555,8 @@ losses within one generation of the log.
 | `SnapshotRequired` | the stream is broken and the peers need a new baseline |
 | `SnapshotReason` | why the stream is broken |
 | `Abandons` | the number of the streams the runtime gave up |
-| `LastError` | the description of the last failure |
+| `LastError` | the failure of the runtime that is not over yet |
+| `LastErrorAt` | when the last failure of the runtime happened |
 
 Every entry of `Peers` is a `PeerStat`. `PeerStat.Mode` tells the mode the
 peer joined in: `incremental` for a peer that applies the stream and `full`

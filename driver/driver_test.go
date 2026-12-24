@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -262,6 +263,47 @@ func TestHookPanicDoesNotFailTheCommit(t *testing.T) {
 	changes := scanAll(t, d)
 	if len(changes) != 2 {
 		t.Fatalf("got %d changes, want 2", len(changes))
+	}
+}
+
+// TestTheFailureOfTheDriverIsOverWhenTheOperationWorks checks that the
+// failure of the driver is over when the operation it belongs to works.
+//
+// A failure belongs to the operation it happened in: a checkpoint that works
+// does not clear the failure of a snapshot that did not come out.
+func TestTheFailureOfTheDriverIsOverWhenTheOperationWorks(t *testing.T) {
+	d, db, _ := newTestDriver(t)
+	createTable(t, db)
+
+	// The snapshot of the driver did not come out.
+	d.fail(driverSnapshot, errors.New("driver: the snapshot did not come out"))
+	st := d.Stats()
+	if st.LastError == "" {
+		t.Fatal("the driver does not report the failure of the snapshot")
+	}
+	at := st.LastErrorAt
+	if at.IsZero() {
+		t.Fatal("the driver does not remember when the failure happened")
+	}
+
+	// A checkpoint that works does not clear the failure of the snapshot.
+	if _, err := d.checkpoint(context.Background(), "PASSIVE"); err != nil {
+		t.Fatalf("checkpoint: %v", err)
+	}
+	if st := d.Stats(); st.LastError == "" {
+		t.Error("the checkpoint cleared the failure of the snapshot")
+	}
+
+	// A snapshot that works ends the failure.
+	if _, err := d.Snapshot(context.Background(), filepath.Join(t.TempDir(), "snapshot.db")); err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	st = d.Stats()
+	if st.LastError != "" {
+		t.Errorf("the driver holds the failure %q after a snapshot that worked", st.LastError)
+	}
+	if !st.LastErrorAt.Equal(at) {
+		t.Errorf("the driver holds the time %v of the failure, want %v", st.LastErrorAt, at)
 	}
 }
 

@@ -14,7 +14,17 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cnlangzi/sqlite-relay/internal/failure"
 	"github.com/cnlangzi/sqlite-relay/segment"
+)
+
+// The kinds of the failures of a source.
+type sourceKind int
+
+const (
+	// sourceConnection is the kind of the failures of the connections of the
+	// peers.
+	sourceConnection sourceKind = iota
 )
 
 // errSessionEnded reports that the session of a connection is over.
@@ -78,8 +88,10 @@ type Source struct {
 	live map[*sourceSession]struct{}
 	// nextID names the sessions: a peer that comes back takes the place of
 	// the session it had and the two are told apart.
-	nextID  uint64
-	lastErr error
+	nextID uint64
+
+	// failures holds the failures of the source that are not over yet.
+	failures failure.Tracker[sourceKind]
 	// sessions counts the sessions the source accepted.
 	sessions uint64
 	// resyncs counts the resyncs the source asked the peers for.
@@ -178,11 +190,24 @@ func (s *Source) PeerAcks() []PeerAck {
 	return out
 }
 
-// LastError returns the error the last connection ended with.
+// LastError returns the failure of the source that is not over yet.
+//
+// It is nil while the source has no such failure: a peer that is on the line
+// again ends the failure of the connection that broke.
 func (s *Source) LastError() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.lastErr
+	entry, ok := s.failures.Current()
+	if !ok {
+		return nil
+	}
+	return entry.Err
+}
+
+// LastErrorAt returns the time of the last failure of the source.
+//
+// The time stays when the failure is over: it tells when the source ran into
+// trouble the last time.
+func (s *Source) LastErrorAt() time.Time {
+	return s.failures.LastAt()
 }
 
 // Connected reports whether a peer is on the line.
@@ -291,10 +316,24 @@ func (s *Source) serveConn(ctx context.Context, c net.Conn) error {
 	defer s.clearSession(sess)
 	defer func() { _ = sess.conn.Close() }()
 	err := sess.run(ctx)
-	s.mu.Lock()
-	s.lastErr = err
-	s.mu.Unlock()
+	if err != nil && !s.replaced(sess) {
+		s.failures.Fail(sourceConnection, err)
+	}
 	return err
+}
+
+// replaced reports whether a newer session of the peer took over.
+//
+// The session that was replaced does not report a failure: the peer is on the
+// line with the newer session and its failure is the one that counts.
+func (s *Source) replaced(sess *sourceSession) bool {
+	if sess.peerID == "" {
+		// The session did not prove itself: it never served a peer.
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.byPeer[sess.peerID] != sess
 }
 
 // addSession remembers the session of a connection that runs.
@@ -606,6 +645,9 @@ func (sess *sourceSession) run(ctx context.Context) error {
 	if err := sess.handshake(ctx); err != nil {
 		return err
 	}
+	// The peer is on the line: the failure of the connection that broke is
+	// over.
+	sess.src.failures.Heal(sourceConnection)
 
 	var wg sync.WaitGroup
 	wg.Add(3)

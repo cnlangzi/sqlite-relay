@@ -119,9 +119,18 @@ func (r *Runner) CorruptSegments() uint64 {
 	return r.proto.CorruptSegments()
 }
 
-// LastError returns the error the last connection ended with.
+// LastError returns the failure of the connection that is not over yet.
+//
+// It is nil while the relay has no such failure.
 func (r *Runner) LastError() error {
 	return r.proto.LastError()
+}
+
+// LastErrorAt returns the time of the last failure of the connection.
+//
+// The time stays when the failure is over.
+func (r *Runner) LastErrorAt() time.Time {
+	return r.proto.LastErrorAt()
 }
 
 // backoff returns the delay before the next connection attempt.

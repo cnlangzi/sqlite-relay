@@ -514,6 +514,8 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `source.Peer.Stats().Driver` (`driver.Stats`) | `WALUnackedBytes` | the bytes the log holds that the consumer did not acknowledge |
 | `source.Peer.Stats().Driver` (`driver.Stats`) | `WALLiveBytes` | the bytes the frames of the generation of the log that is alive hold |
 | `source.Peer.Stats().Driver` (`driver.Stats`) | `DiskFreeBytes` | the bytes that are left on the volume of the primary database |
+| `source.Peer.Stats().Driver` (`driver.Stats`) | `LastError` | the failure of the driver that is not over yet |
+| `source.Peer.Stats().Driver` (`driver.Stats`) | `LastErrorAt` | when the last failure of the driver happened |
 | `source.Peer.Stats()` | `Capturing` | the runtime captures the increments of the primary database |
 | `source.Peer.Stats()` | `Paused` | the relay to the peers is paused by the operator |
 | `source.Peer.Stats()` | `Protected` | the runtime protects the primary database: the admission is closed and the capture is closed |
@@ -527,12 +529,14 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `source.Peer.Stats()` | `Abandons` | the streams the runtime gave up |
 | `source.Peer.Stats()` | `Resyncs` | the resyncs the source asked the peers for |
 | `source.Peer.Stats()` | `Connected` | at least one peer is on the line |
-| `source.Peer.Stats()` | `LastError` | the description of the last failure |
+| `source.Peer.Stats()` | `LastError` | the failure of the runtime that is not over yet |
+| `source.Peer.Stats()` | `LastErrorAt` | when the last failure of the runtime happened |
 | `backup.Peer.Stats()` | `Attempts` | the connections opened since the backup started |
 | `backup.Peer.Stats()` | `ApplyErrors` | the transactions that could not be applied |
 | `backup.Peer.Stats()` | `CorruptSegments` | the segments that did not hold what they said |
 | `backup.Peer.Stats()` | `SnapshotRequired` | the number of the times the backup asked for a snapshot |
-| `backup.Peer.Stats()` | `LastError` | the description of the last failure |
+| `backup.Peer.Stats()` | `LastError` | the failure of the backup that is not over yet |
+| `backup.Peer.Stats()` | `LastErrorAt` | when the last failure of the backup happened |
 | `slave.Peer.Stats()` | `Attempts` | the connections opened since the replica started |
 | `slave.Peer.Stats()` | `ApplyErrors` | the transactions that could not be applied |
 | `slave.Peer.Stats()` | `CorruptSegments` | the segments that did not hold what they said |
@@ -540,7 +544,8 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `slave.Peer.Stats()` | `Checkpoints` | the number of the checkpoints that were run |
 | `slave.Peer.Stats()` | `CheckpointBusy` | the number of the checkpoints a reader of the replica held up |
 | `slave.Peer.Stats()` | `WALBytes` | the size of the write-ahead log of the replica |
-| `slave.Peer.Stats()` | `LastError` | the description of the last failure |
+| `slave.Peer.Stats()` | `LastError` | the failure of the replica that is not over yet |
+| `slave.Peer.Stats()` | `LastErrorAt` | when the last failure of the replica happened |
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `Bytes` | the bytes the spool holds on the disk |
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `UnackedBytes` | the bytes of the published segments that no peer acknowledged |
 | `source.Peer.Stats().Spool` (`spool.Stats`) | `UnackedAge` | the age of the oldest segment that no peer acknowledged |

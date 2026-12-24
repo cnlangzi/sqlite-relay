@@ -78,12 +78,14 @@ func (p *Peer) PausePeers(ctx context.Context) error {
 	// The stream of the segments is gone: the epoch is raised, the segments
 	// are gone and the capture is closed. The peers need a new baseline.
 	if err := p.breakStreamLocked(ctx, errPeersPaused); err != nil {
-		p.setError(err)
+		p.fail(sourcePeer, err)
 		return err
 	}
 	// The transactions that did not fit into the spool belong to the stream
 	// that is gone: they may not enter the new one.
-	p.setPending(nil, nil)
+	p.dropPending()
+	// The pause worked: the failure of an earlier pause is over.
+	p.heal(sourcePeer)
 	return nil
 }
 
@@ -105,6 +107,8 @@ func (p *Peer) ResumePeers(ctx context.Context) error {
 	p.pauseOpMu.Lock()
 	defer p.pauseOpMu.Unlock()
 	p.setPaused(false)
+	// The resume worked: the failure of an earlier pause is over.
+	p.heal(sourcePeer)
 	return nil
 }
 
@@ -132,6 +136,9 @@ func (p *Peer) refuseWhenClosed(hook func(context.Context, string, protocol.Mode
 		if err := p.admitPeer(peerID, mode); err != nil {
 			return err
 		}
+		// The peer is admitted: the failure of a peer that was refused is
+		// over.
+		p.heal(sourcePeer)
 		if hook == nil {
 			return nil
 		}
@@ -139,7 +146,7 @@ func (p *Peer) refuseWhenClosed(hook func(context.Context, string, protocol.Mode
 			// The reason of the refusal of the hook stays on this side: the
 			// peer is told that the source is not ready and the operator sees
 			// the reason in the statistics of the runtime.
-			p.setError(err)
+			p.fail(sourcePeer, err)
 			return errNotReady
 		}
 		return nil

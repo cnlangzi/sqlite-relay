@@ -1005,6 +1005,107 @@ func TestTheReclaimThatGaveUpIsNotTheErrorOfTheDriver(t *testing.T) {
 	}
 }
 
+// TestTheFailureOfTheLogThatGrewOverItsLimitIsOverWhenAReclaimWorks checks
+// that the failure of a log that grew over its limit is over when a reclaim
+// gives the space of the log back.
+//
+// The failure belongs to the reclaim: a reclaim that works ends it. The time
+// of the failure stays.
+func TestTheFailureOfTheLogThatGrewOverItsLimitIsOverWhenAReclaimWorks(t *testing.T) {
+	d, db, _ := newTestDriver(t,
+		WithScanInterval(time.Hour),
+		WithWALMaxBytes(4*testPageSize),
+		WithReclaimInterval(time.Millisecond),
+		WithReclaimTimeout(time.Second),
+	)
+	createTable(t, db)
+	// The consumer takes the increments of the log and acknowledges nothing:
+	// the reclaim waits for the acknowledgement and gives up.
+	scanAll(t, d)
+	for range 20 {
+		insert(t, db, "a")
+	}
+
+	d.maybeLimitReclaim(context.Background())
+	st := d.Stats()
+	if st.Reclaim.Done {
+		t.Fatalf("the reclaim wrote the log back although the consumer acknowledged nothing: %+v", st.Reclaim)
+	}
+	if st.LastError == "" {
+		t.Fatal("the driver does not report the log it cannot reclaim")
+	}
+	if !strings.Contains(st.LastError, "the reclaim did not free the space") {
+		t.Errorf("the driver reports %q, want the log that did not shrink", st.LastError)
+	}
+	at := st.LastErrorAt
+	if at.IsZero() {
+		t.Fatal("the driver does not remember when the failure happened")
+	}
+
+	// The consumer acknowledges the frames: the reclaim gives the space of
+	// the log back and the failure is over.
+	ackAll(t, d)
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		d.maybeLimitReclaim(context.Background())
+		if d.Stats().Reclaim.Done {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	st = d.Stats()
+	if !st.Reclaim.Done {
+		t.Fatalf("the reclaim did not give the space of the log back: %+v", st.Reclaim)
+	}
+	if st.LastError != "" {
+		t.Errorf("the driver holds the failure %q although the reclaim worked", st.LastError)
+	}
+	if !st.LastErrorAt.Equal(at) {
+		t.Errorf("the driver holds the time %v of the failure, want %v", st.LastErrorAt, at)
+	}
+}
+
+// TestTheFailureOfTheLogThatGrewOverItsLimitIsOverWhenTheLogShrinks checks
+// that the failure of a log that grew over its limit is over when the log is
+// below its limit again.
+//
+// The frames that the consumer acknowledged are written back into the database
+// file: the log starts over and the driver does not report a log it does not
+// hold any more.
+func TestTheFailureOfTheLogThatGrewOverItsLimitIsOverWhenTheLogShrinks(t *testing.T) {
+	d, db, _ := newTestDriver(t,
+		WithScanInterval(time.Hour),
+		WithWALMaxBytes(4*testPageSize),
+		WithReclaimInterval(time.Millisecond),
+		WithReclaimTimeout(time.Second),
+	)
+	createTable(t, db)
+	// The consumer takes the increments of the log and acknowledges nothing:
+	// the reclaim waits for the acknowledgement and gives up.
+	scanAll(t, d)
+	for range 20 {
+		insert(t, db, "a")
+	}
+
+	d.maybeLimitReclaim(context.Background())
+	if st := d.Stats(); st.LastError == "" {
+		t.Fatal("the driver does not report the log it cannot reclaim")
+	}
+
+	// The consumer acknowledges the frames: the checkpoint writes them back
+	// and the next write starts a new generation of the log.
+	ackAll(t, d)
+	if _, err := d.runCheckpoint(context.Background()); err != nil {
+		t.Fatalf("checkpoint: %v", err)
+	}
+	insert(t, db, "a")
+
+	d.maybeLimitReclaim(context.Background())
+	if st := d.Stats(); st.LastError != "" {
+		t.Errorf("the driver holds the failure %q although the log is below its limit", st.LastError)
+	}
+}
+
 // TestTruncateLeavesARestartedWALAlone checks that a truncate does not
 // shrink a WAL that a write restarted after the reclaim gave the write lock
 // back.

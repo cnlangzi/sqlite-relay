@@ -102,6 +102,9 @@ type applier struct {
 	// checkpointBusy is the number of the checkpoints that were busy: a
 	// reader of the replica held the log from being emptied.
 	checkpointBusy uint64
+	// onInstalled is called when a snapshot was installed. It is nil when
+	// the peer does not watch the baseline.
+	onInstalled func()
 }
 
 // Apply applies a transaction of the stream.

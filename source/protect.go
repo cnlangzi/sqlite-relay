@@ -383,7 +383,7 @@ func (p *Peer) giveUpTheStream(ctx context.Context, reason string) bool {
 	// stream of the segments is given up.
 	resume, err := p.Suspend(ctx)
 	if err != nil {
-		p.setFailure(err)
+		p.failOperation(sourceCapture, err)
 		return false
 	}
 	defer resume()
@@ -392,7 +392,7 @@ func (p *Peer) giveUpTheStream(ctx context.Context, reason string) bool {
 	// spool is reset, so that a runtime that crashes in between finds a
 	// stream that it may not continue.
 	if !p.lockAbandon(ctx) {
-		p.setFailure(ctx.Err())
+		p.failOperation(sourceCapture, ctx.Err())
 		return false
 	}
 	defer p.abandonMu.Unlock()
@@ -406,7 +406,7 @@ func (p *Peer) giveUpTheStream(ctx context.Context, reason string) bool {
 
 	// The transactions that did not fit into the spool belong to the stream
 	// that is gone.
-	p.setPending(nil, nil)
+	p.dropPending()
 	// The files of the snapshots are gone: the peers take a new baseline.
 	p.prod.Release()
 	return true
@@ -474,12 +474,12 @@ func (p *Peer) isProtected() bool {
 func (p *Peer) resetForProtection(ctx context.Context) bool {
 	// The marker describes a stream that is gone.
 	if err := removeMarker(p.markerPath()); err != nil {
-		p.setError(err)
+		p.fail(sourceProtect, err)
 	}
 	if err := p.sp.Reset(ctx, p.resetTarget()); err != nil {
 		// The stream of the segments is not gone: the protection holds and
 		// the reset is tried again later.
-		p.setError(err)
+		p.fail(sourceProtect, err)
 		return false
 	}
 	p.clearResetTarget()
@@ -500,6 +500,9 @@ func (p *Peer) resetForProtection(ctx context.Context) bool {
 	p.protectMu.Lock()
 	p.protection.cleaned = true
 	p.protectMu.Unlock()
+	// The stream of the segments is gone: the failure of the protection that
+	// could not reset it is over.
+	p.heal(sourceProtect)
 	return true
 }
 
@@ -558,7 +561,7 @@ func (p *Peer) recoverProtection(ctx context.Context) {
 			p.prod.Release()
 			// The transactions that did not fit into the spool belong to the
 			// stream that is gone.
-			p.setPending(nil, nil)
+			p.dropPending()
 			// The anchor of the probe opened the capture: the runtime closes
 			// it again. The peers wait for the next probe.
 			p.drv.StopCapture()
@@ -613,6 +616,8 @@ func (p *Peer) liftProtection() {
 	p.protection.probeTargetSeq = 0
 	p.protection.nextProbeAt = time.Time{}
 	p.protection.recoveredAt = time.Now()
+	// The protection is over: the failure of the protection is over.
+	p.heal(sourceProtect)
 }
 
 // recoveryLevel returns the number of bytes the frames that the write-ahead
@@ -777,7 +782,7 @@ func (p *Peer) noteProbeAnchor(peerID string) {
 func (p *Peer) durableSeqOf() uint64 {
 	ack, err := p.sp.Durable()
 	if err != nil {
-		p.setError(err)
+		p.fail(sourceProtect, err)
 		return 0
 	}
 	return ack.Seq

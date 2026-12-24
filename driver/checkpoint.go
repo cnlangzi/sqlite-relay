@@ -205,7 +205,7 @@ func (d *Driver) CheckpointAfterCommit(ctx context.Context) {
 	st, err := d.checkpoint(ctx, "PASSIVE")
 	d.setCheckpointStats(st)
 	if err != nil {
-		d.recordError(err)
+		d.fail(driverCheckpoint, err)
 		d.noteCkptAttempt(log, backfill)
 		return
 	}
@@ -288,6 +288,8 @@ func (d *Driver) checkpoint(ctx context.Context, mode string) (CheckpointStats, 
 		st.LastError = err.Error()
 		return st, fmt.Errorf("driver: wal_checkpoint(%s): %w", mode, err)
 	}
+	// The checkpoint ran: the failure of an earlier checkpoint is over.
+	d.heal(driverCheckpoint)
 	// The frames the checkpoint wrote back are the frames the driver is
 	// responsible for. Anything beyond that came from a connection the
 	// driver does not know about.

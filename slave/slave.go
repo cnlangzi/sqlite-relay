@@ -28,8 +28,20 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cnlangzi/sqlite-relay/internal/failure"
 	"github.com/cnlangzi/sqlite-relay/protocol"
 	"github.com/cnlangzi/sqlite-relay/relay"
+)
+
+// The kinds of the failures of a replica.
+//
+// A failure belongs to the operation it happened in: the failure is over when
+// an operation of the same kind worked once.
+type slaveKind int
+
+const (
+	// slaveSnapshot is the kind of the failures of the baseline.
+	slaveSnapshot slaveKind = iota
 )
 
 // The names of the files of a replica.
@@ -82,8 +94,13 @@ type Stats struct {
 	// CorruptSegments is the number of the segments that did not hold what
 	// they said.
 	CorruptSegments uint64
-	// LastError is the error of the last failure.
+	// LastError is the description of the failure that is not over yet. It is
+	// empty while the replica has no such failure.
 	LastError string
+	// LastErrorAt is the time of the last failure of the replica or of its
+	// connection. It stays when the failure is over and it may be later than
+	// the failure that LastError names.
+	LastErrorAt time.Time
 	// LastSnapshot is the time of the last snapshot that was installed.
 	LastSnapshot time.Time
 	// LastSnapshotBytes is the size of the last snapshot that was
@@ -119,8 +136,8 @@ type Peer struct {
 	runner *relay.Runner
 
 	mu sync.Mutex
-	// lastErr is the error of the last failure.
-	lastErr error
+	// failures holds the failures of the replica that are not over yet.
+	failures failure.Tracker[slaveKind]
 	// snapshotRequired is the number of the times the replica asked for a
 	// snapshot.
 	snapshotRequired int
@@ -166,6 +183,7 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 		return nil, err
 	}
 	p := &Peer{cfg: cfg, dir: dir, app: app}
+	app.onInstalled = p.snapshotInstalled
 	runner, err := relay.NewRunner(cfg.Protocol, app, p.requireSnapshot)
 	if err != nil {
 		return nil, err
@@ -238,13 +256,20 @@ func (p *Peer) Stats() Stats {
 		SnapshotRequired: p.snapshotRequired,
 		SnapshotReason:   p.snapshotReason,
 	}
-	if p.lastErr != nil {
-		st.LastError = p.lastErr.Error()
-	}
 	p.mu.Unlock()
-	if st.LastError == "" {
-		if err := p.runner.LastError(); err != nil {
+
+	// The failure of the replica itself comes first: the connection failure
+	// of the runner is reported when the replica has none.
+	if entry, ok := p.failures.Current(); ok {
+		st.LastError = entry.Err.Error()
+	}
+	st.LastErrorAt = p.failures.LastAt()
+	if err := p.runner.LastError(); err != nil {
+		if st.LastError == "" {
 			st.LastError = err.Error()
+		}
+		if at := p.runner.LastErrorAt(); at.After(st.LastErrorAt) {
+			st.LastErrorAt = at
 		}
 	}
 
@@ -270,7 +295,26 @@ func (p *Peer) requireSnapshot(err error) {
 	p.mu.Lock()
 	p.snapshotRequired++
 	p.snapshotReason = err.Error()
-	p.lastErr = err
 	p.mu.Unlock()
+	p.fail(slaveSnapshot, err)
 	p.app.requireSnapshot()
+}
+
+// snapshotInstalled ends the failure of the baseline: the replica holds a new
+// one.
+func (p *Peer) snapshotInstalled() {
+	p.heal(slaveSnapshot)
+}
+
+// fail remembers a failure of the replica.
+//
+// The kind names the operation the failure belongs to: the failure is over
+// when an operation of that kind worked.
+func (p *Peer) fail(kind slaveKind, err error) {
+	p.failures.Fail(kind, err)
+}
+
+// heal ends the failure of the kind: an operation of that kind worked.
+func (p *Peer) heal(kind slaveKind) {
+	p.failures.Heal(kind)
 }

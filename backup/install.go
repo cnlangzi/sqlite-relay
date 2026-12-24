@@ -53,6 +53,10 @@ func (a *applier) CommitSnapshot(ctx context.Context) error {
 		close(a.idle)
 		a.idle = nil
 	}
+	// The backup holds a new baseline: the failure of the old one is over.
+	if a.onInstalled != nil {
+		a.onInstalled()
+	}
 
 	f, err := os.OpenFile(a.dbPath, os.O_RDWR, 0o644)
 	if err != nil {

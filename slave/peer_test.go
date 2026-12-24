@@ -165,6 +165,14 @@ func TestThePeerAsksForANewSnapshotWhenTheStreamIsBroken(t *testing.T) {
 	if p.Stats().SnapshotRequired == 0 {
 		t.Error("the replica did not ask for a snapshot")
 	}
+	// The replica holds a new baseline: the failure of the old one is over.
+	// The time of the failure stays.
+	if !waitFor(t, func() bool { return p.Stats().LastError == "" }) {
+		t.Errorf("the replica holds the failure %q although it holds a new baseline", p.Stats().LastError)
+	}
+	if p.Stats().LastErrorAt.IsZero() {
+		t.Error("the replica does not remember when the baseline broke")
+	}
 }
 
 // mustRead returns the bytes of a file.
