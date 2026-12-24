@@ -911,9 +911,6 @@ func (p *Peer) clearSnapshotRequired() {
 // The kind names the operation the failure belongs to: the failure is over
 // when an operation of that kind worked.
 func (p *Peer) fail(kind sourceKind, err error) {
-	if err == nil {
-		return
-	}
 	p.failures.Fail(kind, err)
 }
 

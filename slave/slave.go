@@ -97,8 +97,9 @@ type Stats struct {
 	// LastError is the description of the failure that is not over yet. It is
 	// empty while the replica has no such failure.
 	LastError string
-	// LastErrorAt is the time of the last failure. It stays when the failure
-	// is over.
+	// LastErrorAt is the time of the last failure of the replica or of its
+	// connection. It stays when the failure is over and it may be later than
+	// the failure that LastError names.
 	LastErrorAt time.Time
 	// LastSnapshot is the time of the last snapshot that was installed.
 	LastSnapshot time.Time
@@ -310,9 +311,6 @@ func (p *Peer) snapshotInstalled() {
 // The kind names the operation the failure belongs to: the failure is over
 // when an operation of that kind worked.
 func (p *Peer) fail(kind slaveKind, err error) {
-	if err == nil {
-		return
-	}
 	p.failures.Fail(kind, err)
 }
 
