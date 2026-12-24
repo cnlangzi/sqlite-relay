@@ -316,10 +316,24 @@ func (s *Source) serveConn(ctx context.Context, c net.Conn) error {
 	defer s.clearSession(sess)
 	defer func() { _ = sess.conn.Close() }()
 	err := sess.run(ctx)
-	if err != nil {
+	if err != nil && !s.replaced(sess) {
 		s.failures.Fail(sourceConnection, err)
 	}
 	return err
+}
+
+// replaced reports whether a newer session of the peer took over.
+//
+// The session that was replaced does not report a failure: the peer is on the
+// line with the newer session and its failure is the one that counts.
+func (s *Source) replaced(sess *sourceSession) bool {
+	if sess.peerID == "" {
+		// The session did not prove itself: it never served a peer.
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.byPeer[sess.peerID] != sess
 }
 
 // addSession remembers the session of a connection that runs.
