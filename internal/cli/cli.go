@@ -109,9 +109,12 @@ func Report[T any](ctx context.Context, path, name string, stats func() T, failu
 			Logf("%s: write the status: %v", name, err)
 		}
 		msg := failure(st)
-		if msg == "" {
+		switch {
+		case msg == "" && last != "":
+			// The failure is over: the log says that the relay works again.
 			last = ""
-		} else if msg != last {
+			Logf("%s: the relay recovered", name)
+		case msg != "" && msg != last:
 			last = msg
 			Logf("%s: the relay failed: %s", name, msg)
 		}
