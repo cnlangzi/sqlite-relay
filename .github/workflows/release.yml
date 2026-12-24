@@ -66,6 +66,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
+      # A failing leg must not cancel its sibling: the leg that built
+      # is still a binary of the release.
+      fail-fast: false
       matrix:
         include:
           - goos: linux
@@ -116,6 +119,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
+      # A failing leg must not cancel its sibling: the leg that built
+      # is still a binary of the release.
+      fail-fast: false
       matrix:
         include:
           - goos: darwin
@@ -157,6 +163,10 @@ jobs:
   package:
     name: Package the release
     needs: [prepare, build-linux, build-darwin]
+    # The binaries of macOS are a minority: a starved or a failed macOS
+    # runner must not cost the release its Linux binaries. The condition
+    # keeps a cancelled run from publishing anything.
+    if: ${{ !cancelled() && needs.build-linux.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -175,18 +185,49 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out
+          packaged=()
+          missing=()
+          linux_missing=0
+          report() {
+            {
+              echo "## The archives of the release"
+              echo
+              echo "- packaged: ${packaged[*]:-none}"
+              echo "- missing: ${missing[*]:-none}"
+            } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          }
+          trap report EXIT
           for goos in linux darwin; do
             for goarch in amd64 arm64; do
               name="sqlite-relay_${goos}_${goarch}"
+              src="dist/$name/sqlite-relay"
+              if [ ! -f "$src" ]; then
+                missing+=("${goos}/${goarch}")
+                # The pair of Linux is mandatory: a release without it
+                # would be worse than no release at all.
+                if [ "$goos" = linux ]; then
+                  linux_missing=1
+                  echo "::error::the binary of ${goos}/${goarch} is missing: the release is not published"
+                  continue
+                fi
+                echo "::warning::the binary of ${goos}/${goarch} is missing: the archive is skipped"
+                continue
+              fi
               stage="out/$name"
               mkdir -p "$stage"
-              cp "dist/$name/sqlite-relay" "$stage/"
+              cp "$src" "$stage/"
               cp LICENSE README.md "$stage/"
               tar -czf "out/sqlite-relay_${TAG}_${goos}_${goarch}.tar.gz" -C "$stage" sqlite-relay LICENSE README.md
               rm -rf "$stage"
+              packaged+=("${goos}/${goarch}")
             done
           done
-          (cd out && sha256sum sqlite-relay_*.tar.gz > checksums.txt)
+          if [ "${#packaged[@]}" -gt 0 ]; then
+            (cd out && sha256sum sqlite-relay_*.tar.gz > checksums.txt)
+          fi
+          if [ "$linux_missing" = 1 ]; then
+            exit 1
+          fi
       - name: Publish the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
