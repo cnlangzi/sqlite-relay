@@ -28,11 +28,16 @@ import (
 
 // ProtocolVersion is the version of the protocol this package speaks.
 //
-// The version is 3: the hello of the peer carries the mode it joins in. The
-// mode is covered by the message authentication code of the hello, the
-// layout of the hello changed and a peer of the version 2 does not speak
-// this version.
-const ProtocolVersion = 3
+// The version is 4: the hello of the peer carries the lanes and the resume
+// state of a snapshot and the snapshot data carries the offset of its bytes.
+// The new fields are covered by the message authentication code of the
+// hello, the layout of the messages changed and a peer of the version 3 does
+// not speak this version.
+const ProtocolVersion = 4
+
+// MaxSnapshotLanes is the highest number of the lanes of a snapshot
+// download. The limit bounds the memory the source holds for one peer.
+const MaxSnapshotLanes = 64
 
 // Defaults of the configuration.
 const (
@@ -43,6 +48,7 @@ const (
 	defaultBackoffMin        = time.Second
 	defaultBackoffMax        = 60 * time.Second
 	defaultRefreshInterval   = 24 * time.Hour
+	defaultSnapshotLanes     = 8
 )
 
 // Mode is the mode a peer joins in.
@@ -167,12 +173,19 @@ type Config struct {
 	// RefreshInterval is the time between two pulls of a full copy. Only
 	// the full mode uses it. The default is 24 hours.
 	RefreshInterval time.Duration
+	// SnapshotLanes is the number of the connections a peer uses to
+	// download a snapshot. The default is 8, the limit is 64.
+	SnapshotLanes int
 	// OnPeerConnected is called when a peer proved itself and the source
 	// starts to serve it. The callback runs in the handshake, before the
 	// answer of the handshake is written: the epoch of the answer is the
 	// epoch the callback left behind. The callback returns an error to end
 	// the handshake.
 	OnPeerConnected func(ctx context.Context, peerID string, mode Mode) error
+	// OnSnapshotProgress is called when a snapshot download starts, every
+	// ten seconds while it runs and when it ends. The progress of the last
+	// call of a download is inactive.
+	OnSnapshotProgress func(SnapshotProgress)
 }
 
 // withDefaults returns the configuration with the defaults filled in.
@@ -201,6 +214,9 @@ func (c Config) withDefaults() Config {
 	if c.RefreshInterval <= 0 {
 		c.RefreshInterval = defaultRefreshInterval
 	}
+	if c.SnapshotLanes == 0 {
+		c.SnapshotLanes = defaultSnapshotLanes
+	}
 	return c
 }
 
@@ -217,6 +233,9 @@ func (c Config) validate() error {
 	}
 	if c.MaxBatchBytes > c.MaxFrameBytes {
 		return fmt.Errorf("protocol: the batch holds %d bytes, the frame holds %d bytes", c.MaxBatchBytes, c.MaxFrameBytes)
+	}
+	if c.SnapshotLanes < 1 || c.SnapshotLanes > MaxSnapshotLanes {
+		return fmt.Errorf("protocol: the number of the snapshot lanes is %d, want between 1 and %d", c.SnapshotLanes, MaxSnapshotLanes)
 	}
 	if len(c.PeerID) > MaxPeerIDLen {
 		return fmt.Errorf("protocol: the name of the peer is %d bytes long, the limit is %d bytes", len(c.PeerID), MaxPeerIDLen)
@@ -305,11 +324,60 @@ type Flusher interface {
 type SnapshotSink interface {
 	// NeedsSnapshot reports whether the sink has no baseline yet.
 	NeedsSnapshot() bool
-	// BeginSnapshot starts the installation of a snapshot. The returned
-	// writer receives the bytes of the snapshot.
-	BeginSnapshot(ctx context.Context, meta SnapshotMeta) (io.Writer, error)
+	// ResumeSnapshot returns the snapshot that is partly on the disk and the
+	// number of bytes every lane already holds. It reports false when there
+	// is no partial snapshot to continue.
+	ResumeSnapshot() (SnapshotResume, bool)
+	// BeginSnapshot starts or continues the installation of a snapshot. The
+	// returned writer receives the ranges of the snapshot at their offsets
+	// and it is safe for concurrent use by the lanes.
+	BeginSnapshot(ctx context.Context, meta SnapshotMeta, lanes int) (SnapshotWriter, error)
 	// CommitSnapshot finishes the installation of the snapshot.
 	CommitSnapshot(ctx context.Context) error
+}
+
+// SnapshotResume is the state of a snapshot that is partly on the disk.
+type SnapshotResume struct {
+	// Meta is the manifest of the snapshot that is partly on the disk.
+	Meta SnapshotMeta
+	// Lanes is the number of the lanes the snapshot was received with.
+	Lanes int
+	// Received is the number of bytes every lane holds. The slice has one
+	// entry for every lane.
+	Received []uint64
+}
+
+// SnapshotWriter receives the bytes of a snapshot at their offsets.
+//
+// The lanes write their ranges concurrently, the ranges do not overlap.
+type SnapshotWriter interface {
+	io.WriterAt
+	// Received returns the number of bytes every lane holds.
+	Received() []uint64
+}
+
+// SnapshotProgress describes the progress of a snapshot download.
+type SnapshotProgress struct {
+	// Active reports that a snapshot download is on its way.
+	Active bool
+	// Received is the number of bytes of the snapshot that are on the disk
+	// of the peer.
+	Received uint64
+	// Total is the size of the file of the snapshot.
+	Total uint64
+	// Lanes is the number of the lanes of the download.
+	Lanes int
+	// Rate is the number of bytes per second of the sliding window of the
+	// download. It is zero when no download is active.
+	Rate float64
+	// ETA is the time the download needs at the rate of the window. It is
+	// zero when no download is active.
+	ETA time.Duration
+	// StartedAt is the time the download started.
+	StartedAt time.Time
+	// Resumed is the number of bytes of the snapshot that were on the disk
+	// when the download started.
+	Resumed uint64
 }
 
 // SnapshotProvider is implemented by the source of a deployment.
@@ -320,6 +388,7 @@ type SnapshotSink interface {
 type SnapshotProvider interface {
 	// Snapshot writes a consistent snapshot of the database and returns its
 	// metadata and a reader of the snapshot. The reader removes the file
-	// when it is closed.
+	// when it is closed. The source reads the ranges of the lanes at their
+	// offsets, so the reader has to implement io.ReaderAt.
 	Snapshot(ctx context.Context) (SnapshotMeta, io.ReadCloser, error)
 }

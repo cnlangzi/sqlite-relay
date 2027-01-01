@@ -29,6 +29,7 @@ func TestTheSourceCallsThePeerConnectedBeforeItAnswers(t *testing.T) {
 	// The peer has no baseline: it asks for a snapshot and the epoch of
 	// its stream says nothing.
 	hello.NeedsSnapshot = true
+	hello.Lanes = 1
 	cl.write(signHello(hello, testToken))
 
 	typ, payload, err := cl.read()

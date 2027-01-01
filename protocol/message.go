@@ -117,6 +117,24 @@ type Hello struct {
 	// AppliedSeq is the highest sequence number the peer applied and
 	// persisted.
 	AppliedSeq uint64
+	// Lane is the number of the lane of the snapshot the connection carries.
+	Lane uint8
+	// Lanes is the number of the lanes of the snapshot download.
+	Lanes uint8
+	// SnapshotOffset is the offset of the file the lane continues at.
+	SnapshotOffset uint64
+	// SnapshotEpoch is the generation of the stream of the partial snapshot
+	// the peer holds.
+	SnapshotEpoch uint64
+	// SnapshotBaselineSeq is the baseline of the partial snapshot the peer
+	// holds.
+	SnapshotBaselineSeq uint64
+	// SnapshotBytes is the size of the partial snapshot the peer holds. It
+	// is zero when the peer holds no partial snapshot.
+	SnapshotBytes uint64
+	// SnapshotChecksum is the checksum of the partial snapshot the peer
+	// holds. It is zero when the peer holds no partial snapshot.
+	SnapshotChecksum [checksumSize]byte
 	// Nonce is the challenge of the peer.
 	Nonce [nonceSize]byte
 	// MAC proves that the peer knows the token.
@@ -128,7 +146,7 @@ func (m Hello) Type() MessageType { return MsgHello }
 
 // encode returns the payload of the message.
 func (m Hello) encode() []byte {
-	b := make([]byte, 0, 4+databaseIDSize+8+8+1+1+2+len(m.PeerID)+8+nonceSize+macSize)
+	b := make([]byte, 0, 4+databaseIDSize+8+8+1+1+2+len(m.PeerID)+8+1+1+8+8+8+8+checksumSize+nonceSize+macSize)
 	b = binary.BigEndian.AppendUint32(b, m.ProtocolVersion)
 	b = append(b, m.DatabaseID[:]...)
 	b = binary.BigEndian.AppendUint64(b, m.StreamID)
@@ -138,6 +156,13 @@ func (m Hello) encode() []byte {
 	b = binary.BigEndian.AppendUint16(b, uint16(len(m.PeerID)))
 	b = append(b, m.PeerID...)
 	b = binary.BigEndian.AppendUint64(b, m.AppliedSeq)
+	b = append(b, m.Lane)
+	b = append(b, m.Lanes)
+	b = binary.BigEndian.AppendUint64(b, m.SnapshotOffset)
+	b = binary.BigEndian.AppendUint64(b, m.SnapshotEpoch)
+	b = binary.BigEndian.AppendUint64(b, m.SnapshotBaselineSeq)
+	b = binary.BigEndian.AppendUint64(b, m.SnapshotBytes)
+	b = append(b, m.SnapshotChecksum[:]...)
 	b = append(b, m.Nonce[:]...)
 	b = append(b, m.MAC[:]...)
 	return b
@@ -260,9 +285,12 @@ func (m SnapshotMeta) encode() []byte {
 
 // SnapshotData carries a part of the file of a snapshot.
 //
-// The payload holds the bytes of the file. There is no length prefix: the
-// size of the payload is the size of the part.
+// The payload holds the absolute offset of the bytes in the file followed by
+// the bytes themselves. There is no length prefix: the size of the payload
+// is the offset and the part.
 type SnapshotData struct {
+	// Offset is the absolute offset of the bytes in the file.
+	Offset uint64
 	// Data holds the bytes of the part of the file.
 	Data []byte
 }
@@ -272,7 +300,10 @@ func (m SnapshotData) Type() MessageType { return MsgSnapshotData }
 
 // encode returns the payload of the message.
 func (m SnapshotData) encode() []byte {
-	return m.Data
+	b := make([]byte, 8+len(m.Data))
+	binary.BigEndian.PutUint64(b[:8], m.Offset)
+	copy(b[8:], m.Data)
+	return b
 }
 
 // Ack carries the sequence number the peer applied.
@@ -561,6 +592,13 @@ func decodeHello(payload []byte) (Hello, error) {
 	m.Mode = Mode(r.u8())
 	m.PeerID = r.str(MaxPeerIDLen)
 	m.AppliedSeq = r.u64()
+	m.Lane = r.u8()
+	m.Lanes = r.u8()
+	m.SnapshotOffset = r.u64()
+	m.SnapshotEpoch = r.u64()
+	m.SnapshotBaselineSeq = r.u64()
+	m.SnapshotBytes = r.u64()
+	copy(m.SnapshotChecksum[:], r.fixed(checksumSize))
 	copy(m.Nonce[:], r.fixed(nonceSize))
 	copy(m.MAC[:], r.fixed(macSize))
 	if err := r.done(); err != nil {
@@ -624,6 +662,18 @@ func decodeSnapshotMeta(payload []byte) (SnapshotMeta, error) {
 	if err := r.done(); err != nil {
 		return m, err
 	}
+	return m, nil
+}
+
+// decodeSnapshotData decodes the payload of a part of a snapshot.
+func decodeSnapshotData(payload []byte) (SnapshotData, error) {
+	var m SnapshotData
+	r := newReader(payload)
+	m.Offset = r.u64()
+	if r.err != nil {
+		return m, r.err
+	}
+	m.Data = payload[8:]
 	return m, nil
 }
 

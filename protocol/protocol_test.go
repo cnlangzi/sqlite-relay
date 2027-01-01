@@ -44,4 +44,27 @@ func TestConfigValidation(t *testing.T) {
 	if _, err := NewPeer(cfg, &fakeSink{}); err == nil {
 		t.Error("a peer with a long name was accepted")
 	}
+
+	// The number of the lanes of a snapshot download is bounded: a
+	// configuration outside the bounds does not work.
+	cfg = testConfig(t)
+	cfg.SnapshotLanes = 0
+	if err := cfg.validate(); err == nil {
+		t.Error("a configuration without snapshot lanes was accepted")
+	}
+	for _, lanes := range []int{-1, MaxSnapshotLanes + 1} {
+		cfg = testConfig(t)
+		cfg.SnapshotLanes = lanes
+		if _, err := NewSource(cfg, &fakeSource{}); err == nil {
+			t.Errorf("a source with %d snapshot lanes was accepted", lanes)
+		}
+		if _, err := NewPeer(cfg, &fakeSink{}); err == nil {
+			t.Errorf("a peer with %d snapshot lanes was accepted", lanes)
+		}
+	}
+	// A configuration without snapshot lanes takes the default of the
+	// protocol.
+	if got := (Config{}).withDefaults().SnapshotLanes; got != 8 {
+		t.Errorf("the default number of snapshot lanes is %d, want 8", got)
+	}
 }

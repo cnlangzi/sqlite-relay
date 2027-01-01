@@ -54,6 +54,9 @@ func runSlave(args []string) error {
 // The status of the replica is written into the file of the peer and the
 // lines of the log carry the name.
 func openSlave(ctx context.Context, cfg slave.Config, name string) (*slave.Peer, error) {
+	if cfg.Protocol.OnSnapshotProgress == nil {
+		cfg.Protocol.OnSnapshotProgress = cli.SnapshotProgressLogger(name)
+	}
 	peer, err := slave.Open(ctx, cfg)
 	if err != nil {
 		return nil, err

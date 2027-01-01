@@ -1,12 +1,10 @@
 package source
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -41,7 +39,11 @@ type peerSink struct {
 	// meta is the manifest of the baseline the sink took.
 	meta protocol.SnapshotMeta
 	// data holds the bytes of the baseline the sink took.
-	data bytes.Buffer
+	data []byte
+	// lanes is the number of the lanes of the snapshot.
+	lanes int
+	// received is the number of bytes every lane holds.
+	received []uint64
 	// delay is the time the sink takes for every transaction of the stream.
 	// A sink with a delay holds the threshold of the collection back: it
 	// applies the transactions one at a time.
@@ -83,13 +85,70 @@ func (s *peerSink) NeedsSnapshot() bool {
 	return !s.baselineTaken
 }
 
-// BeginSnapshot starts the installation of the baseline.
-func (s *peerSink) BeginSnapshot(ctx context.Context, meta protocol.SnapshotMeta) (io.Writer, error) {
+// ResumeSnapshot returns the partial snapshot of the sink.
+func (s *peerSink) ResumeSnapshot() (protocol.SnapshotResume, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.meta.Bytes == 0 || s.baselineTaken || s.lanes == 0 || len(s.received) != s.lanes {
+		return protocol.SnapshotResume{}, false
+	}
+	return protocol.SnapshotResume{
+		Meta:     s.meta,
+		Lanes:    s.lanes,
+		Received: append([]uint64(nil), s.received...),
+	}, true
+}
+
+// BeginSnapshot starts the installation of the baseline.
+func (s *peerSink) BeginSnapshot(ctx context.Context, meta protocol.SnapshotMeta, lanes int) (protocol.SnapshotWriter, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cont := s.meta == meta && s.lanes == lanes && len(s.received) == lanes &&
+		uint64(len(s.data)) == meta.Bytes && !s.baselineTaken
+	if !cont {
+		s.data = make([]byte, meta.Bytes)
+		s.received = make([]uint64, lanes)
+	}
 	s.meta = meta
-	s.data.Reset()
-	return &s.data, nil
+	s.lanes = lanes
+	return &peerSnapshotWriter{sink: s}, nil
+}
+
+// writeAt writes the bytes of the snapshot at their offset.
+func (s *peerSink) writeAt(p []byte, off int64) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if off < 0 || uint64(off)+uint64(len(p)) > uint64(len(s.data)) {
+		return 0, fmt.Errorf("the write at %d does not fit the snapshot", off)
+	}
+	copy(s.data[off:], p)
+	pos := uint64(off)
+	end := pos + uint64(len(p))
+	for lane := range s.lanes {
+		start, laneEnd := snapshotLaneRangeForTest(s.meta.Bytes, lane, s.lanes)
+		if laneEnd <= pos || start >= end {
+			continue
+		}
+		from := pos
+		if start > from {
+			from = start
+		}
+		to := end
+		if laneEnd < to {
+			to = laneEnd
+		}
+		if to > from {
+			s.received[lane] += to - from
+		}
+	}
+	return len(p), nil
+}
+
+// receivedCounts returns the number of bytes every lane holds.
+func (s *peerSink) receivedCounts() []uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]uint64(nil), s.received...)
 }
 
 // CommitSnapshot finishes the installation of the baseline.
@@ -103,6 +162,28 @@ func (s *peerSink) CommitSnapshot(ctx context.Context) error {
 	return nil
 }
 
+// peerSnapshotWriter writes the bytes of a snapshot into a peerSink.
+type peerSnapshotWriter struct {
+	sink *peerSink
+}
+
+// WriteAt writes the bytes of the snapshot at their offset.
+func (w *peerSnapshotWriter) WriteAt(p []byte, off int64) (int, error) {
+	return w.sink.writeAt(p, off)
+}
+
+// Received returns the number of bytes every lane holds.
+func (w *peerSnapshotWriter) Received() []uint64 {
+	return w.sink.receivedCounts()
+}
+
+// snapshotLaneRangeForTest returns the range of a lane of a snapshot.
+func snapshotLaneRangeForTest(bytes uint64, lane, lanes int) (uint64, uint64) {
+	start := bytes * uint64(lane) / uint64(lanes)
+	end := bytes * uint64(lane+1) / uint64(lanes)
+	return start, end
+}
+
 // appliedSeq returns the sequence number the sink applied.
 func (s *peerSink) appliedSeq() uint64 {
 	s.mu.Lock()
@@ -114,7 +195,7 @@ func (s *peerSink) appliedSeq() uint64 {
 func (s *peerSink) baseline() []byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]byte(nil), s.data.Bytes()...)
+	return append([]byte(nil), s.data...)
 }
 
 // hasBaseline reports whether the sink holds the baseline of the stream.

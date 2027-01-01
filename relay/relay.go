@@ -113,6 +113,12 @@ func (r *Runner) Attempts() uint64 {
 	return r.proto.Attempts()
 }
 
+// SnapshotProgress returns the progress of the snapshot download of the
+// relay.
+func (r *Runner) SnapshotProgress() protocol.SnapshotProgress {
+	return r.proto.SnapshotProgress()
+}
+
 // CorruptSegments returns the number of the segments that did not hold what
 // they said.
 func (r *Runner) CorruptSegments() uint64 {

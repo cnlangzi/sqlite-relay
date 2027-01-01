@@ -113,6 +113,10 @@ type fakeSink struct {
 	snapMeta SnapshotMeta
 	// snapData holds the bytes of the snapshot the sink received.
 	snapData []byte
+	// snapLanes is the number of the lanes of the snapshot.
+	snapLanes int
+	// snapReceived is the number of bytes every lane holds.
+	snapReceived []uint64
 	// snapCommitted tells whether the sink committed a snapshot.
 	snapCommitted bool
 }
@@ -164,14 +168,46 @@ func (f *fakeSink) NeedsSnapshot() bool {
 	return f.needsSnapshot
 }
 
-// BeginSnapshot starts the installation of a snapshot.
-func (f *fakeSink) BeginSnapshot(ctx context.Context, meta SnapshotMeta) (io.Writer, error) {
+// ResumeSnapshot returns the partial snapshot of the sink.
+func (f *fakeSink) ResumeSnapshot() (SnapshotResume, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.snapData == nil || f.snapCommitted || len(f.snapReceived) != f.snapLanes {
+		return SnapshotResume{}, false
+	}
+	return SnapshotResume{
+		Meta:     f.snapMeta,
+		Lanes:    f.snapLanes,
+		Received: append([]uint64(nil), f.snapReceived...),
+	}, true
+}
+
+// BeginSnapshot starts the installation of a snapshot.
+func (f *fakeSink) BeginSnapshot(ctx context.Context, meta SnapshotMeta, lanes int) (SnapshotWriter, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	continueSnap := f.snapData != nil && !f.snapCommitted && f.snapMeta == meta &&
+		f.snapLanes == lanes && len(f.snapReceived) == lanes
+	if !continueSnap {
+		f.snapData = make([]byte, meta.Bytes)
+		f.snapReceived = make([]uint64, lanes)
+	}
 	f.snapMeta = meta
-	f.snapData = nil
+	f.snapLanes = lanes
 	f.events = append(f.events, "begin")
 	return &fakeSnapshotWriter{sink: f}, nil
+}
+
+// DiscardSnapshot throws the partial snapshot of the sink away.
+func (f *fakeSink) DiscardSnapshot() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.snapData = nil
+	f.snapReceived = nil
+	f.snapLanes = 0
+	f.snapMeta = SnapshotMeta{}
+	f.snapCommitted = false
+	return nil
 }
 
 // CommitSnapshot finishes the installation of the snapshot.
@@ -219,12 +255,42 @@ type fakeSnapshotWriter struct {
 	sink *fakeSink
 }
 
-// Write collects the bytes of the snapshot.
-func (w *fakeSnapshotWriter) Write(p []byte) (int, error) {
+// WriteAt collects the bytes of the snapshot at their offset.
+func (w *fakeSnapshotWriter) WriteAt(p []byte, off int64) (int, error) {
 	w.sink.mu.Lock()
 	defer w.sink.mu.Unlock()
-	w.sink.snapData = append(w.sink.snapData, p...)
+	s := w.sink
+	if off < 0 || uint64(off)+uint64(len(p)) > uint64(len(s.snapData)) {
+		return 0, fmt.Errorf("protocol: the write at %d does not fit the snapshot", off)
+	}
+	copy(s.snapData[off:], p)
+	pos := uint64(off)
+	end := pos + uint64(len(p))
+	for lane := range s.snapLanes {
+		start, laneEnd := laneRange(s.snapMeta.Bytes, uint8(lane), uint8(s.snapLanes))
+		if laneEnd <= pos || start >= end {
+			continue
+		}
+		from := pos
+		if start > from {
+			from = start
+		}
+		to := end
+		if laneEnd < to {
+			to = laneEnd
+		}
+		if to > from {
+			s.snapReceived[lane] += to - from
+		}
+	}
 	return len(p), nil
+}
+
+// Received returns the number of bytes every lane holds.
+func (w *fakeSnapshotWriter) Received() []uint64 {
+	w.sink.mu.Lock()
+	defer w.sink.mu.Unlock()
+	return append([]uint64(nil), w.sink.snapReceived...)
 }
 
 // fakeProvider produces the snapshot a source sends to a peer.
@@ -240,6 +306,14 @@ type fakeProvider struct {
 	made []time.Time
 }
 
+// nopReadAtCloser is a reader of a snapshot that is not closed.
+type nopReadAtCloser struct {
+	*bytes.Reader
+}
+
+// Close closes the reader.
+func (nopReadAtCloser) Close() error { return nil }
+
 // Snapshot writes a consistent snapshot of the database.
 func (p *fakeProvider) Snapshot(ctx context.Context) (SnapshotMeta, io.ReadCloser, error) {
 	p.mu.Lock()
@@ -249,7 +323,7 @@ func (p *fakeProvider) Snapshot(ctx context.Context) (SnapshotMeta, io.ReadClose
 	meta := p.meta
 	meta.Bytes = uint64(len(p.data))
 	meta.Checksum = sha256.Sum256(p.data)
-	return meta, io.NopCloser(bytes.NewReader(p.data)), nil
+	return meta, nopReadAtCloser{bytes.NewReader(p.data)}, nil
 }
 
 // times returns the times the snapshots were produced at.
@@ -326,10 +400,11 @@ func testConfig(t *testing.T) Config {
 		t.Fatalf("write the token: %v", err)
 	}
 	return Config{
-		TokenFile:  path,
-		DatabaseID: "app.db",
-		StreamID:   1,
-		PeerID:     "peer-1",
+		TokenFile:     path,
+		DatabaseID:    "app.db",
+		StreamID:      1,
+		PeerID:        "peer-1",
+		SnapshotLanes: 8,
 	}
 }
 
@@ -361,6 +436,9 @@ func startSourceWithSnapshot(t *testing.T, cfg Config, src SegmentSource, provid
 	t.Cleanup(func() {
 		cancel()
 		ln.Close()
+		// The serve ends before the cleanup of the test returns: a test may
+		// restore what it replaced once no session runs any more.
+		<-errCh
 	})
 	return ln.Addr().String(), s, errCh
 }

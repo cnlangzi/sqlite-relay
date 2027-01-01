@@ -182,6 +182,18 @@ the baseline of the old stream gets a resync and takes a new one.
 The stream holds one baseline: the peers that ask for one share the file of
 it. The file is removed when the last peer that reads it is done.
 
+The source serves a snapshot over lanes: the peer opens `SnapshotLanes`
+connections and every lane reads the range of its lane from one transfer of
+the peer. The source calls `SnapshotProvider.Snapshot` once for a peer and
+reads the ranges of its lanes at their offsets; the reader of the provider
+implements `io.ReaderAt`. The sessions are keyed by the peer and the lane, and
+the runtime aggregates the lanes of a peer as one peer: the collection holds
+the threshold at the highest baseline of the lanes, the isolation counts the
+bytes of all lanes together as the progress of the peer and the protection
+ends every lane of the peer when the stream moved on or the segments it needs
+are gone. A transfer without a lane on the line is kept for ten minutes and
+its reader is closed when the window is over.
+
 ### The two lanes of the producer
 
 The producer of the snapshots has two lanes. The anchor lane produces the
@@ -546,7 +558,7 @@ losses within one generation of the log.
 | `LastAck` | the time of the last acknowledgement of the peer that is the most behind among the peers that hold the threshold back |
 | `Peers` | the state of every peer: the mode it joined in, the sequence number it applied, the time of its last acknowledgement, whether it is on the line, whether it was released and the volume of the segments it did not apply |
 | `Connected` | at least one peer is on the line |
-| `Sessions` | the number of the sessions the source accepted since it started |
+| `Sessions` | the number of the sessions the source accepted since it started; every lane of a snapshot download is a session |
 | `Resyncs` | the number of the resyncs the source asked the peers for since it started |
 | `SpoolFull` | the spool reached its limit and the capture stands still |
 | `TxTooLargeBytes` | the size of the transaction that did not fit into the spool, the stream was given up because of it |
@@ -566,7 +578,11 @@ and it does not hold the threshold of the collection back.
 `PeerStat.Connected` tells that the peer is on the line: it has a session
 that ran the handshake. A peer that went away keeps its entry and the
 acknowledgement it sent last, and the lag of the peer keeps growing while it
-is gone.
+is gone. `PeerStat.SnapshotBytes`, `PeerStat.SnapshotTotal`,
+`PeerStat.SnapshotLanes`, `PeerStat.SnapshotRate` and `PeerStat.SnapshotETA`
+report the snapshot download of the peer while it is active: the bytes on the
+disk of the peer, the size of the snapshot, the number of the lanes, the rate
+and the estimated time.
 
 Every peer of `Peers` holds the volume it did not collect yet: `UnackedSegments`
 counts the published segments whose last sequence number is above the sequence

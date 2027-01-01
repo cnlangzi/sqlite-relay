@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"math/rand/v2"
 	"net"
 	"sync"
@@ -70,6 +69,10 @@ type Peer struct {
 	lastAck time.Time
 
 	pauseMu sync.Mutex
+
+	// progressMu guards the progress of the snapshot download.
+	progressMu sync.Mutex
+	progress   snapshotProgressState
 }
 
 // NewPeer creates a peer that applies the segments of the source.
@@ -110,6 +113,9 @@ func NewPeer(cfg Config, sink SegmentSink) (*Peer, error) {
 // interval of the configuration.
 func (b *Peer) Run(ctx context.Context, addr string) error {
 	attempt := 0
+	// installed reports that the snapshot of the incremental mode is
+	// installed: the peer opens the ordinary session for the increments.
+	installed := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -117,11 +123,18 @@ func (b *Peer) Run(ctx context.Context, addr string) error {
 		started := time.Now()
 		handshaked := false
 		var err error
-		if b.cfg.Mode == ModeFull && !b.needsSnapshot() {
+		needs := b.needsSnapshot()
+		if b.cfg.Mode != ModeFull && installed {
+			needs = false
+		}
+		switch {
+		case b.cfg.Mode == ModeFull && !needs:
 			// The full mode has nothing to fetch: the peer waits for its
 			// sink and it does not open a connection.
 			err = errNoCopyNeeded
-		} else {
+		case needs:
+			handshaked, err = b.runSnapshot(ctx, addr)
+		default:
 			handshaked, err = b.runSession(ctx, addr)
 		}
 		switch {
@@ -138,6 +151,22 @@ func (b *Peer) Run(ctx context.Context, addr string) error {
 			// The full mode has nothing to fetch: the peer waits for its
 			// sink and comes back later.
 			err = nil
+		case errors.Is(err, errSnapshotRestart):
+			// The partial snapshot is gone: the download starts over at
+			// once without waiting for the delay of the attempts.
+			b.setLastError(nil)
+			attempt = 0
+			installed = false
+			continue
+		case err == nil:
+			// The snapshot of the incremental mode is installed: the
+			// stream continues after its baseline at once.
+			b.setLastError(nil)
+			attempt = 0
+			if b.cfg.Mode != ModeFull {
+				installed = true
+			}
+			continue
 		case errors.Is(err, ErrResyncRequired):
 			if b.cfg.Mode != ModeFull {
 				return err
@@ -439,14 +468,6 @@ type peerSession struct {
 	err     error
 	resync  error
 
-	// snapWriter receives the bytes of the snapshot. It is set when the
-	// manifest of the snapshot arrives.
-	snapWriter io.Writer
-	// snapMeta is the manifest of the snapshot that is received.
-	snapMeta SnapshotMeta
-	// snapBytes is the number of bytes of the snapshot that arrived.
-	snapBytes uint64
-
 	cancel   context.CancelFunc
 	once     sync.Once
 	pausedCh chan Paused
@@ -473,7 +494,6 @@ func (sess *peerSession) handshake(ctx context.Context) error {
 		DatabaseID:      segment.DatabaseID(sess.b.cfg.DatabaseID),
 		StreamID:        sess.b.cfg.StreamID,
 		Epoch:           sess.b.sink.Epoch(),
-		NeedsSnapshot:   sess.b.needsSnapshot(),
 		Mode:            sess.b.cfg.Mode,
 		PeerID:          sess.b.cfg.PeerID,
 		AppliedSeq:      applied,
@@ -597,18 +617,6 @@ func (sess *peerSession) readLoop(ctx context.Context) error {
 			if err := sess.applyBatch(ctx, m); err != nil {
 				return err
 			}
-		case MsgSnapshotMeta:
-			m, err := decodeSnapshotMeta(payload)
-			if err != nil {
-				return err
-			}
-			if err := sess.beginSnapshot(ctx, m); err != nil {
-				return err
-			}
-		case MsgSnapshotData:
-			if err := sess.writeSnapshotData(ctx, payload); err != nil {
-				return err
-			}
 		case MsgHeartbeat:
 			if _, err := decodeHeartbeat(payload); err != nil {
 				return err
@@ -658,69 +666,6 @@ func (sess *peerSession) heartbeatLoop(ctx context.Context) error {
 			}
 		}
 	}
-}
-
-// beginSnapshot starts the installation of a snapshot.
-//
-// The manifest of the snapshot names the sequence number the snapshot is
-// bound to and the size of its file. The bytes of the file follow in parts.
-func (sess *peerSession) beginSnapshot(ctx context.Context, meta SnapshotMeta) error {
-	if sess.b.snapSink == nil {
-		return fmt.Errorf("%w: the peer does not take a snapshot", ErrInvalidMessage)
-	}
-	w, err := sess.b.snapSink.BeginSnapshot(ctx, meta)
-	if err != nil {
-		return err
-	}
-	sess.mu.Lock()
-	sess.snapWriter = w
-	sess.snapMeta = meta
-	sess.snapBytes = 0
-	sess.mu.Unlock()
-	return nil
-}
-
-// writeSnapshotData writes a part of the file of the snapshot.
-//
-// The snapshot is installed when the last byte of the file arrived. The
-// peer acknowledges the baseline sequence of the snapshot, the source
-// continues with the transactions that follow it.
-func (sess *peerSession) writeSnapshotData(ctx context.Context, data []byte) error {
-	sess.mu.Lock()
-	w := sess.snapWriter
-	sess.mu.Unlock()
-	if w == nil {
-		return fmt.Errorf("%w: the bytes of the snapshot came before its manifest", ErrInvalidMessage)
-	}
-	n, err := w.Write(data)
-	if err != nil {
-		return err
-	}
-	sess.mu.Lock()
-	sess.snapBytes += uint64(n)
-	complete := sess.snapBytes == sess.snapMeta.Bytes
-	sess.mu.Unlock()
-	if !complete {
-		return nil
-	}
-	if err := sess.b.snapSink.CommitSnapshot(ctx); err != nil {
-		return err
-	}
-	sess.mu.Lock()
-	sess.applied = sess.snapMeta.BaselineSeq
-	sess.epoch = sess.snapMeta.Epoch
-	sess.snapWriter = nil
-	sess.mu.Unlock()
-	sess.b.setLastAck(time.Now())
-	if err := sess.conn.writeMessage(Ack{AppliedSeq: sess.appliedLocked(), Epoch: sess.epochLocked()}); err != nil {
-		return err
-	}
-	if sess.b.cfg.Mode == ModeFull {
-		// The copy of the full mode is installed: the session ends and the
-		// peer comes back for the next copy.
-		return errSnapshotInstalled
-	}
-	return nil
 }
 
 // applyBatch applies the segments of a batch.

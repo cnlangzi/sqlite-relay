@@ -20,6 +20,7 @@ func TestTheFullPeerOnlyGetsASnapshot(t *testing.T) {
 	hello := testHello(t, cfg, testToken)
 	hello.Mode = ModeFull
 	hello.NeedsSnapshot = true
+	hello.Lanes = 1
 	cl.write(signHello(hello, testToken))
 
 	types := readTypes(t, cl, 300*time.Millisecond)
@@ -126,6 +127,7 @@ func TestTheFullPeerDoesNotHoldTheStreamBack(t *testing.T) {
 	hello.PeerID = "peer-2"
 	hello.Mode = ModeFull
 	hello.NeedsSnapshot = true
+	hello.Lanes = 1
 	full.write(signHello(hello, testToken))
 	if _, _, err := full.read(); err != nil {
 		t.Fatalf("read: %v", err)

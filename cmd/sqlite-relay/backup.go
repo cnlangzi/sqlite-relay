@@ -103,6 +103,9 @@ type backupPeer struct {
 // The status of the backup is written into the file of the peer and the lines
 // of the log carry the name.
 func openBackup(ctx context.Context, cfg backup.Config, name string) (*backup.Peer, error) {
+	if cfg.Protocol.OnSnapshotProgress == nil {
+		cfg.Protocol.OnSnapshotProgress = cli.SnapshotProgressLogger(name)
+	}
 	peer, err := backup.Open(ctx, cfg)
 	if err != nil {
 		return nil, err

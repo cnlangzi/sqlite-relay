@@ -3,7 +3,6 @@ package source
 import (
 	"context"
 	"errors"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -205,9 +204,10 @@ func TestTheRuntimeBreaksTheStreamWithoutWritingABaseline(t *testing.T) {
 
 	p := startPeer(t, cfg)
 	createTable(t, d)
-	// The baseline of the peer is sent: the file of it is gone.
-	if !waitFor(t, func() bool { return snapshotFiles(t, cfg.SnapshotDir) == 0 }) {
-		t.Fatal("the file of the baseline was not removed")
+	// The transfer keeps the file of the baseline for the resumption
+	// window: the directory holds it while the peer may come back.
+	if !waitFor(t, func() bool { return snapshotFiles(t, cfg.SnapshotDir) == 1 }) {
+		t.Fatal("the runtime holds no file of the baseline")
 	}
 	// The directory of the snapshots cannot be written.
 	if err := os.Chmod(cfg.SnapshotDir, 0o555); err != nil {
@@ -228,8 +228,8 @@ func TestTheRuntimeBreaksTheStreamWithoutWritingABaseline(t *testing.T) {
 	if st.LastError != "" {
 		t.Errorf("the runtime reports the failure %q, want none", st.LastError)
 	}
-	if n := snapshotFiles(t, cfg.SnapshotDir); n != 0 {
-		t.Errorf("the directory of the snapshots holds %d files, want none", n)
+	if n := snapshotFiles(t, cfg.SnapshotDir); n != 1 {
+		t.Errorf("the directory of the snapshots holds %d files, want the one of the baseline", n)
 	}
 }
 
@@ -388,9 +388,10 @@ func TestTheStreamHoldsOneBaseline(t *testing.T) {
 		}
 	}
 
-	// The last peer that read the file is done: it is removed.
-	if !waitFor(t, func() bool { return snapshotFiles(t, cfg.SnapshotDir) == 0 }) {
-		t.Error("the file of the baseline was not removed")
+	// The transfers keep the file of the baseline for the resumption
+	// window: the directory holds the one file until the window is over.
+	if n := snapshotFiles(t, cfg.SnapshotDir); n != 1 {
+		t.Errorf("the directory of the snapshots holds %d files, want the one of the baseline", n)
 	}
 }
 
@@ -499,9 +500,9 @@ func (s *baselineSink) NeedsSnapshot() bool {
 }
 
 // BeginSnapshot starts the installation of the baseline.
-func (s *baselineSink) BeginSnapshot(ctx context.Context, meta protocol.SnapshotMeta) (io.Writer, error) {
+func (s *baselineSink) BeginSnapshot(ctx context.Context, meta protocol.SnapshotMeta, lanes int) (protocol.SnapshotWriter, error) {
 	s.once.Do(func() { close(s.begun) })
-	writer, err := s.peerSink.BeginSnapshot(ctx, meta)
+	writer, err := s.peerSink.BeginSnapshot(ctx, meta, lanes)
 	if err != nil {
 		return nil, err
 	}
@@ -516,18 +517,32 @@ func (s *baselineSink) releaseBaseline() {
 // heldWriter is the writer of a baseline that the test holds back.
 type heldWriter struct {
 	release chan struct{}
-	writer  io.Writer
+	writer  protocol.SnapshotWriter
 }
 
-// Write writes the bytes of the baseline when the test lets them through.
+// WriteAt writes the bytes of the baseline when the test lets them through.
 //
 // A writer without a release channel writes them right away.
-func (w *heldWriter) Write(p []byte) (int, error) {
+func (w *heldWriter) WriteAt(p []byte, off int64) (int, error) {
 	if w.release != nil {
 		<-w.release
 	}
-	return w.writer.Write(p)
+	return w.writer.WriteAt(p, off)
 }
+
+// Received returns the number of bytes every lane holds.
+func (w *heldWriter) Received() []uint64 {
+	return w.writer.Received()
+}
+
+// discardSnapshotWriter is a writer that drops the bytes of a snapshot.
+type discardSnapshotWriter struct{}
+
+// WriteAt drops the bytes of a snapshot.
+func (discardSnapshotWriter) WriteAt(p []byte, off int64) (int, error) { return len(p), nil }
+
+// Received returns no bytes of a snapshot.
+func (discardSnapshotWriter) Received() []uint64 { return nil }
 
 // snapshotFiles returns the number of the files of the snapshots in a
 // directory.

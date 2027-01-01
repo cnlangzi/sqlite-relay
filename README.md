@@ -328,6 +328,15 @@ open it again to see the new one. The primary side captures nothing for a
 peer that takes full copies: it does not write the log of the primary
 database for it.
 
+A snapshot travels over parallel connections: `-snapshot-lanes` sets their
+number, eight by default and at most 64. Every lane downloads a range of the
+snapshot and writes it at its offset, a lane that breaks continues at the
+offset it wrote, and a peer that is restarted continues a partial snapshot
+when the snapshot of the source is the same. A full copy travels over the
+same lanes and resume record. The progress of the download is in the status
+of the program (`Snapshot` in `status.json`) and in its log: a line when the
+download starts or resumes, a line every ten seconds and a line when it ends.
+
 The source checks the name of the peer against `protocol.Config.AllowedPeers`.
 A list that is not empty holds the peers that may connect: the name of
 `-peer-id` has to be in it. An empty list allows every peer that knows the
@@ -370,6 +379,7 @@ peers:
 | `stream` | the number of the stream of the deployment |
 | `peer-id` | the name of the peer: the source tells the peers of a deployment apart by it |
 | `addr` | the address of the source, `host:port` |
+| `snapshot-lanes` | the number of the connections the peer uses to download a snapshot, 8 by default |
 | `verify` | check the integrity of the database before a snapshot is installed, off by default |
 | `full` | take a full copy of the primary database instead of the increments of the stream; it belongs to the cold backup alone |
 | `full-interval` | the time between two full copies of the database, a duration like `6h`, 24h by default; it belongs to the cold backup alone |
@@ -475,22 +485,24 @@ The backup database of the backup side, below `backup.Config.Root`:
 
 ```text
 <Root>/<DatabaseID>/
-  backup.db       # the backup database
-  backup.db.new   # the snapshot that is on its way
-  state.json      # the state of the backup
-  status.json     # the status of the program
+  backup.db             # the backup database
+  backup.db.new         # the snapshot that is on its way
+  backup.db.new.resume  # the resume record of the snapshot that is on its way
+  state.json            # the state of the backup
+  status.json           # the status of the program
 ```
 
 The replica database of the replica side, below `slave.Config.Root`:
 
 ```text
 <Root>/<DatabaseID>/
-  replica.db       # the replica database
-  replica.db-wal   # the write-ahead log of the replica: the increments
-  replica.db-shm   # the shared memory of the replica
-  replica.db.new   # the snapshot that is on its way
-  state.json       # the state of the replica
-  status.json      # the status of the program
+  replica.db             # the replica database
+  replica.db-wal         # the write-ahead log of the replica: the increments
+  replica.db-shm         # the shared memory of the replica
+  replica.db.new         # the snapshot that is on its way
+  replica.db.new.resume  # the resume record of the snapshot that is on its way
+  state.json             # the state of the replica
+  status.json            # the status of the program
 ```
 
 ## Operations and monitoring
@@ -509,6 +521,11 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `source.Peer.Stats().Peers` (`source.PeerStat`) | `CooldownStreak` | the number of times the peer was isolated in a row |
 | `source.Peer.Stats().Peers` (`source.PeerStat`) | `LastProgressSeq` | the sequence number the peer applied the last time it made progress |
 | `source.Peer.Stats().Peers` (`source.PeerStat`) | `LastProgressAt` | when the peer made progress the last time |
+| `source.Peer.Stats().Peers` (`source.PeerStat`) | `SnapshotBytes` | the bytes of the snapshot that are on the disk of the peer |
+| `source.Peer.Stats().Peers` (`source.PeerStat`) | `SnapshotTotal` | the size of the file of the snapshot |
+| `source.Peer.Stats().Peers` (`source.PeerStat`) | `SnapshotLanes` | the number of the lanes of the snapshot download |
+| `source.Peer.Stats().Peers` (`source.PeerStat`) | `SnapshotRate` | the rate of the snapshot download in bytes per second |
+| `source.Peer.Stats().Peers` (`source.PeerStat`) | `SnapshotETA` | the estimated time the snapshot download needs |
 | `source.Peer.Stats()` | `Pending` | the work the spool holds: the segments that are not published yet, the bytes of the closed segments, the bytes of the segment that is open, the age of the oldest one and whether the spool should sync |
 | `source.Peer.Stats()` | `SpoolFull` | the spool reached its limit and the capture stands still |
 | `source.Peer.Stats().Driver` (`driver.Stats`) | `WALUnackedBytes` | the bytes the log holds that the consumer did not acknowledge |
@@ -535,12 +552,14 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `backup.Peer.Stats()` | `ApplyErrors` | the transactions that could not be applied |
 | `backup.Peer.Stats()` | `CorruptSegments` | the segments that did not hold what they said |
 | `backup.Peer.Stats()` | `SnapshotRequired` | the number of the times the backup asked for a snapshot |
+| `backup.Peer.Stats()` | `Snapshot` | the progress of the snapshot download of the backup |
 | `backup.Peer.Stats()` | `LastError` | the failure of the backup that is not over yet |
 | `backup.Peer.Stats()` | `LastErrorAt` | when the last failure of the backup happened |
 | `slave.Peer.Stats()` | `Attempts` | the connections opened since the replica started |
 | `slave.Peer.Stats()` | `ApplyErrors` | the transactions that could not be applied |
 | `slave.Peer.Stats()` | `CorruptSegments` | the segments that did not hold what they said |
 | `slave.Peer.Stats()` | `SnapshotRequired` | the number of the times the replica asked for a snapshot |
+| `slave.Peer.Stats()` | `Snapshot` | the progress of the snapshot download of the replica |
 | `slave.Peer.Stats()` | `Checkpoints` | the number of the checkpoints that were run |
 | `slave.Peer.Stats()` | `CheckpointBusy` | the number of the checkpoints a reader of the replica held up |
 | `slave.Peer.Stats()` | `WALBytes` | the size of the write-ahead log of the replica |

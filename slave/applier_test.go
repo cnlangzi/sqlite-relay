@@ -523,7 +523,7 @@ func TestOpenRemovesTheLogOfAnInterruptedInstallation(t *testing.T) {
 	// says that the installation is not finished and the temporary file of
 	// the snapshot is on the disk.
 	meta := snapshotMeta(t, other, "app.db", 5, 20)
-	w, err := app.BeginSnapshot(context.Background(), meta)
+	w, err := app.BeginSnapshot(context.Background(), meta, 1)
 	if err != nil {
 		t.Fatalf("BeginSnapshot: %v", err)
 	}
@@ -531,7 +531,7 @@ func TestOpenRemovesTheLogOfAnInterruptedInstallation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read the database: %v", err)
 	}
-	if _, err := w.Write(b); err != nil {
+	if _, err := w.WriteAt(b, 0); err != nil {
 		t.Fatalf("write the snapshot: %v", err)
 	}
 	st := readState(t, app.statePath)

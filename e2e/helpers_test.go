@@ -817,6 +817,17 @@ func (p *primary) handle(line string) string {
 		if err := p.insertEntries(n); err != nil {
 			return fmt.Sprintf("err %v", err)
 		}
+	case "blob":
+		nums, err := numbers(fields)
+		if err != nil {
+			return fmt.Sprintf("err %v", err)
+		}
+		if len(nums) != 2 {
+			return "err the command needs a number of rows and a size"
+		}
+		if err := p.insertBlobs(nums[0], nums[1]); err != nil {
+			return fmt.Sprintf("err %v", err)
+		}
 	case "ddl":
 		stmt, ok := argument(fields)
 		if !ok {
@@ -1347,6 +1358,12 @@ func (r *relay) waitCatchUp() {
 		bck := r.backupStats()
 		if !src.Capturing {
 			// The source waits for the backup: the capture did not start.
+			since = time.Time{}
+			return false
+		}
+		if !bck.Connected {
+			// The backup is not on the ordinary session yet: it is still
+			// downloading its baseline.
 			since = time.Time{}
 			return false
 		}
