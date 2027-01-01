@@ -133,6 +133,8 @@ type PeerStat struct {
 	// Connected reports that the peer is on the line: it has a session
 	// that ran the handshake.
 	Connected bool
+	// Disabled reports that the operator disabled the peer.
+	Disabled bool
 	// UnackedSegments is the number of the published segments the peer did
 	// not apply: a segment the peer did not apply is one whose last
 	// sequence number is above the sequence number the peer applied. It is
@@ -171,6 +173,12 @@ type PeerStat struct {
 	SnapshotRate float64
 	// SnapshotETA is the estimated time the snapshot download needs.
 	SnapshotETA time.Duration
+	// IncrementRate is the number of bytes per second the peer applied over
+	// the sliding window.
+	IncrementRate float64
+	// IncrementETA is the time the peer needs to apply the published
+	// segments it did not apply yet, at the rate of the window.
+	IncrementETA time.Duration
 }
 
 // Stats is a snapshot of the state of the runtime.
@@ -200,6 +208,8 @@ type Stats struct {
 	LastAck time.Time
 	// Peers holds the state of every peer the runtime knows.
 	Peers []PeerStat
+	// DisabledPeers holds the names of the peers the operator disabled.
+	DisabledPeers []string
 	// Connected reports that at least one peer is on the line.
 	Connected bool
 	// Sessions is the number of the sessions the source accepted since it
@@ -349,6 +359,10 @@ type Peer struct {
 	released map[string]releasedPeer
 	// states holds the state of every peer the runtime watches.
 	states map[string]*peerState
+	// disabled holds the peers the operator disabled.
+	disabled map[string]struct{}
+	// increments holds the sliding window of the progress of the peers.
+	increments map[string]*incrementWindow
 	// wake tells the watchdog that the spool is full. The check of the
 	// pressure of the primary database does not wait for the next tick when
 	// the spool refuses a transaction.
@@ -451,18 +465,30 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 	}
 
 	p := &Peer{
-		drv:      cfg.Driver,
-		sp:       sp,
-		ackSeq:   map[string]uint64{},
-		released: map[string]releasedPeer{},
-		states:   map[string]*peerState{},
-		wake:     make(chan struct{}, 1),
+		drv:        cfg.Driver,
+		sp:         sp,
+		ackSeq:     map[string]uint64{},
+		released:   map[string]releasedPeer{},
+		states:     map[string]*peerState{},
+		disabled:   map[string]struct{}{},
+		increments: map[string]*incrementWindow{},
+		wake:       make(chan struct{}, 1),
 	}
 	// The runtime refuses the peers while it is paused and while it protects
 	// the primary database: the reason of the refusal is part of the answer
 	// of the handshake.
 	cfg.Protocol.OnPeerConnected = p.refuseWhenClosed(cfg.Protocol.OnPeerConnected)
 	p.cfg = cfg
+	// The disabled peers are read before the threshold of the collection is
+	// computed: a disabled peer may not hold the segments back.
+	disabled, derr := readDisabledPeers(disabledPeersPathOf(cfg))
+	if derr != nil {
+		// The file is of no use: every peer is served and the failure stays
+		// visible in the statistics.
+		p.fail(sourcePeer, derr)
+	} else {
+		p.disabled = disabled
+	}
 
 	prod, err := snapshot.New(snapshot.Config{
 		Dir:        cfg.SnapshotDir,
@@ -588,6 +614,7 @@ func (p *Peer) Stats() Stats {
 		SnapshotReason:   p.snapshotReason,
 		Capturing:        p.drv.Capturing(),
 		Abandons:         p.abandons,
+		DisabledPeers:    p.disabledListLocked(),
 	}
 	p.mu.Unlock()
 
@@ -634,15 +661,15 @@ func (p *Peer) Stats() Stats {
 	// The runtime is connected when a peer is on the line: the flag and the
 	// peers come from the same snapshot.
 	for _, peer := range st.Peers {
-		if peer.Connected {
+		if peer.Connected && !peer.Disabled {
 			st.Connected = true
 			break
 		}
 	}
-	// The peers that were released do not hold the stream back: the lag of
-	// the runtime is the lag of the peers that count.
+	// The peers that were released or disabled do not hold the stream back:
+	// the lag of the runtime is the lag of the peers that count.
 	for _, peer := range st.Peers {
-		if peer.Released || peer.LastAck.IsZero() {
+		if peer.Disabled || peer.Released || peer.LastAck.IsZero() {
 			continue
 		}
 		if st.LastAck.IsZero() || peer.LastAck.Before(st.LastAck) {
@@ -704,12 +731,25 @@ func (p *Peer) peerStats() []PeerStat {
 			st.UnackedSegments, st.UnackedBytes, st.UnackedAge = unackedFor(segs, st.AppliedSeq)
 		}
 	}
+	// A peer that disappeared from the statistics starts its window over.
+	p.mu.Lock()
+	for id := range p.increments {
+		if _, ok := states[id]; !ok {
+			delete(p.increments, id)
+		}
+	}
+	p.mu.Unlock()
 	out := make([]PeerStat, 0, len(states))
 	for _, st := range states {
-		if p.isReleased(st.ID) {
-			st.Released = true
+		if p.isDisabled(st.ID) {
+			st.Disabled = true
+		} else {
+			if p.isReleased(st.ID) {
+				st.Released = true
+			}
+			p.noteIsolation(st)
+			p.noteIncrement(st, epoch)
 		}
-		p.noteIsolation(st)
 		progress := p.proto.SnapshotProgress(st.ID)
 		st.SnapshotBytes = progress.Received
 		st.SnapshotTotal = progress.Total

@@ -678,7 +678,7 @@ func (p *Peer) logPressure() int64 {
 // The peer has to be on the line as well: the acknowledgement of a peer that
 // went away says nothing about the relay.
 func (p *Peer) probeSucceeded(peerID string) bool {
-	if peerID == "" {
+	if peerID == "" || p.isDisabled(peerID) {
 		return false
 	}
 	p.protectMu.Lock()
@@ -730,6 +730,9 @@ func (p *Peer) probeSucceeded(peerID string) bool {
 // The claim is given back when the snapshot fails: the next peer may probe the
 // stream then.
 func (p *Peer) claimProbe(peerID string) bool {
+	if p.isDisabled(peerID) {
+		return false
+	}
 	p.protectMu.Lock()
 	defer p.protectMu.Unlock()
 	if !p.protection.active {

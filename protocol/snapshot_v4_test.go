@@ -802,6 +802,56 @@ func TestTheSourceKeepsTheReaderOfASnapshotForTheResumeWindow(t *testing.T) {
 	}
 }
 
+// TestTheSourceDropsTheTransferOfAPeer checks that the source discards the
+// transfer of the peer and closes its reader at once.
+func TestTheSourceDropsTheTransferOfAPeer(t *testing.T) {
+	cfg := testConfig(t)
+	const size = 8 << 20
+	data := v4Data(size)
+	provider := &v4RecordingProvider{meta: v4Meta(cfg, 3, 7), data: data}
+	src := &fakeSource{}
+	src.setEpoch(3)
+	addr, source, _ := startSourceWithSnapshot(t, cfg, src, provider)
+
+	cl := dialClient(t, addr)
+	cl.write(v4FreshSnapshotHello(t, cfg, 0, 1))
+	_ = v4ReadMeta(t, cl)
+	_ = v4ReadData(t, cl)
+	_ = cl.conn.Close()
+	if !waitFor(t, 2*time.Second, func() bool {
+		for _, sess := range source.SnapshotSessions() {
+			if sess.Lane == 0 {
+				return !sess.Transferring
+			}
+		}
+		return false
+	}) {
+		t.Fatalf("the lane did not end: %+v", source.SnapshotSessions())
+	}
+	reader := provider.latestReader()
+	if reader == nil {
+		t.Fatal("the provider produced no reader")
+	}
+	if reader.isClosed() {
+		t.Fatal("the reader was closed before it was dropped")
+	}
+
+	source.DropTransfer(cfg.PeerID)
+	if !reader.isClosed() {
+		t.Fatal("the dropped transfer still holds the reader")
+	}
+	if progress := source.SnapshotProgress(cfg.PeerID); progress.Total != 0 || progress.Received != 0 || progress.Lanes != 0 {
+		t.Errorf("the source still reports the dropped transfer: %+v", progress)
+	}
+	fresh := dialClient(t, addr)
+	fresh.write(v4FreshSnapshotHello(t, cfg, 0, 1))
+	_ = v4ReadMeta(t, fresh)
+	_ = fresh.conn.Close()
+	if calls := provider.callCount(); calls != 2 {
+		t.Errorf("the provider produced %d snapshots after the drop, want 2", calls)
+	}
+}
+
 // v4BarrierSink holds the second write of the snapshot until the test
 // releases it.
 type v4BarrierSink struct {

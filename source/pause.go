@@ -20,6 +20,9 @@ var errPeersPaused = errors.New("source: the peers are paused by the operator")
 // come back.
 var errPeerIsolated = errors.New("source: the peer is isolated and waits for its cooldown")
 
+// errPeerDisabled reports that the operator disabled the peer.
+var errPeerDisabled = errors.New("source: the peer is disabled by the operator")
+
 // errNotReady reports that the runtime does not serve a peer.
 //
 // The reason of the refusal of the hook of the caller stays on this side: the
@@ -163,6 +166,9 @@ func (p *Peer) refuseWhenClosed(hook func(context.Context, string, protocol.Mode
 // A peer that was isolated waits for its cooldown: it may not come back right
 // away.
 func (p *Peer) admitPeer(peerID string, mode protocol.Mode) error {
+	if p.isDisabled(peerID) {
+		return errPeerDisabled
+	}
 	if p.isPaused() {
 		return errPeersPaused
 	}
@@ -193,6 +199,9 @@ func (p *Peer) admitPeer(peerID string, mode protocol.Mode) error {
 // gone is told to take a new baseline and it takes no baseline now. The peer
 // that takes the baseline is the one that probes the stream.
 func (p *Peer) probeAllowed(peerID string) bool {
+	if p.isDisabled(peerID) {
+		return false
+	}
 	p.protectMu.Lock()
 	defer p.protectMu.Unlock()
 	return p.protection.probeGranted || (peerID != "" && p.protection.probePeer == peerID)

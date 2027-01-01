@@ -49,6 +49,11 @@ func (p *Peer) snapshotTransferring() bool {
 // A paused runtime produces no anchor: the peer asks again when the runtime
 // is resumed.
 func (s *snapshotProvider) Snapshot(ctx context.Context) (protocol.SnapshotMeta, io.ReadCloser, error) {
+	peerID := protocol.SnapshotPeer(ctx)
+	// The operator disabled the peer: it gets no baseline.
+	if s.p.isDisabled(peerID) {
+		return protocol.SnapshotMeta{}, nil, errPeerDisabled
+	}
 	// The runtime is paused: it produces no anchor. The peer asks again
 	// when the runtime is resumed.
 	if s.p.isPaused() {
@@ -82,7 +87,6 @@ func (s *snapshotProvider) Snapshot(ctx context.Context) (protocol.SnapshotMeta,
 	}
 	// The peer claims the probe: one peer holds it and it proves that the
 	// relay works again.
-	peerID := protocol.SnapshotPeer(ctx)
 	if !s.p.claimProbe(peerID) {
 		return protocol.SnapshotMeta{}, nil, errProbeTaken
 	}
@@ -98,7 +102,7 @@ func (s *snapshotProvider) Snapshot(ctx context.Context) (protocol.SnapshotMeta,
 	s.p.heal(sourceSnapshot)
 	// The anchor opened the capture of the driver: the runtime may not
 	// capture while it is paused.
-	if err := s.p.afterAnchor(protocol.SnapshotPeer(ctx)); err != nil {
+	if err := s.p.afterAnchor(peerID); err != nil {
 		_ = r.Close()
 		return protocol.SnapshotMeta{}, nil, err
 	}
