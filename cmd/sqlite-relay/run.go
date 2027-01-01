@@ -102,6 +102,9 @@ type peerEntry struct {
 	// CheckpointBytes is the size the log of the replica may grow to. It
 	// belongs to the replica alone.
 	CheckpointBytes *int64 `yaml:"checkpoint-bytes"`
+	// SnapshotLanes is the number of the connections used to download a
+	// snapshot.
+	SnapshotLanes *int `yaml:"snapshot-lanes"`
 }
 
 // readPeers reads the peers of a configuration file.
@@ -210,13 +213,18 @@ func (e peerEntry) name(index int) string {
 // The settings of the configuration file and the flags of the roles of the
 // relay name the same deployment.
 func (e peerEntry) flags() cli.Flags {
+	lanes := cli.DefaultSnapshotLanes
+	if e.SnapshotLanes != nil {
+		lanes = *e.SnapshotLanes
+	}
 	return cli.Flags{
-		Root:     e.Root,
-		Token:    e.Token,
-		Database: e.Database,
-		Stream:   e.stream(),
-		PeerID:   e.PeerID,
-		Addr:     e.Addr,
+		Root:          e.Root,
+		Token:         e.Token,
+		Database:      e.Database,
+		Stream:        e.stream(),
+		PeerID:        e.PeerID,
+		Addr:          e.Addr,
+		SnapshotLanes: lanes,
 	}
 }
 

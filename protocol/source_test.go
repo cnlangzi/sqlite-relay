@@ -972,6 +972,7 @@ func TestTheSourceIgnoresTheAppliedSequenceOfAPeerThatAsksForASnapshot(t *testin
 	cl := dialClient(t, addr)
 	h := testHello(t, cfg, testToken)
 	h.NeedsSnapshot = true
+	h.Lanes = 1
 	h.AppliedSeq = 42
 	cl.write(signHello(h, testToken))
 	if _, _, err := cl.read(); err != nil {

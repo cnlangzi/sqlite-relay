@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -198,6 +199,34 @@ peers:
 			want: []string{"share"},
 		},
 		{
+			name: "an entry with no snapshot lane",
+			config: `peers:
+  - role: backup
+    root: %root%/backups
+    token: /etc/relay/token
+    database: primary.db
+    stream: 1
+    peer-id: backup-1
+    addr: 127.0.0.1:9000
+    snapshot-lanes: 0
+`,
+			want: []string{"snapshot lanes"},
+		},
+		{
+			name: "an entry with too many snapshot lanes",
+			config: `peers:
+  - role: slave
+    root: %root%/replicas
+    token: /etc/relay/token
+    database: primary.db
+    stream: 1
+    peer-id: replica-1
+    addr: 127.0.0.1:9000
+    snapshot-lanes: 65
+`,
+			want: []string{"snapshot lanes"},
+		},
+		{
 			name: "peers that name the same deployment",
 			config: `peers:
   - role: backup
@@ -322,6 +351,54 @@ func TestTheColdBackupOfAConfigFileTakesTheModeOfItsEntry(t *testing.T) {
 			}
 			if cfg.Protocol.RefreshInterval != tt.interval {
 				t.Errorf("the interval of the cold backup is %s, want %s", cfg.Protocol.RefreshInterval, tt.interval)
+			}
+		})
+	}
+}
+
+// TestTheSnapshotLanesOfAConfigFile checks that the snapshot lanes of a
+// configuration file name the connections of the download of the snapshot.
+func TestTheSnapshotLanesOfAConfigFile(t *testing.T) {
+	tests := []struct {
+		name string
+		// keys holds the keys of the entry that name the lanes.
+		keys string
+		// lanes is the number of the lanes the peer has to take.
+		lanes int
+	}{
+		{name: "an entry without the snapshot lanes", lanes: 8},
+		{name: "an entry with four lanes", keys: "    snapshot-lanes: 4\n", lanes: 4},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, role := range []string{backupRole, slaveRole} {
+				path := writeConfig(t, dir, fmt.Sprintf(`peers:
+  - role: %s
+    root: %%root%%/%s
+    token: /etc/relay/token
+    database: primary.db
+    stream: 1
+    peer-id: peer-1
+    addr: 127.0.0.1:9000
+`, role, role)+tt.keys)
+
+				entries, err := readPeers(path)
+				if err != nil {
+					t.Fatalf("read the configuration file: %v", err)
+				}
+				if err := checkPeers(entries); err != nil {
+					t.Fatalf("the configuration file is not valid: %v", err)
+				}
+				var got int
+				if role == backupRole {
+					got = entries[0].backupConfig().Protocol.SnapshotLanes
+				} else {
+					got = entries[0].slaveConfig().Protocol.SnapshotLanes
+				}
+				if got != tt.lanes {
+					t.Errorf("the %s takes %d snapshot lanes, want %d", role, got, tt.lanes)
+				}
 			}
 		})
 	}

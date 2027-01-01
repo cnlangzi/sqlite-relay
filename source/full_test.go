@@ -2,7 +2,6 @@ package source
 
 import (
 	"context"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -47,12 +46,19 @@ func (s *fullSink) NeedsSnapshot() bool {
 	return true
 }
 
-func (s *fullSink) BeginSnapshot(ctx context.Context, meta protocol.SnapshotMeta) (io.Writer, error) {
+func (s *fullSink) ResumeSnapshot() (protocol.SnapshotResume, bool) {
+	return protocol.SnapshotResume{}, false
+}
+
+func (s *fullSink) BeginSnapshot(ctx context.Context, meta protocol.SnapshotMeta, lanes int) (protocol.SnapshotWriter, error) {
 	if s.begun != nil {
 		s.once.Do(func() { close(s.begun) })
 	}
-	return &heldWriter{release: s.release, writer: io.Discard}, nil
+	return &heldWriter{release: s.release, writer: discardSnapshotWriter{lanes: lanes}}, nil
 }
+
+// DiscardSnapshot throws the partial snapshot of the sink away.
+func (s *fullSink) DiscardSnapshot() error { return nil }
 
 func (s *fullSink) CommitSnapshot(ctx context.Context) error {
 	s.mu.Lock()

@@ -5,22 +5,35 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"time"
 
 	"github.com/cnlangzi/sqlite-relay/protocol"
 )
 
-// BeginSnapshot starts the installation of a snapshot.
+// ResumeSnapshot returns the partial snapshot of the backup.
+func (a *applier) ResumeSnapshot() (protocol.SnapshotResume, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.installer.ResumeSnapshot()
+}
+
+// BeginSnapshot starts or continues the installation of a snapshot.
 //
 // The bytes of the snapshot are written into a temporary file next to the
 // backup database. The file replaces the backup database when the snapshot
 // is committed.
-func (a *applier) BeginSnapshot(ctx context.Context, meta protocol.SnapshotMeta) (io.Writer, error) {
+func (a *applier) BeginSnapshot(ctx context.Context, meta protocol.SnapshotMeta, lanes int) (protocol.SnapshotWriter, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.installer.BeginSnapshot(ctx, meta)
+	return a.installer.BeginSnapshot(ctx, meta, lanes)
+}
+
+// DiscardSnapshot removes the partial snapshot of the backup.
+func (a *applier) DiscardSnapshot() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.installer.DiscardSnapshot()
 }
 
 // CommitSnapshot finishes the installation of a snapshot.

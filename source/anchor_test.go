@@ -39,13 +39,14 @@ func TestThePeersThatAskForABaselineShareTheAnchor(t *testing.T) {
 	var mu sync.Mutex
 	connected := map[string]bool{}
 	ready := make(chan struct{})
+	var readyOnce sync.Once
 	cfg.Protocol.OnPeerConnected = func(ctx context.Context, peerID string, mode protocol.Mode) error {
 		mu.Lock()
 		connected[peerID] = true
 		last := len(connected) == peers
 		mu.Unlock()
 		if last {
-			close(ready)
+			readyOnce.Do(func() { close(ready) })
 		}
 		select {
 		case <-ready:

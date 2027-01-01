@@ -300,7 +300,10 @@ func (p *Peer) snapshotBaselines(epoch uint64) map[string]uint64 {
 			// gone.
 			continue
 		}
-		out[sess.PeerID] = sess.BaselineSeq
+		// The baseline of the peer is the highest baseline of its lanes.
+		if cur, ok := out[sess.PeerID]; !ok || sess.BaselineSeq > cur {
+			out[sess.PeerID] = sess.BaselineSeq
+		}
 	}
 	return out
 }

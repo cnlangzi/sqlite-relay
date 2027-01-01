@@ -127,6 +127,7 @@ func (p *Peer) peerStuck(peerID string) bool {
 // the same boundary.
 func (p *Peer) effectiveBoundary(id string, seq uint64) uint64 {
 	epoch := p.sp.Epoch()
+	boundary := seq
 	for _, sess := range p.proto.SnapshotSessions() {
 		if sess.PeerID != id || sess.Mode == protocol.ModeFull {
 			continue
@@ -136,11 +137,11 @@ func (p *Peer) effectiveBoundary(id string, seq uint64) uint64 {
 			// gone.
 			continue
 		}
-		if sess.BaselineSeq > seq {
-			return sess.BaselineSeq
+		if sess.BaselineSeq > boundary {
+			boundary = sess.BaselineSeq
 		}
 	}
-	return seq
+	return boundary
 }
 
 // isolatePeer takes a peer out of the stream.
@@ -181,7 +182,7 @@ func (p *Peer) isolatePeer(ctx context.Context, peerID string) {
 	//
 	// The session that is closed is the one that was observed: a peer that
 	// comes back in the meantime takes the place of the session it had.
-	if id, ok := p.proto.SessionID(peerID); ok {
+	for _, id := range p.proto.SessionIDs(peerID) {
 		p.proto.CloseSession(id, "the peer did not apply the stream")
 	}
 }
@@ -240,17 +241,23 @@ func (p *Peer) noteProgress() {
 		st.seq = seq
 	}
 	// The bytes of a snapshot that are on the wire are progress: a download
-	// that stands still is a peer that does not make progress.
+	// that stands still is a peer that does not make progress. The bytes of
+	// the lanes of a peer are summed: one moving lane is progress.
+	sums := map[string]uint64{}
 	for _, sess := range p.proto.SnapshotSessions() {
 		if sess.Mode == protocol.ModeFull {
 			continue
 		}
-		st := p.state(sess.PeerID)
-		if st.transferred >= sess.Transferred {
-			continue
+		sums[sess.PeerID] += sess.Transferred
+	}
+	for id, sum := range sums {
+		st := p.state(id)
+		if sum > st.transferred {
+			st.transferred = sum
+			st.at = now
+		} else if sum < st.transferred {
+			st.transferred = sum
 		}
-		st.transferred = sess.Transferred
-		st.at = now
 	}
 }
 

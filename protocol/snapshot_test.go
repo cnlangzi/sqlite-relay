@@ -31,7 +31,7 @@ func TestPeerAsksForASnapshotWhenItHasNoBaseline(t *testing.T) {
 	srv := newTestServer(t, cfg)
 	startPeer(t, cfg, &fakeSink{needsSnapshot: true}, srv.addr())
 
-	if !waitFor(t, 5*time.Second, func() bool { return srv.helloCount() == 1 }) {
+	if !waitFor(t, 5*time.Second, func() bool { return srv.helloCount() >= 1 }) {
 		t.Fatal("the peer did not connect")
 	}
 	hello, ok := srv.lastHello()
@@ -40,6 +40,12 @@ func TestPeerAsksForASnapshotWhenItHasNoBaseline(t *testing.T) {
 	}
 	if !hello.NeedsSnapshot {
 		t.Error("the hello does not ask for a snapshot")
+	}
+	if hello.Lanes != uint8(cfg.SnapshotLanes) {
+		t.Errorf("the hello asks for %d lanes, want %d", hello.Lanes, cfg.SnapshotLanes)
+	}
+	if hello.Lane >= hello.Lanes {
+		t.Errorf("the lane %d is not below %d lanes", hello.Lane, hello.Lanes)
 	}
 }
 

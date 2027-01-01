@@ -1,12 +1,10 @@
 package source
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -716,7 +714,7 @@ func TestTheBaselineOfTheStreamThatWasGivenUpHoldsTheRowsOfThePrimary(t *testing
 	// The baseline holds the rows of the primary database: the transaction
 	// that did not fit into the spool is in it.
 	baseline := filepath.Join(dir, "baseline.db")
-	if err := os.WriteFile(baseline, sink.buf.Bytes(), 0o644); err != nil {
+	if err := os.WriteFile(baseline, sink.baseline(), 0o644); err != nil {
 		t.Fatalf("write the baseline: %v", err)
 	}
 	want := rowCount(t, path)
@@ -734,10 +732,8 @@ type snapshotSink struct {
 	begun chan struct{}
 	// committed is closed when the snapshot is installed.
 	committed chan struct{}
-	// buf holds the bytes of the snapshot.
-	buf  bytes.Buffer
-	once sync.Once
-	done sync.Once
+	once      sync.Once
+	done      sync.Once
 }
 
 // NeedsSnapshot reports that the sink has no baseline yet.
@@ -746,9 +742,9 @@ func (s *snapshotSink) NeedsSnapshot() bool {
 }
 
 // BeginSnapshot starts the installation of a snapshot.
-func (s *snapshotSink) BeginSnapshot(ctx context.Context, meta protocol.SnapshotMeta) (io.Writer, error) {
+func (s *snapshotSink) BeginSnapshot(ctx context.Context, meta protocol.SnapshotMeta, lanes int) (protocol.SnapshotWriter, error) {
 	s.once.Do(func() { close(s.begun) })
-	return &s.buf, nil
+	return s.peerSink.BeginSnapshot(ctx, meta, lanes)
 }
 
 // CommitSnapshot finishes the installation of the snapshot.

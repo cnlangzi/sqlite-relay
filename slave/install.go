@@ -21,15 +21,29 @@ const (
 	headerSize = 100
 )
 
-// BeginSnapshot starts the installation of a snapshot.
+// ResumeSnapshot returns the partial snapshot of the replica.
+func (a *applier) ResumeSnapshot() (protocol.SnapshotResume, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.installer.ResumeSnapshot()
+}
+
+// BeginSnapshot starts or continues the installation of a snapshot.
 //
 // The bytes of the snapshot are written into a temporary file next to the
 // replica database. The file replaces the replica database when the
 // snapshot is committed.
-func (a *applier) BeginSnapshot(ctx context.Context, meta protocol.SnapshotMeta) (io.Writer, error) {
+func (a *applier) BeginSnapshot(ctx context.Context, meta protocol.SnapshotMeta, lanes int) (protocol.SnapshotWriter, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.installer.BeginSnapshot(ctx, meta)
+	return a.installer.BeginSnapshot(ctx, meta, lanes)
+}
+
+// DiscardSnapshot removes the partial snapshot of the replica.
+func (a *applier) DiscardSnapshot() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.installer.DiscardSnapshot()
 }
 
 // CommitSnapshot finishes the installation of a snapshot.

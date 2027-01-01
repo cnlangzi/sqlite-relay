@@ -160,6 +160,17 @@ type PeerStat struct {
 	LastProgressSeq uint64
 	// LastProgressAt is the time the peer made progress the last time.
 	LastProgressAt time.Time
+	// SnapshotBytes is the number of bytes of the snapshot that are on the
+	// disk of the peer.
+	SnapshotBytes uint64
+	// SnapshotTotal is the size of the file of the snapshot.
+	SnapshotTotal uint64
+	// SnapshotLanes is the number of the lanes of the snapshot download.
+	SnapshotLanes int
+	// SnapshotRate is the rate of the snapshot download in bytes per second.
+	SnapshotRate float64
+	// SnapshotETA is the estimated time the snapshot download needs.
+	SnapshotETA time.Duration
 }
 
 // Stats is a snapshot of the state of the runtime.
@@ -699,6 +710,12 @@ func (p *Peer) peerStats() []PeerStat {
 			st.Released = true
 		}
 		p.noteIsolation(st)
+		progress := p.proto.SnapshotProgress(st.ID)
+		st.SnapshotBytes = progress.Received
+		st.SnapshotTotal = progress.Total
+		st.SnapshotLanes = progress.Lanes
+		st.SnapshotRate = progress.Rate
+		st.SnapshotETA = progress.ETA
 		out = append(out, *st)
 	}
 	slices.SortFunc(out, func(a, b PeerStat) int { return cmp.Compare(a.ID, b.ID) })

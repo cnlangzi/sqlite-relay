@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/cnlangzi/sqlite-relay/protocol"
@@ -28,6 +29,9 @@ const statusName = "status.json"
 
 // statusInterval is the time between two writes of the status.
 const statusInterval = time.Second
+
+// DefaultSnapshotLanes is the number of the lanes of a snapshot download.
+const DefaultSnapshotLanes = 8
 
 // Flags holds the settings that the programs of the relay share.
 type Flags struct {
@@ -46,6 +50,9 @@ type Flags struct {
 	PeerID string
 	// Addr is the address of the source of the deployment.
 	Addr string
+	// SnapshotLanes is the number of the connections the peer uses to
+	// download a snapshot.
+	SnapshotLanes int
 }
 
 // Bind binds the flags of the deployment to the flag set.
@@ -56,6 +63,7 @@ func (f *Flags) Bind(fs *flag.FlagSet) {
 	fs.Uint64Var(&f.Stream, "stream", 0, "the number of the stream of the deployment")
 	fs.StringVar(&f.PeerID, "peer-id", "", "the name of this peer")
 	fs.StringVar(&f.Addr, "addr", "", "the address of the source of the deployment")
+	fs.IntVar(&f.SnapshotLanes, "snapshot-lanes", DefaultSnapshotLanes, "the number of the connections used to download a snapshot")
 }
 
 // Check reports the settings that have no default.
@@ -71,6 +79,8 @@ func (f Flags) Check() error {
 		return errors.New("the name of the peer is empty")
 	case f.Addr == "":
 		return errors.New("the address of the source is empty")
+	case f.SnapshotLanes < 1 || f.SnapshotLanes > protocol.MaxSnapshotLanes:
+		return fmt.Errorf("the number of the snapshot lanes is %d, want between 1 and %d", f.SnapshotLanes, protocol.MaxSnapshotLanes)
 	}
 	return nil
 }
@@ -78,10 +88,11 @@ func (f Flags) Check() error {
 // Protocol returns the settings of the connection to the source.
 func (f Flags) Protocol() protocol.Config {
 	return protocol.Config{
-		TokenFile:  f.Token,
-		DatabaseID: f.Database,
-		StreamID:   f.Stream,
-		PeerID:     f.PeerID,
+		TokenFile:     f.Token,
+		DatabaseID:    f.Database,
+		StreamID:      f.Stream,
+		PeerID:        f.PeerID,
+		SnapshotLanes: f.SnapshotLanes,
 	}
 }
 
@@ -143,6 +154,48 @@ func WriteStatus(path string, status any) error {
 		return fmt.Errorf("cli: replace %s: %w", path, err)
 	}
 	return nil
+}
+
+// SnapshotProgressLogger returns a callback that logs the progress of a
+// snapshot download of a role.
+//
+// The callback writes a line when the download starts, a line when it
+// continues a partial snapshot, a line every ten seconds and a line when it
+// ends: the end names whether the download finished or failed. It writes
+// nothing while no download is on its way.
+func SnapshotProgressLogger(name string) func(protocol.SnapshotProgress) {
+	var mu sync.Mutex
+	active := false
+	logLine := func(verb, extra string, p protocol.SnapshotProgress) {
+		Logf("%s: snapshot download%s: %sreceived=%d total=%d rate=%.0fB/s eta=%s lanes=%d",
+			name, verb, extra, p.Received, p.Total, p.Rate, p.ETA.Round(time.Millisecond), p.Lanes)
+	}
+	return func(p protocol.SnapshotProgress) {
+		mu.Lock()
+		defer mu.Unlock()
+		if p.Active {
+			if !active {
+				active = true
+				if p.Resumed > 0 {
+					logLine(" resumed", fmt.Sprintf("resumed=%d ", p.Resumed), p)
+				} else {
+					logLine(" started", "", p)
+				}
+				return
+			}
+			logLine("", "", p)
+			return
+		}
+		if !active {
+			return
+		}
+		active = false
+		if p.Failed {
+			logLine(" failed", "", p)
+		} else {
+			logLine(" finished", "", p)
+		}
+	}
 }
 
 // Logf writes a line into the log of a program.

@@ -176,7 +176,7 @@ func (p *Peer) admitPeer(peerID string, mode protocol.Mode) error {
 			// proves nothing about the relay to the peers.
 			return errProtected
 		}
-		if !p.probeAllowed() {
+		if !p.probeAllowed(peerID) {
 			return errProtected
 		}
 		return nil
@@ -186,13 +186,16 @@ func (p *Peer) admitPeer(peerID string, mode protocol.Mode) error {
 
 // probeAllowed reports whether a peer may connect to probe the stream.
 //
+// The lanes of the peer that took the probe connect as well: the snapshot
+// of the peer is served over all its lanes.
+//
 // The probe is not given up here: a peer that comes with an epoch that is
 // gone is told to take a new baseline and it takes no baseline now. The peer
 // that takes the baseline is the one that probes the stream.
-func (p *Peer) probeAllowed() bool {
+func (p *Peer) probeAllowed(peerID string) bool {
 	p.protectMu.Lock()
 	defer p.protectMu.Unlock()
-	return p.protection.probeGranted
+	return p.protection.probeGranted || (peerID != "" && p.protection.probePeer == peerID)
 }
 
 // afterAnchor settles the capture after the anchor of the chain.

@@ -118,6 +118,8 @@ type Stats struct {
 	SnapshotRequired int
 	// SnapshotReason explains the last request for a snapshot.
 	SnapshotReason string
+	// Snapshot is the progress of the snapshot download of the backup.
+	Snapshot protocol.SnapshotProgress
 }
 
 // Peer is the backup end of a relay.
@@ -369,6 +371,7 @@ func (p *Peer) Stats() Stats {
 	}
 
 	st.LastSnapshot, st.LastSnapshotBytes, st.Snapshots = p.app.snapshotStats()
+	st.Snapshot = p.runner.SnapshotProgress()
 	st.ApplyErrors = p.app.applyErrorCount()
 	applied, err := p.app.AppliedSeq(context.Background())
 	if err == nil {

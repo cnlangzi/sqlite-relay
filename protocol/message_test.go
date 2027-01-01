@@ -10,16 +10,23 @@ import (
 
 func TestHelloRoundTrip(t *testing.T) {
 	m := Hello{
-		ProtocolVersion: ProtocolVersion,
-		DatabaseID:      [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
-		StreamID:        3,
-		Epoch:           7,
-		NeedsSnapshot:   true,
-		Mode:            ModeFull,
-		PeerID:          "peer-1",
-		AppliedSeq:      42,
-		Nonce:           [32]byte{9: 1, 31: 2},
-		MAC:             [32]byte{5: 3},
+		ProtocolVersion:     ProtocolVersion,
+		DatabaseID:          [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		StreamID:            3,
+		Epoch:               7,
+		NeedsSnapshot:       true,
+		Mode:                ModeFull,
+		PeerID:              "peer-1",
+		AppliedSeq:          42,
+		Lane:                3,
+		Lanes:               8,
+		SnapshotOffset:      4096,
+		SnapshotEpoch:       7,
+		SnapshotBaselineSeq: 41,
+		SnapshotBytes:       8192,
+		SnapshotChecksum:    [32]byte{7: 4},
+		Nonce:               [32]byte{9: 1, 31: 2},
+		MAC:                 [32]byte{5: 3},
 	}
 	got, err := decodeHello(m.encode())
 	if err != nil {
@@ -48,6 +55,27 @@ func TestHelloRoundTrip(t *testing.T) {
 	}
 	if got.AppliedSeq != m.AppliedSeq {
 		t.Errorf("the applied sequence is %d, want %d", got.AppliedSeq, m.AppliedSeq)
+	}
+	if got.Lane != m.Lane {
+		t.Errorf("the lane is %d, want %d", got.Lane, m.Lane)
+	}
+	if got.Lanes != m.Lanes {
+		t.Errorf("the lanes are %d, want %d", got.Lanes, m.Lanes)
+	}
+	if got.SnapshotOffset != m.SnapshotOffset {
+		t.Errorf("the snapshot offset is %d, want %d", got.SnapshotOffset, m.SnapshotOffset)
+	}
+	if got.SnapshotEpoch != m.SnapshotEpoch {
+		t.Errorf("the snapshot epoch is %d, want %d", got.SnapshotEpoch, m.SnapshotEpoch)
+	}
+	if got.SnapshotBaselineSeq != m.SnapshotBaselineSeq {
+		t.Errorf("the snapshot baseline is %d, want %d", got.SnapshotBaselineSeq, m.SnapshotBaselineSeq)
+	}
+	if got.SnapshotBytes != m.SnapshotBytes {
+		t.Errorf("the snapshot bytes are %d, want %d", got.SnapshotBytes, m.SnapshotBytes)
+	}
+	if got.SnapshotChecksum != m.SnapshotChecksum {
+		t.Errorf("the snapshot checksum is %x, want %x", got.SnapshotChecksum, m.SnapshotChecksum)
 	}
 	if got.Nonce != m.Nonce {
 		t.Errorf("the nonce is %x, want %x", got.Nonce, m.Nonce)
@@ -83,8 +111,29 @@ func TestTheHelloKeepsItsLayout(t *testing.T) {
 	if got := string(b[off+2 : off+2+len(m.PeerID)]); got != m.PeerID {
 		t.Errorf("the peer ID is %q, want %q", got, m.PeerID)
 	}
-	if ProtocolVersion != 3 {
-		t.Errorf("the protocol version is %d, want 3", ProtocolVersion)
+	if ProtocolVersion != 4 {
+		t.Errorf("the protocol version is %d, want 4", ProtocolVersion)
+	}
+	// The new fields sit between the applied sequence and the nonce, in
+	// the order of the layout of the hello.
+	off += 2 + len(m.PeerID) + 8
+	if got := b[off]; got != m.Lane {
+		t.Errorf("the lane is %d, want %d", got, m.Lane)
+	}
+	if got := b[off+1]; got != m.Lanes {
+		t.Errorf("the lanes are %d, want %d", got, m.Lanes)
+	}
+	if got := binary.BigEndian.Uint64(b[off+2 : off+10]); got != m.SnapshotOffset {
+		t.Errorf("the snapshot offset is %d, want %d", got, m.SnapshotOffset)
+	}
+	if got := binary.BigEndian.Uint64(b[off+10 : off+18]); got != m.SnapshotEpoch {
+		t.Errorf("the snapshot epoch is %d, want %d", got, m.SnapshotEpoch)
+	}
+	if got := binary.BigEndian.Uint64(b[off+18 : off+26]); got != m.SnapshotBaselineSeq {
+		t.Errorf("the snapshot baseline is %d, want %d", got, m.SnapshotBaselineSeq)
+	}
+	if got := binary.BigEndian.Uint64(b[off+26 : off+34]); got != m.SnapshotBytes {
+		t.Errorf("the snapshot bytes are %d, want %d", got, m.SnapshotBytes)
 	}
 }
 

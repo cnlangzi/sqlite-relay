@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -432,9 +431,22 @@ func TestTheCollectionHoldsTheBaselineOfTheSnapshotThatIsOnTheWire(t *testing.T)
 
 	// The boundary of the session is the baseline of the snapshot: the
 	// segments below it may be collected.
-	sessions := src.proto.SnapshotSessions()
-	if len(sessions) != 1 {
-		t.Fatalf("the source has %d sessions that transfer a snapshot, want one: %+v", len(sessions), sessions)
+	var sessions []protocol.SnapshotSession
+	if !waitFor(t, func() bool {
+		sessions = sessions[:0]
+		for _, sess := range src.proto.SnapshotSessions() {
+			if sess.PeerID == "peer-2" {
+				sessions = append(sessions, sess)
+			}
+		}
+		return len(sessions) == 8
+	}) {
+		t.Fatalf("the source has %d sessions of peer-2 that transfer a snapshot, want 8: %+v", len(sessions), src.proto.SnapshotSessions())
+	}
+	for _, sess := range sessions {
+		if sess.Lanes != 8 {
+			t.Errorf("the session names %d lanes, want 8", sess.Lanes)
+		}
 	}
 	baseline := sessions[0].BaselineSeq
 	if baseline == 0 {
@@ -466,20 +478,30 @@ type slowSink struct {
 func (s *slowSink) NeedsSnapshot() bool { return true }
 
 // BeginSnapshot starts the installation of the snapshot.
-func (s *slowSink) BeginSnapshot(ctx context.Context, meta protocol.SnapshotMeta) (io.Writer, error) {
+func (s *slowSink) BeginSnapshot(ctx context.Context, meta protocol.SnapshotMeta, lanes int) (protocol.SnapshotWriter, error) {
 	s.once.Do(func() { close(s.begun) })
-	return &slowWriter{sink: s}, nil
+	w, err := s.peerSink.BeginSnapshot(ctx, meta, lanes)
+	if err != nil {
+		return nil, err
+	}
+	return &slowWriter{release: s.release, writer: w}, nil
 }
 
 // slowWriter holds the bytes of the snapshot until the test releases them.
 type slowWriter struct {
-	sink *slowSink
+	release chan struct{}
+	writer  protocol.SnapshotWriter
 }
 
-// Write holds the bytes of the snapshot until the test releases them.
-func (w *slowWriter) Write(p []byte) (int, error) {
-	<-w.sink.release
-	return len(p), nil
+// WriteAt holds the bytes of the snapshot until the test releases them.
+func (w *slowWriter) WriteAt(p []byte, off int64) (int, error) {
+	<-w.release
+	return w.writer.WriteAt(p, off)
+}
+
+// Received returns the number of bytes every lane holds.
+func (w *slowWriter) Received() []uint64 {
+	return w.writer.Received()
 }
 
 // TestTheRuntimeThatRestartsAfterTheProtectionNeedsANewBaseline checks that

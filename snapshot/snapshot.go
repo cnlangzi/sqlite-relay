@@ -588,6 +588,11 @@ func (s *snapshotFile) Read(p []byte) (int, error) {
 	return s.file.Read(p)
 }
 
+// ReadAt reads a part of the file of the snapshot at an offset.
+func (s *snapshotFile) ReadAt(p []byte, off int64) (int, error) {
+	return s.file.ReadAt(p, off)
+}
+
 // Close closes the file of the snapshot and gives it back.
 func (s *snapshotFile) Close() error {
 	var err error

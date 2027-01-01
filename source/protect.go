@@ -163,23 +163,37 @@ func (p *Peer) isolateTheStuckPeers(ctx context.Context) {
 func (p *Peer) checkSnapshotSessions() {
 	epoch := p.sp.Epoch()
 	oldest := p.oldestSeq()
-	for _, sess := range p.proto.SnapshotSessions() {
-		if sess.Mode == protocol.ModeFull {
+	sessions := p.proto.SnapshotSessions()
+	stale := map[string]string{}
+	for _, sess := range sessions {
+		if sess.Mode == protocol.ModeFull || !sess.Transferring {
 			// A peer of the full mode takes a copy of the primary database:
 			// the copy holds every increment on its own and the stream of the
-			// segments is of no use to it.
+			// segments is of no use to it. A transfer without a session on
+			// the line has no connection to end.
 			continue
 		}
 		switch {
 		case sess.Epoch != epoch:
 			// The stream of the segments moved on: the baseline of the
 			// download belongs to a stream that is gone.
-			p.proto.CloseSession(sess.ID, "the stream of the segments moved on")
+			stale[sess.PeerID] = "the stream of the segments moved on"
 		case oldest > sess.BaselineSeq+1:
 			// The segments the peer needs are gone: the download ends in a
 			// gap that the peer cannot close.
-			p.proto.CloseSession(sess.ID, "the segments of the stream are gone")
+			stale[sess.PeerID] = "the segments of the stream are gone"
 		}
+	}
+	for _, sess := range sessions {
+		if !sess.Transferring {
+			continue
+		}
+		reason, ok := stale[sess.PeerID]
+		if !ok {
+			continue
+		}
+		// Every lane of the peer is ended: the download is of no use.
+		p.proto.CloseSession(sess.ID, reason)
 	}
 }
 

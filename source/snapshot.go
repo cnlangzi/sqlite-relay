@@ -20,6 +20,20 @@ type snapshotProvider struct {
 	p *Peer
 }
 
+// snapshotTransferring reports whether a snapshot of a peer is on the wire.
+//
+// The transfers that hold no session on the line keep the reader of their
+// snapshot for the resume window: they do not hold the anchor of a new
+// snapshot back.
+func (p *Peer) snapshotTransferring() bool {
+	for _, sess := range p.proto.SnapshotSessions() {
+		if sess.Transferring {
+			return true
+		}
+	}
+	return false
+}
+
 // Snapshot writes a snapshot of the primary database.
 //
 // The anchor is the baseline of the chain: the capture continues after the
@@ -48,6 +62,13 @@ func (s *snapshotProvider) Snapshot(ctx context.Context) (protocol.SnapshotMeta,
 	protected, probing := s.p.protectionState()
 	if protected && !probing {
 		return protocol.SnapshotMeta{}, nil, errProtected
+	}
+	// The transfers that hold no session on the line keep the reader of
+	// the snapshot of the stream for the resume window: a new snapshot gets
+	// a new anchor of the chain. A snapshot that is on the wire is shared.
+	// A detached transfer keeps its own reader, not the anchor.
+	if !s.p.snapshotTransferring() {
+		s.p.prod.Release()
 	}
 	if protocol.SnapshotMode(ctx) == protocol.ModeFull {
 		meta, r, err := s.p.prod.Copy(ctx)

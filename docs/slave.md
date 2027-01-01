@@ -40,6 +40,7 @@ sqlite-relay slave -root /var/lib/relay/replicas -token /etc/relay/token \
 | `-peer-id` | the name of the peer: the source tells the peers of a deployment apart by it |
 | `-addr` | the address of the source, `host:port` |
 | `-checkpoint-bytes` | the size the log of the replica may grow to before it is checkpointed, 4 MB by default |
+| `-snapshot-lanes` | the number of the connections the replica uses to download a snapshot, 8 by default |
 | `-verify` | check the integrity of the replica before a snapshot is installed, off by default |
 
 The program writes its status into `<root>/<database>/status.json` and its
@@ -48,7 +49,10 @@ replica: it holds the sequence number the replica applied, the age of its
 last acknowledgement, the number of the checkpoints it ran and the size of
 its log. The durations in it are nanoseconds. It is a live snapshot of the
 running program, it is rewritten every second and it does not have to
-survive a crash.
+survive a crash. The status carries the progress of a snapshot download in
+its `Snapshot` field. The log of the program gets a line when a snapshot
+download starts or resumes, a line every ten seconds while it downloads and a
+line when it ends.
 
 The program stops when it is sent `SIGTERM` or `SIGINT`. It ignores
 `SIGUSR1` and `SIGUSR2`: they belong to the cold backup and the replica has
@@ -102,6 +106,7 @@ peers:
 | `stream` | the number of the stream of the deployment |
 | `peer-id` | the name of the peer: the source tells the peers of a deployment apart by it |
 | `addr` | the address of the source, `host:port` |
+| `snapshot-lanes` | the number of the connections the replica uses to download a snapshot, 8 by default |
 | `verify` | check the integrity of the replica before a snapshot is installed, off by default |
 | `checkpoint-bytes` | the size the log of the replica may grow to, 4 MB by default; it belongs to the replica alone |
 
@@ -133,12 +138,13 @@ in the list when the list is not empty.
 
 ```text
 <Root>/<DatabaseID>/
-  replica.db       # the replica database
-  replica.db-wal   # the write-ahead log of the replica: the increments
-  replica.db-shm   # the shared memory of the replica: the index of the log
-  replica.db.new   # the snapshot that is on its way
-  state.json       # the state of the replica
-  status.json      # the status of the program
+  replica.db             # the replica database
+  replica.db-wal         # the write-ahead log of the replica: the increments
+  replica.db-shm         # the shared memory of the replica: the index of the log
+  replica.db.new         # the snapshot that is on its way
+  replica.db.new.resume  # the resume record of the snapshot that is on its way
+  state.json             # the state of the replica
+  status.json            # the status of the program
 ```
 
 The directory of a database is `<Root>/<DatabaseID>`. The name of the
@@ -154,7 +160,9 @@ of the log: SQLite builds it and the relay invalidates it when it writes
 frames into the log, so that SQLite builds it again from the log.
 
 `replica.db.new` holds the snapshot that is being received. It is not a
-database until the installation is finished.
+database until the installation is finished. `replica.db.new.resume` is the
+resume record of the snapshot: it names the manifest of the partial snapshot
+and the bytes every lane holds.
 
 ## The state file
 
@@ -205,6 +213,60 @@ The phase tells what the replica holds:
   replica is the old one until the installation is finished.
 - `ready` means that the replica has a baseline and that it applies the
   increments of the stream to it.
+
+## The snapshot and the baseline
+
+The replica asks for a snapshot in the hello of its connection when it has no
+baseline. The source answers with the manifest of the snapshot and with the
+bytes of its file. The replica downloads the snapshot over `SnapshotLanes`
+connections, eight by default and at most 64: every lane covers the range
+`[Bytes*k/lanes, Bytes*(k+1)/lanes)` of the file and writes its bytes at their
+offsets into `replica.db.new`. The lanes write concurrently.
+
+The replica keeps a resume record in `replica.db.new.resume`. The record names
+the manifest of the partial snapshot, the number of the lanes and the bytes
+every lane holds. It is written after the data of the snapshot is synced,
+every 8 MB and every two seconds. A lane that breaks reconnects and
+continues at the offset it wrote. A replica that is killed and started again
+continues from the prefixes the record names if its manifest and the number of
+the lanes match, and starts over when they do not: the partial file and the
+record of another snapshot are discarded. A snapshot whose identity does not
+match the manifest of the source is discarded the same way: the replica keeps
+the database it had and the round fails.
+
+The installation of a snapshot happens in two steps, so that a replica that
+was killed in the middle of it holds either the old database or the new one:
+
+1. The file of the snapshot is checked against the manifest: every lane holds
+   its whole range, the size matches and is a multiple of the page size, the
+   SHA-256 of the whole file matches the checksum and the header of the
+   snapshot names the write-ahead log mode. A snapshot that does not match
+   its manifest is discarded: `replica.db.new` and `replica.db.new.resume`
+   are removed and the round fails.
+2. The state file is written with the phase `installing`, the epoch, the
+   baseline and the checksum of the file that is installed.
+3. The log and the shared memory of the generation that is replaced are
+   closed and removed, the file of the snapshot replaces the replica database
+   with a rename and the directory is synced. The resume record is removed.
+4. The state file is written with the phase `ready` and the baseline as the
+   applied sequence. The replica opens its log and its database again.
+
+The replica may check the integrity of the snapshot before it installs it. The
+check runs `PRAGMA integrity_check` on the temporary file. It is off by
+default.
+
+When the replica starts and the state says `installing`, it finishes the
+installation: the temporary file is renamed over the replica database when it
+is still there, and the checksum of the replica database is compared with the
+state when it is gone. A replica database that does not match the state is
+refused with `ErrSnapshotRequired`: the installation did not finish and only a
+new snapshot brings the replica back. A replica that was not installing keeps
+a partial snapshot whose resume record is valid: the download continues at
+the next connection. A temporary file without a valid record is removed.
+
+The baseline of the snapshot is the sequence number of the last transaction of
+the stream the snapshot holds. The increments that follow it are applied to
+the replica, so that the stream continues without a gap and without a repeat.
 
 ## The business reads the replica
 
@@ -345,6 +407,7 @@ skipped.
 | `Snapshots` | the number of the snapshots that were installed |
 | `SnapshotRequired` | the number of the times the replica asked for a snapshot |
 | `SnapshotReason` | the reason of the last request for a snapshot |
+| `Snapshot` | the progress of the snapshot download: whether it is active or failed, the bytes on the disk, the size of the snapshot, the lanes, the rate, the estimated time, the start and the bytes resumed |
 | `Checkpoints` | the number of the checkpoints that were run |
 | `CheckpointBusy` | the number of the checkpoints that were busy: a reader of the replica held the log from being emptied |
 | `WALBytes` | the size of the log of the replica |

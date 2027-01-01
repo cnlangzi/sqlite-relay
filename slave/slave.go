@@ -113,6 +113,8 @@ type Stats struct {
 	SnapshotRequired int
 	// SnapshotReason explains the last request for a snapshot.
 	SnapshotReason string
+	// Snapshot is the progress of the snapshot download of the replica.
+	Snapshot protocol.SnapshotProgress
 	// Checkpoints is the number of the checkpoints that were run.
 	Checkpoints uint64
 	// CheckpointBusy is the number of the checkpoints that were busy: a
@@ -274,6 +276,7 @@ func (p *Peer) Stats() Stats {
 	}
 
 	st.LastSnapshot, st.LastSnapshotBytes, st.Snapshots = p.app.snapshotStats()
+	st.Snapshot = p.runner.SnapshotProgress()
 	st.ApplyErrors = p.app.applyErrorCount()
 	st.Checkpoints, st.CheckpointBusy = p.app.checkpointStats()
 	st.WALBytes = p.app.logSize()

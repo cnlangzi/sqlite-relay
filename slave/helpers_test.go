@@ -152,7 +152,7 @@ func snapshotMeta(t *testing.T, path, databaseID string, epoch, baseline uint64)
 func installSnapshot(t *testing.T, app *applier, path, databaseID string, epoch, baseline uint64) {
 	t.Helper()
 	meta := snapshotMeta(t, path, databaseID, epoch, baseline)
-	w, err := app.BeginSnapshot(context.Background(), meta)
+	w, err := app.BeginSnapshot(context.Background(), meta, 1)
 	if err != nil {
 		t.Fatalf("BeginSnapshot: %v", err)
 	}
@@ -160,7 +160,7 @@ func installSnapshot(t *testing.T, app *applier, path, databaseID string, epoch,
 	if err != nil {
 		t.Fatalf("read the database: %v", err)
 	}
-	if _, err := w.Write(b); err != nil {
+	if _, err := w.WriteAt(b, 0); err != nil {
 		t.Fatalf("write the snapshot: %v", err)
 	}
 	if err := app.CommitSnapshot(context.Background()); err != nil {
@@ -262,7 +262,7 @@ func (p *fakeProvider) Snapshot(ctx context.Context) (protocol.SnapshotMeta, io.
 	meta := p.meta
 	meta.Bytes = uint64(len(p.data))
 	meta.Checksum = sha256.Sum256(p.data)
-	return meta, io.NopCloser(bytesReader(p.data)), nil
+	return meta, &sliceReader{b: p.data}, nil
 }
 
 // bytesReader returns a reader of the bytes.
@@ -282,6 +282,27 @@ func (r *sliceReader) Read(p []byte) (int, error) {
 	}
 	n := copy(p, r.b)
 	r.b = r.b[n:]
+	return n, nil
+}
+
+// Close closes the reader.
+func (r *sliceReader) Close() error { return nil }
+
+// ReadAt reads the bytes of the slice at an offset.
+func (r *sliceReader) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, io.ErrUnexpectedEOF
+	}
+	if off >= int64(len(r.b)) {
+		if len(p) == 0 {
+			return 0, nil
+		}
+		return 0, io.EOF
+	}
+	n := copy(p, r.b[off:])
+	if n < len(p) {
+		return n, io.EOF
+	}
 	return n, nil
 }
 

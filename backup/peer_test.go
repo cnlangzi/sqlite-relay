@@ -236,6 +236,11 @@ func TestPeerStaysResumableWhenTheSourceDoesNotAnswerThePause(t *testing.T) {
 		t.Fatalf("the backup applied the sequence number %d, want the baseline 10", p.Stats().AppliedSeq)
 	}
 
+	// The ordinary session is on the line before the pause is asked for:
+	// the source does not answer it while its send loop is held.
+	if !waitFor(t, func() bool { return p.Stats().Connected }) {
+		t.Fatal("the backup did not open the session of the stream after the baseline")
+	}
 	// The source does not answer the pause: its send loop is held.
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
@@ -405,14 +410,13 @@ func TestTheStatsReportTheConnectionOfTheSource(t *testing.T) {
 	addr := startSource(t, cfg, src, provider)
 	p := startPeer(t, cfg, addr)
 
-	if !waitFor(t, func() bool { return p.Stats().AppliedSeq == 10 }) {
-		t.Fatalf("the backup applied the sequence number %d, want the baseline 10", p.Stats().AppliedSeq)
+	if !waitFor(t, func() bool { return p.Stats().AppliedSeq == 10 && p.Stats().Connected }) {
+		t.Fatalf("the backup did not connect with the baseline: %+v", p.Stats())
 	}
-	if !p.Stats().Connected {
-		t.Error("the backup is not connected although it applied the baseline")
-	}
-	if p.Stats().Attempts != 1 {
-		t.Errorf("the backup opened %d connections, want 1", p.Stats().Attempts)
+	// One connection per lane of the snapshot and one for the stream that
+	// follows the baseline.
+	if p.Stats().Attempts != 9 {
+		t.Errorf("the backup opened %d connections, want 9", p.Stats().Attempts)
 	}
 }
 

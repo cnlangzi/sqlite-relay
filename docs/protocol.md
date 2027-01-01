@@ -56,11 +56,11 @@ trailer.
 
 | Type | Direction | Payload |
 |---|---|---|
-| `HELLO` | Peer→Source | protocolVersion u32, databaseID 16B, streamID u64, epoch u64, needsSnapshot u8, mode u8, peerID (u16 length + bytes, at most 64), appliedSeq u64, nonce 32B, mac 32B |
+| `HELLO` | Peer→Source | protocolVersion u32, databaseID 16B, streamID u64, epoch u64, needsSnapshot u8, mode u8, peerID (u16 length + bytes, at most 64), appliedSeq u64, lane u8, lanes u8, snapshotOffset u64, snapshotEpoch u64, snapshotBaselineSeq u64, snapshotBytes u64, snapshotChecksum 32B, nonce 32B, mac 32B |
 | `HELLO_ACK` | Source→Peer | protocolVersion u32, epoch u64, resumeSeq u64, nonce 32B, mac 32B |
 | `BATCH` | Source→Peer | the segments, each of them with a u32 length that is not zero |
 | `SNAPSHOT_META` | Source→Peer | formatVersion u32, databaseID 16B, streamID u64, epoch u64, baselineSeq u64, pageSize u32, bytes u64, checksum 32B |
-| `SNAPSHOT_DATA` | Source→Peer | the bytes of a part of the file of the snapshot |
+| `SNAPSHOT_DATA` | Source→Peer | offset u64, the bytes of a part of the file of the snapshot |
 | `ACK` | Peer→Source | appliedSeq u64, epoch u64 |
 | `HEARTBEAT` | both | unixMillis u64 |
 | `FLOW_CONTROL` | Peer→Source | maxUnackedBytes u64 |
@@ -115,17 +115,24 @@ The source checks the following, in this order:
    error that carries the code `version`.
 2. The message authentication code. A hello that does not match is answered
    with an error that carries the code `authentication`.
-3. The identifier of the peer. A name that may not be used and a peer that
+3. The mode and the fields of the snapshot. A mode that is not a mode of the
+   protocol, a hello without a snapshot that carries snapshot fields, and a
+   hello with a snapshot whose lane is not below its lanes or whose lanes is
+   zero or above 64 are answered with an error that carries the code
+   `protocol`. The fields of the snapshot are covered by the message
+   authentication code of the hello: a peer cannot change them without the
+   token.
+4. The identifier of the peer. A name that may not be used and a peer that
    is not on the list of the peers that may connect are answered with an
    error that carries the code `identity`. The name of a peer is the name of
    the file that holds its acknowledgement: it may not be empty and it may
    not hold a path separator.
-4. The identifier of the database and the number of the stream. A hello that
+5. The identifier of the database and the number of the stream. A hello that
    names another database or another stream is answered with an error that
    carries the code `identity`.
-5. The epoch. A hello of another generation of the stream is answered with a
+6. The epoch. A hello of another generation of the stream is answered with a
    `RESYNC_REQUIRED` and not with an error, see below.
-6. The stream. A peer that needs a sequence number that is older than the
+7. The stream. A peer that needs a sequence number that is older than the
    oldest segment the source can still provide is answered with a
    `RESYNC_REQUIRED`.
 
@@ -159,9 +166,9 @@ The mode of the `HELLO` tells the source what the peer wants:
 The mode is covered by the message authentication code of the `HELLO`: a
 peer cannot claim a mode that it did not sign.
 
-The version of the protocol is 3: the hello of the peer carries the mode it
-joins in. The layout of the hello changed and a peer of the version 2 does
-not speak this version.
+The version of the protocol is 4: the hello of the peer carries the mode it
+joins in and the fields of the snapshot download. The layout of the hello
+changed and a peer of the version 3 does not speak this version.
 
 A full peer receives the snapshot of the source and no segment of the stream.
 Its acknowledgement does not count: the source does not hold the stream back
@@ -204,17 +211,61 @@ caught up when the slowest peer caught up.
 ## The snapshot
 
 A peer without a baseline asks for a snapshot in the hello of its
-connection. The source produces one and sends it: the `SNAPSHOT_META` names
-the database, the generation of the stream, the sequence number of the last
-transaction the snapshot holds, the size of the pages, the size of the file
-and its SHA-256. The `SNAPSHOT_DATA` messages carry the bytes of the file,
-four megabytes at a time. There is no length prefix: the size of the
-payload of the frame is the size of the part.
+connection. The source produces one and serves it over lanes: the peer opens
+`SnapshotLanes` connections, eight by default and at most 64, and every lane
+asks for a byte range of the file. `lane` is the number of the lane and
+`lanes` is the number of the lanes of the download. The range of the lane
+`k` of a file of `Bytes` bytes is `[Bytes*k/lanes, Bytes*(k+1)/lanes)`.
+
+The source produces the snapshot once for a peer: the first lane of the peer
+calls `SnapshotProvider.Snapshot` and the other lanes wait for the manifest.
+The reader of the provider implements `io.ReaderAt` and every lane reads its
+range at its offsets. A source that cannot read the snapshot at an offset
+answers with an error. The source keeps the reader of the transfer of a peer
+for ten minutes after the last lane of the peer ended and closes it when the
+window is over. A peer that comes back within the window continues the
+download.
+
+`SNAPSHOT_META` names the database, the generation of the stream, the
+sequence number of the last transaction the snapshot holds, the size of the
+pages, the size of the file and its SHA-256. It is the manifest of the
+snapshot: the identity of a partial snapshot is the tuple of its epoch, its
+baseline sequence, its size and its checksum. Every lane receives the
+manifest before its bytes. A `SNAPSHOT_DATA` message carries the absolute
+offset of its part in the file and the bytes of the part, at most four
+megabytes at a time and at most `MaxFrameBytes`. There is no length prefix:
+the size of the payload is the offset and the part. The offset of a part is
+the end of the previous part of the lane and a lane ends when its range is
+complete.
+
+The hello of a lane names the partial snapshot the peer holds:
+`snapshotBytes` is the size of the partial file, zero when the peer starts
+from the beginning, and `snapshotOffset` is the offset of the lane. The
+offset has to lie in the range of the lane, otherwise the source answers
+with an error; a lane whose offset is the end of its range receives the
+manifest only. `snapshotEpoch`, `snapshotBaselineSeq`, `snapshotBytes`
+and `snapshotChecksum` are the identity of the partial snapshot. The source
+compares it with the manifest it serves: when the identity does not match it
+sends only `SNAPSHOT_META` and ends the lane without data, and the peer
+discards the partial snapshot to start over. The lanes of a peer name the
+same number of lanes as the transfer; another number is answered with a
+protocol error. A hello without a snapshot carries no snapshot field.
 
 The bytes of the snapshot are not bound by the window of the peer. The
 window counts the segments of the stream that are in flight, a snapshot is a
-file that is read once from the beginning to the end. The back pressure of
-the transport is enough.
+file whose lanes read their ranges. The back pressure of the transport is
+enough. A transfer holds the segments below its baseline until it is over:
+the collection, the isolation and the protection of the primary database
+aggregate the lanes of a peer as one peer.
+
+The peer writes the bytes of every lane at their offsets and keeps the
+bytes every lane holds. It installs the snapshot when every range is
+complete: the sink checks the size, the ranges, the page size and the SHA-256
+of the whole file against the manifest and then replaces the database. A
+sink that continues a partial snapshot after a restart returns the identity
+and the bytes the lanes hold from `ResumeSnapshot`; a partial snapshot whose
+identity or lane count does not match does not continue. The source resumes a
+lane at the offset of the hello: the bytes the peer holds are not sent again.
 
 The peer installs the snapshot and acknowledges the baseline sequence of
 the manifest. The source continues with the segments that hold the
@@ -228,6 +279,13 @@ the manifest against its own.
 
 A source that cannot produce a snapshot answers with an error. The peer
 does not install anything and the session ends.
+
+The progress of a download is reported on both sides: `Peer.SnapshotProgress`
+reports the bytes on the disk of the peer, the total, the lanes, the rate of
+a sliding window of ten seconds, the ETA, the bytes it resumed and whether
+the last download failed; `Source.SnapshotProgress` reports the same over
+the lanes of the peer. The rate and the ETA are zero while no download is
+active.
 
 ## The resume
 
@@ -378,13 +436,20 @@ Both sides tell whether the peer is on the line and how often they met.
 | `Source.Resyncs` | the number of the resyncs the source asked the peers for since it started |
 | `Source.PeerSeqs` | the sequence number every peer acknowledged |
 | `Source.PeerAcks` | the acknowledgement of every peer with the time of the last one |
-| `Peer.Connected` | the session of the peer runs |
+| `Source.SnapshotSessions` | the lanes of the snapshots that transfer a snapshot: the peer, the mode, the epoch, the baseline, the lane, the lanes, the size and the bytes the lane transferred |
+| `Source.SnapshotProgress` | the progress of the snapshot download of a peer |
+| `Source.SessionIDs` | the identities of the sessions of a peer, one per lane |
+| `Peer.Connected` | the ordinary session runs or a snapshot download is active |
 | `Peer.Attempts` | the number of the connections the peer opened since it started |
 | `Peer.CorruptSegments` | the number of the segments that did not hold what they said |
+| `Peer.SnapshotProgress` | the progress of the snapshot download of the peer |
 
 A session that failed the handshake is a session as well: the peer was on
 the line. Every dial is an attempt, a connection that fails the handshake as
-well.
+well. Every lane of a snapshot download is a session of its own and counts in
+`Sessions`: the sessions are keyed by the peer and the lane.
+`ConnectedPeers` names a peer once and `ClosePeer` closes every lane of
+the peer.
 
 The counters start over with every run of the process.
 
@@ -420,14 +485,44 @@ type Flusher interface {
 
 type SnapshotSink interface {
 	NeedsSnapshot() bool
-	BeginSnapshot(ctx context.Context, meta SnapshotMeta) (io.Writer, error)
+	ResumeSnapshot() (SnapshotResume, bool)
+	BeginSnapshot(ctx context.Context, meta SnapshotMeta, lanes int) (SnapshotWriter, error)
 	CommitSnapshot(ctx context.Context) error
+	DiscardSnapshot() error
+}
+
+type SnapshotResume struct {
+	Meta     SnapshotMeta
+	Lanes    int
+	Received []uint64
+}
+
+type SnapshotWriter interface {
+	io.WriterAt
+	Received() []uint64
 }
 
 type SnapshotProvider interface {
 	Snapshot(ctx context.Context) (SnapshotMeta, io.ReadCloser, error)
 }
+
+type SnapshotProgress struct {
+	Active    bool
+	Failed    bool
+	Received  uint64
+	Total     uint64
+	Lanes     int
+	Rate      float64
+	ETA       time.Duration
+	StartedAt time.Time
+	Resumed   uint64
+}
 ```
+
+The reader of a snapshot that `SnapshotProvider` returns implements
+`io.ReaderAt`: the source reads the range of every lane at its offset. The
+peer calls `DiscardSnapshot` when the identity or the number of the lanes of
+the partial snapshot does not match the manifest.
 
 `SpoolSource` in `spool_source.go` is the adapter of the spool. It takes the
 segments that the spool published, it never sends a segment that waits for
@@ -472,6 +567,8 @@ move does not hold the other peers back.
 | `BackoffMax` | 60s | the longest delay between two connection attempts |
 | `Mode` | incremental | the mode the peer joins in, the source ignores it |
 | `RefreshInterval` | 24h | the time between two pulls of a full copy |
+| `SnapshotLanes` | 8 | the number of the connections the peer uses to download a snapshot, 1 to 64 |
+| `OnSnapshotProgress` | | called with the progress of a snapshot download |
 
 ## Not supported
 
@@ -487,11 +584,16 @@ The source sends a `RESYNC_REQUIRED` when the peer asks for a sequence
 number that the source cannot provide any more. The protocol does not take
 the snapshot, the peer that owns the snapshot takes it.
 
-### The transfer of a snapshot
+### A snapshot that is checked part by part
 
-The snapshot is transferred in one piece: a transfer that breaks starts over
-with a new snapshot. The source produces the snapshot again for the peer
-that asks for it, so there is no file that has to survive the connection.
+A partial snapshot continues only when its epoch, its baseline sequence, its
+size and its checksum are those of the manifest of the source. The protocol
+checks the whole file when the snapshot is installed, not the parts of it.
+
+### A peer of an older protocol version
+
+The protocol version is 4. A peer of the version 3 is refused with the code
+`version`: there is no compatibility with the older layout of the hello.
 
 ### The data of the segments
 

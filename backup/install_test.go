@@ -18,7 +18,7 @@ func TestInstallRefusesASnapshotThatDoesNotMatchTheManifest(t *testing.T) {
 
 	meta := snapshotMeta(t, primary, "app.db", 3, 10)
 	meta.Checksum[0] ^= 0xff
-	w, err := app.BeginSnapshot(context.Background(), meta)
+	w, err := app.BeginSnapshot(context.Background(), meta, 1)
 	if err != nil {
 		t.Fatalf("BeginSnapshot: %v", err)
 	}
@@ -26,7 +26,7 @@ func TestInstallRefusesASnapshotThatDoesNotMatchTheManifest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read the primary: %v", err)
 	}
-	if _, err := w.Write(b); err != nil {
+	if _, err := w.WriteAt(b, 0); err != nil {
 		t.Fatalf("write the snapshot: %v", err)
 	}
 	if err := app.CommitSnapshot(context.Background()); err == nil {
@@ -186,12 +186,12 @@ func TestInstallRefusesTheSnapshotOfAPausedBackup(t *testing.T) {
 		t.Fatalf("Pause: %v", err)
 	}
 	meta := snapshotMeta(t, primary, "app.db", 3, 20)
-	w, err := app.BeginSnapshot(ctx, meta)
+	w, err := app.BeginSnapshot(ctx, meta, 1)
 	if err != nil {
 		t.Fatalf("BeginSnapshot: %v", err)
 	}
 	b := mustRead(t, primary)
-	if _, err := w.Write(b); err != nil {
+	if _, err := w.WriteAt(b, 0); err != nil {
 		t.Fatalf("write the snapshot: %v", err)
 	}
 	if err := app.CommitSnapshot(ctx); err == nil {
