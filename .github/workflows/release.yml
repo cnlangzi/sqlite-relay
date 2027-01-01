@@ -112,6 +112,10 @@ jobs:
           name: sqlite-relay_${{ matrix.goos }}_${{ matrix.goarch }}
           path: dist/sqlite-relay
           if-no-files-found: error
+          # A rerun of the workflow uploads the artifact of the same name
+          # into the same run: v4 rejects a duplicate unless it is
+          # overwritten.
+          overwrite: true
 
   build-darwin:
     name: Build the darwin binaries
@@ -159,6 +163,10 @@ jobs:
           name: sqlite-relay_${{ matrix.goos }}_${{ matrix.goarch }}
           path: dist/sqlite-relay
           if-no-files-found: error
+          # A rerun of the workflow uploads the artifact of the same name
+          # into the same run: v4 rejects a duplicate unless it is
+          # overwritten.
+          overwrite: true
 
   package:
     name: Package the release
@@ -181,6 +189,7 @@ jobs:
           path: dist
       - name: Build the archives
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
@@ -197,6 +206,19 @@ jobs:
             } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
           }
           trap report EXIT
+
+          # Start from the checksums the release already carries: a rerun
+          # may rebuild only some of the archives, and the entries of the
+          # archives that stay on the release must survive.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            mkdir -p out/previous
+            if gh release download "$TAG" --pattern checksums.txt --dir out/previous --clobber >/dev/null 2>&1; then
+              cp out/previous/checksums.txt out/previous.txt
+            fi
+            rm -rf out/previous
+          fi
+
+          built=()
           for goos in linux darwin; do
             for goarch in amd64 arm64; do
               name="sqlite-relay_${goos}_${goarch}"
@@ -217,14 +239,35 @@ jobs:
               mkdir -p "$stage"
               cp "$src" "$stage/"
               cp LICENSE README.md "$stage/"
-              tar -czf "out/sqlite-relay_${TAG}_${goos}_${goarch}.tar.gz" -C "$stage" sqlite-relay LICENSE README.md
+              archive="sqlite-relay_${TAG}_${goos}_${goarch}.tar.gz"
+              tar -czf "out/$archive" -C "$stage" sqlite-relay LICENSE README.md
               rm -rf "$stage"
               packaged+=("${goos}/${goarch}")
+              built+=("$archive")
             done
           done
-          if [ "${#packaged[@]}" -gt 0 ]; then
-            (cd out && sha256sum sqlite-relay_*.tar.gz > checksums.txt)
+
+          # Merge the checksums: the archives this run built replace their
+          # old entries, the archives already on the release keep theirs.
+          if [ "${#built[@]}" -gt 0 ]; then
+            if [ -f out/previous.txt ]; then
+              printf '%s\n' "${built[@]}" > out/rebuilt.txt
+              awk '
+                NR == FNR { rebuilt[$0] = 1; next }
+                {
+                  name = $2
+                  sub(/^\*/, "", name)
+                  if (!(name in rebuilt)) print
+                }
+              ' out/rebuilt.txt out/previous.txt > out/checksums.txt
+              rm -f out/rebuilt.txt out/previous.txt
+            else
+              : > out/checksums.txt
+            fi
+            (cd out && sha256sum "${built[@]}" >> checksums.txt)
+            sort -k2 -o out/checksums.txt out/checksums.txt
           fi
+
           if [ "$linux_missing" = 1 ]; then
             exit 1
           fi
