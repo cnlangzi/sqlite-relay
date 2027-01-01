@@ -261,12 +261,19 @@ func (b *Peer) LastAck() time.Time {
 
 // Connected reports whether the peer is on the line with the source.
 //
-// The peer is connected while its session runs: the handshake is over and
-// the source pushes the segments of the stream.
+// The peer is connected while its ordinary session runs or while it
+// downloads a snapshot: the source serves the snapshot from the moment its
+// manifest arrives until the download ends.
 func (b *Peer) Connected() bool {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.sess != nil
+	connected := b.sess != nil
+	b.mu.Unlock()
+	if connected {
+		return true
+	}
+	b.progressMu.Lock()
+	defer b.progressMu.Unlock()
+	return b.progress.active
 }
 
 // Attempts returns the number of the connections the peer opened.

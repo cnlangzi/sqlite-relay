@@ -91,13 +91,6 @@ func NewInstaller(dir, dbPath, statePath string, st State, opts Options) *Instal
 	}
 }
 
-// snapshotLaneRange returns the range of the file a lane covers.
-func snapshotLaneRange(bytes uint64, lane, lanes int) (start, end uint64) {
-	start = bytes * uint64(lane) / uint64(lanes)
-	end = bytes * uint64(lane+1) / uint64(lanes)
-	return start, end
-}
-
 // snapshotRange is the range of a lane of the transfer.
 type snapshotRange struct {
 	start uint64
@@ -166,7 +159,7 @@ func (i *Installer) BeginSnapshot(ctx context.Context, meta protocol.SnapshotMet
 	resumePath := path + ".resume"
 	ranges := make([]snapshotRange, lanes)
 	for k := range lanes {
-		start, end := snapshotLaneRange(meta.Bytes, k, lanes)
+		start, end := protocol.LaneRange(meta.Bytes, uint8(k), uint8(lanes))
 		ranges[k] = snapshotRange{start: start, end: end}
 	}
 	received := make([]uint64, lanes)
@@ -283,7 +276,7 @@ func readResumeRecord(path string) (snapshotResumeRecord, error) {
 		return rec, err
 	}
 	for lane, got := range rec.Received {
-		start, end := snapshotLaneRange(rec.Bytes, lane, rec.Lanes)
+		start, end := protocol.LaneRange(rec.Bytes, uint8(lane), uint8(rec.Lanes))
 		if got > end-start {
 			return rec, fmt.Errorf("relay: the lane %d of the resume record holds %d bytes, its range is %d bytes", lane, got, end-start)
 		}
@@ -341,7 +334,7 @@ func (i *Installer) diskResumeLocked() (protocol.SnapshotResume, snapshotResumeR
 		if got == 0 {
 			continue
 		}
-		start, _ := snapshotLaneRange(meta.Bytes, lane, rec.Lanes)
+		start, _ := protocol.LaneRange(meta.Bytes, uint8(lane), uint8(rec.Lanes))
 		if start+got > maxEnd {
 			maxEnd = start + got
 		}
@@ -628,7 +621,15 @@ func (w *snapshotWriter) WriteAt(p []byte, off int64) (int, error) {
 	}
 	s.written += uint64(n)
 	if s.written-s.flushed >= snapshotFlushBytes || time.Since(s.lastFlush) >= snapshotFlushInterval {
-		_ = s.flushResumeLocked()
+		if err := s.flushResumeLocked(); err != nil {
+			// The write is not accepted: the bytes are written again from
+			// the offset the resume state names.
+			for _, seg := range segments {
+				s.received[seg.lane] -= seg.length
+			}
+			s.written -= uint64(n)
+			return 0, err
+		}
 	}
 	return n, nil
 }

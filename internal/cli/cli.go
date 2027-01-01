@@ -87,16 +87,12 @@ func (f Flags) Check() error {
 
 // Protocol returns the settings of the connection to the source.
 func (f Flags) Protocol() protocol.Config {
-	lanes := f.SnapshotLanes
-	if lanes == 0 {
-		lanes = DefaultSnapshotLanes
-	}
 	return protocol.Config{
 		TokenFile:     f.Token,
 		DatabaseID:    f.Database,
 		StreamID:      f.Stream,
 		PeerID:        f.PeerID,
-		SnapshotLanes: lanes,
+		SnapshotLanes: f.SnapshotLanes,
 	}
 }
 
@@ -165,10 +161,15 @@ func WriteStatus(path string, status any) error {
 //
 // The callback writes a line when the download starts, a line when it
 // continues a partial snapshot, a line every ten seconds and a line when it
-// ends. It writes nothing while no download is on its way.
+// ends: the end names whether the download finished or failed. It writes
+// nothing while no download is on its way.
 func SnapshotProgressLogger(name string) func(protocol.SnapshotProgress) {
 	var mu sync.Mutex
 	active := false
+	logLine := func(verb, extra string, p protocol.SnapshotProgress) {
+		Logf("%s: snapshot download%s: %sreceived=%d total=%d rate=%.0fB/s eta=%s lanes=%d",
+			name, verb, extra, p.Received, p.Total, p.Rate, p.ETA.Round(time.Millisecond), p.Lanes)
+	}
 	return func(p protocol.SnapshotProgress) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -176,20 +177,24 @@ func SnapshotProgressLogger(name string) func(protocol.SnapshotProgress) {
 			if !active {
 				active = true
 				if p.Resumed > 0 {
-					Logf("%s: snapshot download resumed: resumed=%d received=%d total=%d rate=%.0fB/s eta=%s lanes=%d", name, p.Resumed, p.Received, p.Total, p.Rate, p.ETA.Round(time.Millisecond), p.Lanes)
+					logLine(" resumed", fmt.Sprintf("resumed=%d ", p.Resumed), p)
 				} else {
-					Logf("%s: snapshot download started: received=%d total=%d rate=%.0fB/s eta=%s lanes=%d", name, p.Received, p.Total, p.Rate, p.ETA.Round(time.Millisecond), p.Lanes)
+					logLine(" started", "", p)
 				}
 				return
 			}
-			Logf("%s: snapshot download: received=%d total=%d rate=%.0fB/s eta=%s lanes=%d", name, p.Received, p.Total, p.Rate, p.ETA.Round(time.Millisecond), p.Lanes)
+			logLine("", "", p)
 			return
 		}
 		if !active {
 			return
 		}
 		active = false
-		Logf("%s: snapshot download finished: received=%d total=%d rate=%.0fB/s eta=%s lanes=%d", name, p.Received, p.Total, p.Rate, p.ETA.Round(time.Millisecond), p.Lanes)
+		if p.Failed {
+			logLine(" failed", "", p)
+		} else {
+			logLine(" finished", "", p)
+		}
 	}
 }
 

@@ -282,9 +282,10 @@ does not install anything and the session ends.
 
 The progress of a download is reported on both sides: `Peer.SnapshotProgress`
 reports the bytes on the disk of the peer, the total, the lanes, the rate of
-a sliding window of ten seconds, the ETA and the bytes it resumed;
-`Source.SnapshotProgress` reports the same over the lanes of the peer. The
-rate and the ETA are zero while no download is active.
+a sliding window of ten seconds, the ETA, the bytes it resumed and whether
+the last download failed; `Source.SnapshotProgress` reports the same over
+the lanes of the peer. The rate and the ETA are zero while no download is
+active.
 
 ## The resume
 
@@ -438,7 +439,7 @@ Both sides tell whether the peer is on the line and how often they met.
 | `Source.SnapshotSessions` | the lanes of the snapshots that transfer a snapshot: the peer, the mode, the epoch, the baseline, the lane, the lanes, the size and the bytes the lane transferred |
 | `Source.SnapshotProgress` | the progress of the snapshot download of a peer |
 | `Source.SessionIDs` | the identities of the sessions of a peer, one per lane |
-| `Peer.Connected` | the session of the peer runs |
+| `Peer.Connected` | the ordinary session runs or a snapshot download is active |
 | `Peer.Attempts` | the number of the connections the peer opened since it started |
 | `Peer.CorruptSegments` | the number of the segments that did not hold what they said |
 | `Peer.SnapshotProgress` | the progress of the snapshot download of the peer |
@@ -447,9 +448,8 @@ A session that failed the handshake is a session as well: the peer was on
 the line. Every dial is an attempt, a connection that fails the handshake as
 well. Every lane of a snapshot download is a session of its own and counts in
 `Sessions`: the sessions are keyed by the peer and the lane.
-`ConnectedPeers` names a peer once, `ClosePeer` closes every lane of the
-peer and `SessionID` returns the session of the lane zero, the lane that
-carries the acknowledgement of the peer.
+`ConnectedPeers` names a peer once and `ClosePeer` closes every lane of
+the peer.
 
 The counters start over with every run of the process.
 
@@ -488,6 +488,7 @@ type SnapshotSink interface {
 	ResumeSnapshot() (SnapshotResume, bool)
 	BeginSnapshot(ctx context.Context, meta SnapshotMeta, lanes int) (SnapshotWriter, error)
 	CommitSnapshot(ctx context.Context) error
+	DiscardSnapshot() error
 }
 
 type SnapshotResume struct {
@@ -507,6 +508,7 @@ type SnapshotProvider interface {
 
 type SnapshotProgress struct {
 	Active    bool
+	Failed    bool
 	Received  uint64
 	Total     uint64
 	Lanes     int
@@ -518,10 +520,9 @@ type SnapshotProgress struct {
 ```
 
 The reader of a snapshot that `SnapshotProvider` returns implements
-`io.ReaderAt`: the source reads the range of every lane at its offset. A sink
-that can throw a partial snapshot away implements `DiscardSnapshot() error`:
-the peer calls it when the identity or the number of the lanes of the partial
-snapshot does not match the manifest.
+`io.ReaderAt`: the source reads the range of every lane at its offset. The
+peer calls `DiscardSnapshot` when the identity or the number of the lanes of
+the partial snapshot does not match the manifest.
 
 `SpoolSource` in `spool_source.go` is the adapter of the spool. It takes the
 segments that the spool published, it never sends a segment that waits for

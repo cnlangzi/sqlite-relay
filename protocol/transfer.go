@@ -33,8 +33,8 @@ type sessionKey struct {
 	lane   uint8
 }
 
-// laneRange returns the range of the file a lane covers.
-func laneRange(bytes uint64, lane, lanes uint8) (start, end uint64) {
+// LaneRange returns the range of the file a lane covers.
+func LaneRange(bytes uint64, lane, lanes uint8) (start, end uint64) {
 	start = bytes * uint64(lane) / uint64(lanes)
 	end = bytes * uint64(lane+1) / uint64(lanes)
 	return start, end
@@ -224,7 +224,7 @@ func newSnapshotTransfer(peerID string, mode Mode, meta SnapshotMeta, reader io.
 		startedAt: now,
 	}
 	for i := range int(lanes) {
-		start, end := laneRange(meta.Bytes, uint8(i), lanes)
+		start, end := LaneRange(meta.Bytes, uint8(i), lanes)
 		t.lanesList[i] = &transferLane{
 			index:    uint8(i),
 			start:    start,
@@ -299,7 +299,9 @@ func (s *Source) dropTransferLocked(t *snapshotTransfer) io.Closer {
 // peer has none.
 //
 // The fresh flag reports that the peer holds no partial snapshot: a transfer
-// that is complete is of no use to it, it takes a new snapshot.
+// that is complete is of no use to it, it takes a new snapshot. A fresh hello
+// with another number of lanes ends the transfer as well: the peer changed
+// its configuration and the old transfer is of no use to it.
 //
 // The validated flag reports that the caller took part in the creation of the
 // transfer: the epoch of the snapshot was checked before the transfer was
@@ -325,7 +327,7 @@ func (s *Source) snapshotTransferFor(ctx context.Context, peerID string, mode Mo
 			}
 		}
 		if t, ok := s.transfers[peerID]; ok && !t.closed {
-			if fresh && t.complete && len(t.active) == 0 {
+			if fresh && (t.lanes != lanes || (t.complete && len(t.active) == 0)) {
 				closer := s.dropTransferLocked(t)
 				s.mu.Unlock()
 				if closer != nil {
@@ -401,8 +403,9 @@ func (sess *sourceSession) snapshotSendError(err error) error {
 
 // snapshotLaneSend attaches the session to the transfer and sends its range.
 //
-// It returns whether the peer holds a partial snapshot of another identity.
-// The lane sends the manifest and ends without data in that case.
+// A peer that holds a partial snapshot of another identity gets the manifest
+// of the transfer without any data: the lane ends with a nil error after the
+// manifest.
 func (sess *sourceSession) snapshotLaneSend(ctx context.Context) error {
 	s := sess.src
 	var t *snapshotTransfer
@@ -447,7 +450,7 @@ func (sess *sourceSession) snapshotLaneSend(ctx context.Context) error {
 			sess.sendError(CodeProtocol, "the lanes of the snapshot do not match the transfer")
 			return fmt.Errorf("protocol: the snapshot has %d lanes, the peer asked for %d", t.lanes, hello.Lanes)
 		}
-		start, end := laneRange(t.meta.Bytes, hello.Lane, hello.Lanes)
+		start, end := LaneRange(t.meta.Bytes, hello.Lane, hello.Lanes)
 		mismatch := hello.SnapshotBytes != 0 && !sameSnapshotIdentity(t.meta, &hello)
 		var from uint64
 		if mismatch {

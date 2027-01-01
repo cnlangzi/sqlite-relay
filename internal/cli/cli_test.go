@@ -125,6 +125,22 @@ func TestTheSnapshotProgressLoggerLogsTheResume(t *testing.T) {
 	}
 }
 
+// TestTheSnapshotProgressLoggerNamesAFailedDownload checks that the line of
+// an end tells a failed download from a finished one.
+func TestTheSnapshotProgressLoggerNamesAFailedDownload(t *testing.T) {
+	log := SnapshotProgressLogger("backup-1")
+	out := captureStderr(t, func() {
+		log(protocol.SnapshotProgress{Active: true, Received: 10, Total: 100, Lanes: 4})
+		log(protocol.SnapshotProgress{Received: 50, Total: 100, Lanes: 4, Failed: true})
+	})
+	if !strings.Contains(out, "backup-1: snapshot download failed:") {
+		t.Errorf("the line of the end does not name the failure: %q", out)
+	}
+	if strings.Contains(out, "snapshot download finished") {
+		t.Errorf("the failed download names a finished download: %q", out)
+	}
+}
+
 // TestTheFlagsTakeTheSnapshotLanes checks that the flags of the roles bind
 // the number of the snapshot lanes and that the check bounds it.
 func TestTheFlagsTakeTheSnapshotLanes(t *testing.T) {

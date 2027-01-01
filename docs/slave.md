@@ -407,7 +407,7 @@ skipped.
 | `Snapshots` | the number of the snapshots that were installed |
 | `SnapshotRequired` | the number of the times the replica asked for a snapshot |
 | `SnapshotReason` | the reason of the last request for a snapshot |
-| `Snapshot` | the progress of the snapshot download: whether it is active, the bytes on the disk, the size of the snapshot, the lanes, the rate, the estimated time, the start and the bytes resumed |
+| `Snapshot` | the progress of the snapshot download: whether it is active or failed, the bytes on the disk, the size of the snapshot, the lanes, the rate, the estimated time, the start and the bytes resumed |
 | `Checkpoints` | the number of the checkpoints that were run |
 | `CheckpointBusy` | the number of the checkpoints that were busy: a reader of the replica held the log from being emptied |
 | `WALBytes` | the size of the log of the replica |

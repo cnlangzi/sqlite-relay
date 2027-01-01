@@ -489,7 +489,7 @@ stream and a new baseline is one automatic step.
 | `Snapshots` | the number of the snapshots that were installed |
 | `SnapshotRequired` | the number of the times the backup asked for a snapshot |
 | `SnapshotReason` | the reason of the last request for a snapshot |
-| `Snapshot` | the progress of the snapshot download: whether it is active, the bytes on the disk, the size of the snapshot, the lanes, the rate, the estimated time, the start and the bytes resumed |
+| `Snapshot` | the progress of the snapshot download: whether it is active or failed, the bytes on the disk, the size of the snapshot, the lanes, the rate, the estimated time, the start and the bytes resumed |
 
 The counters describe the process that is running: they start over with
 every run.

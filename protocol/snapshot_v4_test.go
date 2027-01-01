@@ -393,7 +393,7 @@ func TestTheSnapshotDownloadUsesTheLanesAndOneProviderCall(t *testing.T) {
 	for _, rd := range reader.readsCopy() {
 		lane := -1
 		for k := 0; k < cfg.SnapshotLanes; k++ {
-			start, end := laneRange(uint64(size), uint8(k), uint8(cfg.SnapshotLanes))
+			start, end := LaneRange(uint64(size), uint8(k), uint8(cfg.SnapshotLanes))
 			if uint64(rd.offset) >= start && uint64(rd.offset)+uint64(rd.length) <= end {
 				lane = k
 				break
@@ -406,7 +406,7 @@ func TestTheSnapshotDownloadUsesTheLanesAndOneProviderCall(t *testing.T) {
 		total += uint64(rd.length)
 	}
 	for k := 0; k < cfg.SnapshotLanes; k++ {
-		start, end := laneRange(uint64(size), uint8(k), uint8(cfg.SnapshotLanes))
+		start, end := LaneRange(uint64(size), uint8(k), uint8(cfg.SnapshotLanes))
 		if perLane[k] != end-start {
 			t.Errorf("the provider read %d bytes for lane %d, want %d", perLane[k], k, end-start)
 		}
@@ -422,7 +422,7 @@ func TestTheSnapshotDownloadUsesTheLanesAndOneProviderCall(t *testing.T) {
 			return false
 		}
 		for k, s := range sessions {
-			start, end := laneRange(uint64(size), uint8(k), uint8(cfg.SnapshotLanes))
+			start, end := LaneRange(uint64(size), uint8(k), uint8(cfg.SnapshotLanes))
 			if s.PeerID != cfg.PeerID || s.Lane != uint8(k) || s.Lanes != cfg.SnapshotLanes ||
 				s.Bytes != uint64(size) || s.Transferred != end-start {
 				return false
@@ -457,7 +457,7 @@ func TestTheSourceResumesALaneAtTheOffsetOfThePeer(t *testing.T) {
 	addr, _, _ := startSourceWithSnapshot(t, cfg, src, provider)
 
 	got := make([]byte, size)
-	lane0Start, lane0End := laneRange(uint64(size), 0, lanes)
+	lane0Start, lane0End := LaneRange(uint64(size), 0, lanes)
 
 	// The first connection of lane 0 receives 8 MiB and breaks.
 	cl := dialClient(t, addr)
@@ -514,7 +514,7 @@ func TestTheSourceResumesALaneAtTheOffsetOfThePeer(t *testing.T) {
 	_ = resume.conn.Close()
 
 	// The other lane downloads its range.
-	lane1Start, lane1End := laneRange(uint64(size), 1, lanes)
+	lane1Start, lane1End := LaneRange(uint64(size), 1, lanes)
 	other := dialClient(t, addr)
 	other.write(v4FreshSnapshotHello(t, cfg, 1, lanes))
 	meta1 := v4ReadMeta(t, other)
@@ -602,7 +602,7 @@ func TestThePeerResumesALaneThatBreaks(t *testing.T) {
 	cfg.SnapshotLanes = 2
 	cfg.BackoffMin = 20 * time.Millisecond
 	const size = 32 << 20
-	_, lane0End := laneRange(size, 0, uint8(cfg.SnapshotLanes))
+	_, lane0End := LaneRange(size, 0, uint8(cfg.SnapshotLanes))
 	data := v4Data(size)
 	provider := &v4RecordingProvider{
 		meta: v4Meta(cfg, 3, 7),
@@ -670,7 +670,7 @@ func TestThePeerThrowsAPartialSnapshotOfAnotherIdentityAway(t *testing.T) {
 	oldMeta.Checksum = sha256.Sum256([]byte("the partial snapshot of another stream"))
 	received := make([]uint64, cfg.SnapshotLanes)
 	for k := range received {
-		start, end := laneRange(oldMeta.Bytes, uint8(k), uint8(cfg.SnapshotLanes))
+		start, end := LaneRange(oldMeta.Bytes, uint8(k), uint8(cfg.SnapshotLanes))
 		received[k] = (end - start) / 2
 	}
 	sink := &fakeSink{
@@ -1011,5 +1011,183 @@ func TestTheRateOfASnapshotDownloadIsASlidingWindow(t *testing.T) {
 	}
 	if got := eta(1000, 100); got != 10*time.Second {
 		t.Errorf("the ETA of 1000 bytes at 100 B/s is %s, want 10s", got)
+	}
+}
+
+// v4PrefixWriter refuses a write that does not continue the prefix of its
+// lane.
+type v4PrefixWriter struct {
+	inner SnapshotWriter
+	meta  SnapshotMeta
+	lanes int
+}
+
+// WriteAt writes the bytes of the lane when they continue its prefix.
+func (w *v4PrefixWriter) WriteAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, fmt.Errorf("protocol: the offset %d is negative", off)
+	}
+	pos := uint64(off)
+	end := pos + uint64(len(p))
+	for k := 0; k < w.lanes; k++ {
+		start, laneEnd := LaneRange(w.meta.Bytes, uint8(k), uint8(w.lanes))
+		if pos < start || pos >= laneEnd {
+			continue
+		}
+		if end > laneEnd {
+			return 0, fmt.Errorf("protocol: the write [%d, %d) crosses the lane %d", pos, end, k)
+		}
+		if want := start + w.inner.Received()[k]; pos != want {
+			return 0, fmt.Errorf("protocol: the lane %d expects the offset %d, got %d", k, want, pos)
+		}
+		return w.inner.WriteAt(p, off)
+	}
+	return 0, fmt.Errorf("protocol: the write [%d, %d) fits no lane", pos, end)
+}
+
+// Received returns the number of bytes every lane holds.
+func (w *v4PrefixWriter) Received() []uint64 {
+	return w.inner.Received()
+}
+
+// v4StaleResumeSink reports a partial snapshot that its BeginSnapshot does not
+// continue: the writer starts fresh.
+type v4StaleResumeSink struct {
+	*fakeSink
+	mu     sync.Mutex
+	resume SnapshotResume
+	begun  bool
+}
+
+// ResumeSnapshot returns the stale partial snapshot before the download starts.
+func (s *v4StaleResumeSink) ResumeSnapshot() (SnapshotResume, bool) {
+	s.mu.Lock()
+	begun := s.begun
+	s.mu.Unlock()
+	if !begun {
+		return s.resume, true
+	}
+	return s.fakeSink.ResumeSnapshot()
+}
+
+// BeginSnapshot starts the snapshot from scratch.
+func (s *v4StaleResumeSink) BeginSnapshot(ctx context.Context, meta SnapshotMeta, lanes int) (SnapshotWriter, error) {
+	w, err := s.fakeSink.BeginSnapshot(ctx, meta, lanes)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	s.begun = true
+	s.mu.Unlock()
+	return &v4PrefixWriter{inner: w, meta: meta, lanes: lanes}, nil
+}
+
+// TestThePeerUsesTheBytesOfTheWriterWhenTheSinkStartsFresh checks that the
+// lanes continue from the bytes the writer holds and not from the stale resume
+// state of the sink.
+func TestThePeerUsesTheBytesOfTheWriterWhenTheSinkStartsFresh(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.BackoffMin = 10 * time.Millisecond
+	const size = 1 << 20
+	data := v4Data(size)
+	provider := &v4RecordingProvider{meta: v4Meta(cfg, 3, 7), data: data}
+	src := &fakeSource{}
+	src.setEpoch(3)
+	meta := v4Meta(cfg, 3, 7)
+	meta.Bytes = uint64(size)
+	meta.Checksum = sha256.Sum256(data)
+	received := make([]uint64, cfg.SnapshotLanes)
+	for k := range received {
+		start, end := LaneRange(meta.Bytes, uint8(k), uint8(cfg.SnapshotLanes))
+		received[k] = (end - start) / 2
+	}
+	sink := &v4StaleResumeSink{
+		fakeSink: &fakeSink{needsSnapshot: true},
+		resume:   SnapshotResume{Meta: meta, Lanes: cfg.SnapshotLanes, Received: received},
+	}
+	var mu sync.Mutex
+	var events []SnapshotProgress
+	cfg.OnSnapshotProgress = func(p SnapshotProgress) {
+		mu.Lock()
+		events = append(events, p)
+		mu.Unlock()
+	}
+	addr, _, _ := startSourceWithSnapshot(t, cfg, src, provider)
+	startPeer(t, cfg, sink, addr)
+
+	if !waitFor(t, 10*time.Second, sink.installed) {
+		t.Fatalf("the sink did not install the snapshot, the events are %v", sink.eventList())
+	}
+	gotMeta, got := sink.snapshot()
+	if gotMeta != meta || !bytes.Equal(got, data) {
+		t.Fatal("the sink does not hold the bytes of the snapshot of the source")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) == 0 {
+		t.Fatal("the peer reported no progress of the download")
+	}
+	if first := events[0]; !first.Active || first.Resumed != 0 || first.Received != 0 {
+		t.Errorf("the first progress is %+v, want a fresh download", first)
+	}
+}
+
+// TestTheSourceRebuildsTheTransferWhenTheLanesChange checks that a fresh
+// hello with another number of lanes ends the transfer of the peer and
+// produces a new snapshot over the new lanes.
+func TestTheSourceRebuildsTheTransferWhenTheLanesChange(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.BackoffMin = 10 * time.Millisecond
+	const size = 8 << 20
+	data := v4Data(size)
+	provider := &v4RecordingProvider{meta: v4Meta(cfg, 3, 7), data: data}
+	src := &fakeSource{}
+	src.setEpoch(3)
+	addr, source, _ := startSourceWithSnapshot(t, cfg, src, provider)
+
+	// The peer downloads a part of its range with two lanes and breaks.
+	cl := dialClient(t, addr)
+	cl.write(v4FreshSnapshotHello(t, cfg, 0, 2))
+	meta := v4ReadMeta(t, cl)
+	if meta.Bytes != uint64(size) {
+		t.Fatalf("the manifest names %d bytes, want %d", meta.Bytes, size)
+	}
+	if part := v4ReadData(t, cl); part.Offset != 0 || len(part.Data) == 0 {
+		t.Fatalf("the first data is at %d with %d bytes, want the start of the lane", part.Offset, len(part.Data))
+	}
+	_ = cl.conn.Close()
+	oldReader := provider.latestReader()
+	if oldReader == nil {
+		t.Fatal("the provider produced no reader")
+	}
+
+	// The peer comes back with four lanes and no partial snapshot.
+	cfg.SnapshotLanes = 4
+	sink := &fakeSink{needsSnapshot: true}
+	startPeer(t, cfg, sink, addr)
+	if !waitFor(t, 10*time.Second, sink.installed) {
+		t.Fatalf("the sink did not install the snapshot, the events are %v", sink.eventList())
+	}
+	gotMeta, got := sink.snapshot()
+	if gotMeta.Epoch != meta.Epoch || gotMeta.BaselineSeq != meta.BaselineSeq {
+		t.Errorf("the sink installed the snapshot %+v, want %+v", gotMeta, meta)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatal("the sink does not hold the bytes of the snapshot of the source")
+	}
+	if calls := provider.callCount(); calls != 2 {
+		t.Errorf("the provider produced %d snapshots, want 2", calls)
+	}
+	if !oldReader.isClosed() {
+		t.Error("the source kept the reader of the old transfer")
+	}
+	sessions := source.SnapshotSessions()
+	if len(sessions) != 4 {
+		t.Fatalf("the source reports %d sessions, want 4", len(sessions))
+	}
+	for _, sess := range sessions {
+		if sess.Lanes != 4 {
+			t.Errorf("the session of the lane %d names %d lanes, want 4", sess.Lane, sess.Lanes)
+		}
 	}
 }

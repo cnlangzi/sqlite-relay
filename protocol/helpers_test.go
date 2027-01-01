@@ -267,7 +267,7 @@ func (w *fakeSnapshotWriter) WriteAt(p []byte, off int64) (int, error) {
 	pos := uint64(off)
 	end := pos + uint64(len(p))
 	for lane := range s.snapLanes {
-		start, laneEnd := laneRange(s.snapMeta.Bytes, uint8(lane), uint8(s.snapLanes))
+		start, laneEnd := LaneRange(s.snapMeta.Bytes, uint8(lane), uint8(s.snapLanes))
 		if laneEnd <= pos || start >= end {
 			continue
 		}

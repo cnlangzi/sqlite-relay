@@ -125,7 +125,7 @@ func (s *peerSink) writeAt(p []byte, off int64) (int, error) {
 	pos := uint64(off)
 	end := pos + uint64(len(p))
 	for lane := range s.lanes {
-		start, laneEnd := snapshotLaneRangeForTest(s.meta.Bytes, lane, s.lanes)
+		start, laneEnd := protocol.LaneRange(s.meta.Bytes, uint8(lane), uint8(s.lanes))
 		if laneEnd <= pos || start >= end {
 			continue
 		}
@@ -149,6 +149,17 @@ func (s *peerSink) receivedCounts() []uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]uint64(nil), s.received...)
+}
+
+// DiscardSnapshot throws the partial snapshot of the sink away.
+func (s *peerSink) DiscardSnapshot() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.meta = protocol.SnapshotMeta{}
+	s.data = nil
+	s.lanes = 0
+	s.received = nil
+	return nil
 }
 
 // CommitSnapshot finishes the installation of the baseline.
@@ -175,13 +186,6 @@ func (w *peerSnapshotWriter) WriteAt(p []byte, off int64) (int, error) {
 // Received returns the number of bytes every lane holds.
 func (w *peerSnapshotWriter) Received() []uint64 {
 	return w.sink.receivedCounts()
-}
-
-// snapshotLaneRangeForTest returns the range of a lane of a snapshot.
-func snapshotLaneRangeForTest(bytes uint64, lane, lanes int) (uint64, uint64) {
-	start := bytes * uint64(lane) / uint64(lanes)
-	end := bytes * uint64(lane+1) / uint64(lanes)
-	return start, end
 }
 
 // appliedSeq returns the sequence number the sink applied.

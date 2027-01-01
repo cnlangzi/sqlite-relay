@@ -536,13 +536,15 @@ func (w *heldWriter) Received() []uint64 {
 }
 
 // discardSnapshotWriter is a writer that drops the bytes of a snapshot.
-type discardSnapshotWriter struct{}
+type discardSnapshotWriter struct {
+	lanes int
+}
 
 // WriteAt drops the bytes of a snapshot.
 func (discardSnapshotWriter) WriteAt(p []byte, off int64) (int, error) { return len(p), nil }
 
-// Received returns no bytes of a snapshot.
-func (discardSnapshotWriter) Received() []uint64 { return nil }
+// Received returns the empty prefixes of the lanes of the snapshot.
+func (w discardSnapshotWriter) Received() []uint64 { return make([]uint64, w.lanes) }
 
 // snapshotFiles returns the number of the files of the snapshots in a
 // directory.

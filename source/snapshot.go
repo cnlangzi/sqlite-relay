@@ -66,6 +66,7 @@ func (s *snapshotProvider) Snapshot(ctx context.Context) (protocol.SnapshotMeta,
 	// The transfers that hold no session on the line keep the reader of
 	// the snapshot of the stream for the resume window: a new snapshot gets
 	// a new anchor of the chain. A snapshot that is on the wire is shared.
+	// A detached transfer keeps its own reader, not the anchor.
 	if !s.p.snapshotTransferring() {
 		s.p.prod.Release()
 	}

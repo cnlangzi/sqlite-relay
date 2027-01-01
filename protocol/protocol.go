@@ -334,6 +334,10 @@ type SnapshotSink interface {
 	BeginSnapshot(ctx context.Context, meta SnapshotMeta, lanes int) (SnapshotWriter, error)
 	// CommitSnapshot finishes the installation of the snapshot.
 	CommitSnapshot(ctx context.Context) error
+	// DiscardSnapshot throws the partial snapshot away: its bytes and its
+	// resume record. The peer calls it when the identity or the number of
+	// the lanes of the partial snapshot does not match the download.
+	DiscardSnapshot() error
 }
 
 // SnapshotResume is the state of a snapshot that is partly on the disk.
@@ -360,6 +364,9 @@ type SnapshotWriter interface {
 type SnapshotProgress struct {
 	// Active reports that a snapshot download is on its way.
 	Active bool
+	// Failed reports that the last download ended with a failure. The
+	// progress is inactive then.
+	Failed bool
 	// Received is the number of bytes of the snapshot that are on the disk
 	// of the peer.
 	Received uint64

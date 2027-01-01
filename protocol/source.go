@@ -432,19 +432,6 @@ func (s *Source) ClosePeer(peerID, reason string) {
 	}
 }
 
-// SessionID returns the identity of the session of the peer.
-//
-// The identity tells the sessions of the same peer apart.
-func (s *Source) SessionID(peerID string) (uint64, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	sess := s.byPeer[sessionKey{peerID: peerID}]
-	if sess == nil {
-		return 0, false
-	}
-	return sess.id, true
-}
-
 // CloseSession ends the session with the given identity.
 //
 // The session that is closed is the one that was observed: a peer that came

@@ -62,8 +62,8 @@ func (b *Peer) runSnapshot(ctx context.Context, addr string) (bool, error) {
 	if resume, ok := b.snapSink.ResumeSnapshot(); ok {
 		if validSnapshotResume(resume, lanes) {
 			dl.resume = &resume
-		} else {
-			b.discardSnapshot()
+		} else if err := b.snapSink.DiscardSnapshot(); err != nil {
+			return false, fmt.Errorf("protocol: discard the partial snapshot: %w", err)
 		}
 	}
 	dctx, cancel := context.WithCancel(ctx)
@@ -125,7 +125,9 @@ func (b *Peer) runSnapshot(ctx context.Context, addr string) (bool, error) {
 	if err := dl.err(); err != nil {
 		dl.finishProgress(false)
 		if errors.Is(err, errSnapshotRestart) {
-			b.discardSnapshot()
+			if derr := b.snapSink.DiscardSnapshot(); derr != nil {
+				return handshaked.Load(), fmt.Errorf("protocol: discard the partial snapshot: %w", derr)
+			}
 		}
 		return handshaked.Load(), err
 	}
@@ -155,19 +157,12 @@ func validSnapshotResume(resume SnapshotResume, lanes int) bool {
 		return false
 	}
 	for lane, got := range resume.Received {
-		start, end := laneRange(resume.Meta.Bytes, uint8(lane), uint8(lanes))
+		start, end := LaneRange(resume.Meta.Bytes, uint8(lane), uint8(lanes))
 		if got > end-start {
 			return false
 		}
 	}
 	return true
-}
-
-// discardSnapshot throws the partial snapshot of the sink away.
-func (b *Peer) discardSnapshot() {
-	if d, ok := b.snapSink.(interface{ DiscardSnapshot() error }); ok {
-		_ = d.DiscardSnapshot()
-	}
 }
 
 // fail records the error that ends the download and wakes the lanes.
@@ -247,19 +242,19 @@ func (dl *snapshotDownload) runLane(lane int, handshaked *atomic.Bool) {
 // The hello names the partial snapshot the peer holds: before the manifest
 // arrives the resume state is the identity, after it the bytes that the lane
 // already wrote are named.
-func (dl *snapshotDownload) laneHello(lane int) (offset, epoch, baseline, bytes uint64, checksum [checksumSize]byte, fresh bool) {
+func (dl *snapshotDownload) laneHello(lane int) (offset, epoch, baseline, bytes uint64, checksum [checksumSize]byte) {
 	dl.mu.Lock()
 	defer dl.mu.Unlock()
 	if dl.haveMeta && len(dl.laneNext) == dl.lanes {
 		meta := dl.meta
-		return dl.laneNext[lane], meta.Epoch, meta.BaselineSeq, meta.Bytes, meta.Checksum, false
+		return dl.laneNext[lane], meta.Epoch, meta.BaselineSeq, meta.Bytes, meta.Checksum
 	}
 	if dl.resume != nil {
 		meta := dl.resume.Meta
-		start, _ := laneRange(meta.Bytes, uint8(lane), uint8(dl.lanes))
-		return start + dl.resume.Received[lane], meta.Epoch, meta.BaselineSeq, meta.Bytes, meta.Checksum, false
+		start, _ := LaneRange(meta.Bytes, uint8(lane), uint8(dl.lanes))
+		return start + dl.resume.Received[lane], meta.Epoch, meta.BaselineSeq, meta.Bytes, meta.Checksum
 	}
-	return 0, 0, 0, 0, [checksumSize]byte{}, true
+	return 0, 0, 0, 0, [checksumSize]byte{}
 }
 
 // runLaneSession dials a lane and receives its range.
@@ -300,7 +295,7 @@ func (dl *snapshotDownload) runLaneSession(ctx context.Context, lane int) (bool,
 	if err != nil {
 		return false, err
 	}
-	offset, epoch, baseline, bytes, checksum, fresh := dl.laneHello(lane)
+	offset, epoch, baseline, bytes, checksum := dl.laneHello(lane)
 	hello := Hello{
 		ProtocolVersion:     ProtocolVersion,
 		DatabaseID:          segment.DatabaseID(dl.b.cfg.DatabaseID),
@@ -318,13 +313,6 @@ func (dl *snapshotDownload) runLaneSession(ctx context.Context, lane int) (bool,
 		SnapshotBytes:       bytes,
 		SnapshotChecksum:    checksum,
 		Nonce:               nonce,
-	}
-	if fresh {
-		hello.SnapshotOffset = 0
-		hello.SnapshotEpoch = 0
-		hello.SnapshotBaselineSeq = 0
-		hello.SnapshotBytes = 0
-		hello.SnapshotChecksum = [checksumSize]byte{}
 	}
 	hello.MAC = clientMAC(token, nonce, hello.macPrefix())
 	if err := cn.writeMessage(hello); err != nil {
@@ -422,12 +410,12 @@ func (dl *snapshotDownload) runLaneSession(ctx context.Context, lane int) (bool,
 			}
 			writer = w
 			haveMeta = true
-			_, end = laneRange(meta.Bytes, uint8(lane), uint8(dl.lanes))
+			_, end = LaneRange(meta.Bytes, uint8(lane), uint8(dl.lanes))
 			dl.mu.Lock()
 			if len(dl.laneNext) == dl.lanes {
 				next = dl.laneNext[lane]
 			} else {
-				start, _ := laneRange(meta.Bytes, uint8(lane), uint8(dl.lanes))
+				start, _ := LaneRange(meta.Bytes, uint8(lane), uint8(dl.lanes))
 				next = start
 			}
 			dl.mu.Unlock()
@@ -445,7 +433,7 @@ func (dl *snapshotDownload) runLaneSession(ctx context.Context, lane int) (bool,
 			if part.Offset != next {
 				return true, fmt.Errorf("%w: the snapshot data is at the offset %d, want %d", ErrInvalidMessage, part.Offset, next)
 			}
-			start, laneEnd := laneRange(dl.metaBytes(), uint8(lane), uint8(dl.lanes))
+			start, laneEnd := LaneRange(dl.metaBytes(), uint8(lane), uint8(dl.lanes))
 			if part.Offset < start || part.Offset+uint64(len(part.Data)) > laneEnd {
 				return true, fmt.Errorf("%w: the snapshot data is out of the range of the lane", ErrInvalidMessage)
 			}
@@ -495,7 +483,7 @@ func (dl *snapshotDownload) acceptMeta(ctx context.Context, meta SnapshotMeta, l
 			dl.mu.Unlock()
 			err := fmt.Errorf("%w: the downloads of the lanes carry different manifests", ErrInvalidMessage)
 			dl.fail(errSnapshotRestart)
-			dl.setLastError(err)
+			dl.b.setLastError(err)
 			return nil, errSnapshotRestart
 		}
 		done := dl.beginDone
@@ -534,21 +522,40 @@ func (dl *snapshotDownload) acceptMeta(ctx context.Context, meta SnapshotMeta, l
 		dl.fail(err)
 		return nil, err
 	}
-	dl.writer = w
-	dl.laneNext = make([]uint64, dl.lanes)
-	var initial uint64
-	for k := range dl.lanes {
-		start, end := laneRange(meta.Bytes, uint8(k), uint8(dl.lanes))
-		var got uint64
-		if dl.resume != nil {
-			got = dl.resume.Received[k]
-		}
-		dl.laneNext[k] = start + got
-		if dl.laneNext[k] > end {
-			dl.laneNext[k] = end
-		}
-		initial += dl.laneNext[k] - start
+	if w == nil {
+		err = errors.New("protocol: the snapshot writer is nil")
+		dl.beginErr = err
+		close(dl.beginDone)
+		dl.mu.Unlock()
+		dl.fail(err)
+		return nil, err
 	}
+	received := w.Received()
+	next := make([]uint64, dl.lanes)
+	var initial uint64
+	var verr error
+	if len(received) != dl.lanes {
+		verr = fmt.Errorf("protocol: the snapshot writer holds %d lanes, want %d", len(received), dl.lanes)
+	} else {
+		for k := range dl.lanes {
+			start, end := LaneRange(meta.Bytes, uint8(k), uint8(dl.lanes))
+			if received[k] > end-start {
+				verr = fmt.Errorf("protocol: the lane %d of the snapshot writer holds %d bytes, its range is %d bytes", k, received[k], end-start)
+				break
+			}
+			next[k] = start + received[k]
+			initial += received[k]
+		}
+	}
+	if verr != nil {
+		dl.beginErr = verr
+		close(dl.beginDone)
+		dl.mu.Unlock()
+		dl.fail(verr)
+		return nil, verr
+	}
+	dl.writer = w
+	dl.laneNext = next
 	dl.started = true
 	dl.b.beginSnapshotProgress(meta, dl.lanes, initial)
 	close(dl.beginDone)
@@ -566,15 +573,11 @@ func (dl *snapshotDownload) noteWritten(lane int, next, n uint64) {
 	dl.b.noteSnapshotBytes(n)
 }
 
-// setLastError records the failure of a lane.
-func (dl *snapshotDownload) setLastError(err error) {
-	dl.b.setLastError(err)
-}
-
 // snapshotProgressState is the live progress of the snapshot download of a
 // peer.
 type snapshotProgressState struct {
 	active    bool
+	failed    bool
 	received  uint64
 	total     uint64
 	lanes     int
@@ -594,6 +597,7 @@ func (b *Peer) SnapshotProgress() SnapshotProgress {
 	st := b.progress
 	p := SnapshotProgress{
 		Active:    st.active,
+		Failed:    st.failed,
 		Received:  st.received,
 		Total:     st.total,
 		Lanes:     st.lanes,
@@ -627,9 +631,11 @@ func (b *Peer) beginSnapshotProgress(meta SnapshotMeta, lanes int, received uint
 	now := time.Now()
 	b.progressMu.Lock()
 	b.progress.active = true
+	b.progress.failed = false
 	b.progress.total = meta.Bytes
 	b.progress.lanes = lanes
 	b.progress.received = received
+	b.progress.resumed = received
 	b.progress.startedAt = now
 	b.progress.window.reset(now, received)
 	b.progressMu.Unlock()
@@ -657,6 +663,7 @@ func (b *Peer) finishSnapshotProgress(success bool) {
 		b.progress.received = b.progress.total
 	}
 	b.progress.active = false
+	b.progress.failed = !success
 	b.progressMu.Unlock()
 	if wasActive {
 		b.emitSnapshotProgress(b.SnapshotProgress())

@@ -43,7 +43,7 @@ func testSnapshot(t *testing.T, name string, size int, pageSize uint32) ([]byte,
 func writeLane(t *testing.T, w protocol.SnapshotWriter, data []byte, lane, lanes int, from, to uint64) {
 	t.Helper()
 	const chunk = 64 << 10
-	start, end := snapshotLaneRange(uint64(len(data)), lane, lanes)
+	start, end := protocol.LaneRange(uint64(len(data)), uint8(lane), uint8(lanes))
 	if from < start || to > end || from > to {
 		t.Fatalf("the lane %d holds [%d, %d), want [%d, %d)", lane, from, to, start, end)
 	}
@@ -66,7 +66,7 @@ func writeAllLanes(t *testing.T, w protocol.SnapshotWriter, data []byte, lanes i
 	var wg sync.WaitGroup
 	errs := make(chan error, lanes)
 	for lane := 0; lane < lanes; lane++ {
-		start, end := snapshotLaneRange(size, lane, lanes)
+		start, end := protocol.LaneRange(size, uint8(lane), uint8(lanes))
 		wg.Add(1)
 		go func(lane int, start, end uint64) {
 			defer wg.Done()
@@ -122,7 +122,7 @@ func TestCommitSnapshotInstallsTheSnapshot(t *testing.T) {
 	}
 	writeAllLanes(t, w, data, 4, false)
 	for lane := 0; lane < 4; lane++ {
-		start, end := snapshotLaneRange(uint64(len(data)), lane, 4)
+		start, end := protocol.LaneRange(uint64(len(data)), uint8(lane), 4)
 		if got := w.Received()[lane]; got != end-start {
 			t.Errorf("the lane %d received %d bytes, want %d", lane, got, end-start)
 		}
@@ -183,7 +183,7 @@ func TestCommitSnapshotRefusesABrokenSnapshot(t *testing.T) {
 			build: func(t *testing.T) ([]byte, protocol.SnapshotMeta, func(t *testing.T, w protocol.SnapshotWriter, data []byte)) {
 				data, meta := testSnapshot(t, "app.db", 256<<10, 512)
 				return data, meta, func(t *testing.T, w protocol.SnapshotWriter, data []byte) {
-					start, _ := snapshotLaneRange(uint64(len(data)), 0, 4)
+					start, _ := protocol.LaneRange(uint64(len(data)), 0, 4)
 					writeLane(t, w, data, 0, 4, start, start+1024)
 				}
 			},
@@ -292,7 +292,7 @@ func TestTheInstallerResumesAPartialSnapshot(t *testing.T) {
 		t.Fatalf("BeginSnapshot: %v", err)
 	}
 	for lane := 0; lane < lanes; lane++ {
-		start, _ := snapshotLaneRange(uint64(len(data)), lane, lanes)
+		start, _ := protocol.LaneRange(uint64(len(data)), uint8(lane), uint8(lanes))
 		writeLane(t, w, data, lane, lanes, start, start+2<<20)
 	}
 	if _, err := os.Stat(dbPath + ".new.resume"); err != nil {
@@ -351,7 +351,7 @@ func TestTheInstallerResumesAPartialSnapshot(t *testing.T) {
 		}
 	}
 	for lane := 0; lane < lanes; lane++ {
-		start, _ := snapshotLaneRange(uint64(len(data)), lane, lanes)
+		start, _ := protocol.LaneRange(uint64(len(data)), uint8(lane), uint8(lanes))
 		writeLane(t, w2, data, lane, lanes, start+2<<20, start+3<<20)
 	}
 	if err := second.CommitSnapshot(ctx); err != nil {
@@ -544,4 +544,61 @@ func TestBeginSnapshotDiscardsAResumeOfAnotherSnapshot(t *testing.T) {
 		}
 	}
 	inst2.Abort()
+}
+
+// TestAFlushFailureFailsTheWriteAndRollsBack checks that a write whose
+// resume record cannot be persisted fails and does not advance the bytes the
+// writer holds.
+func TestAFlushFailureFailsTheWriteAndRollsBack(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "app.db")
+	statePath := filepath.Join(dir, "state.json")
+	state := &testState{Common: Common{
+		Version:    Version,
+		Phase:      PhaseReady,
+		DatabaseID: "app.db",
+		StreamID:   1,
+		AppliedSeq: 3,
+	}}
+	if err := WriteState(statePath, state); err != nil {
+		t.Fatalf("WriteState: %v", err)
+	}
+	data, meta := testSnapshot(t, "app.db", snapshotFlushBytes+4096, 4096)
+	inst := NewInstaller(dir, dbPath, statePath, state, Options{})
+	ctx := context.Background()
+	w, err := inst.BeginSnapshot(ctx, meta, 4)
+	if err != nil {
+		t.Fatalf("BeginSnapshot: %v", err)
+	}
+	resumePath := dbPath + ".new.resume"
+	if err := os.Remove(resumePath); err != nil {
+		t.Fatalf("remove the resume record: %v", err)
+	}
+	if err := os.Mkdir(resumePath, 0o755); err != nil {
+		t.Fatalf("replace the resume record with a directory: %v", err)
+	}
+	if _, err := w.WriteAt(data, 0); err == nil {
+		t.Fatal("the write succeeded although the resume record could not be written")
+	}
+	for lane, got := range w.Received() {
+		if got != 0 {
+			t.Errorf("the writer holds %d bytes for lane %d after the failed write, want 0", got, lane)
+		}
+	}
+	if err := os.Remove(resumePath); err != nil {
+		t.Fatalf("remove the directory: %v", err)
+	}
+	if _, err := w.WriteAt(data, 0); err != nil {
+		t.Fatalf("the retry of the write: %v", err)
+	}
+	if err := inst.CommitSnapshot(ctx); err != nil {
+		t.Fatalf("CommitSnapshot: %v", err)
+	}
+	got, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatalf("read the database: %v", err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Error("the database does not hold the bytes of the snapshot")
+	}
 }

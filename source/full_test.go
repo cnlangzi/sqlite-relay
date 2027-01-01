@@ -54,8 +54,11 @@ func (s *fullSink) BeginSnapshot(ctx context.Context, meta protocol.SnapshotMeta
 	if s.begun != nil {
 		s.once.Do(func() { close(s.begun) })
 	}
-	return &heldWriter{release: s.release, writer: discardSnapshotWriter{}}, nil
+	return &heldWriter{release: s.release, writer: discardSnapshotWriter{lanes: lanes}}, nil
 }
+
+// DiscardSnapshot throws the partial snapshot of the sink away.
+func (s *fullSink) DiscardSnapshot() error { return nil }
 
 func (s *fullSink) CommitSnapshot(ctx context.Context) error {
 	s.mu.Lock()

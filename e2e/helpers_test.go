@@ -1361,7 +1361,7 @@ func (r *relay) waitCatchUp() {
 			since = time.Time{}
 			return false
 		}
-		if !bck.Connected {
+		if !bck.Connected || bck.Snapshot.Active {
 			// The backup is not on the ordinary session yet: it is still
 			// downloading its baseline.
 			since = time.Time{}
