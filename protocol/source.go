@@ -903,7 +903,12 @@ func (sess *sourceSession) handshake(ctx context.Context) error {
 			sess.sendResync(ResyncEpochMismatch, epoch, hello.AppliedSeq)
 			return fmt.Errorf("%w: the epoch of the peer is %d, the epoch of the source is %d", ErrResyncRequired, hello.Epoch, epoch)
 		}
-		if oldest := sess.src.src.OldestSeq(); oldest > hello.AppliedSeq+1 {
+		oldest, err := sess.src.src.OldestSeq()
+		if err != nil {
+			sess.sendError(CodeProtocol, "the source could not read the lowest sequence number")
+			return fmt.Errorf("protocol: read the lowest sequence number of the source: %w", err)
+		}
+		if oldest > hello.AppliedSeq+1 {
 			sess.sendResync(ResyncGap, epoch, oldest)
 			return fmt.Errorf("%w: the lowest sequence number of the source is %d, the peer applied %d", ErrResyncRequired, oldest, hello.AppliedSeq)
 		}

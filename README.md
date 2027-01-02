@@ -256,6 +256,13 @@ return peer.Run(ctx, "10.0.0.5:9000")
 `Run` reconnects on its own with a growing backoff, so the caller does not
 wrap it in a reconnect loop.
 
+The cold backup seals a downloaded snapshot and continues with the increments
+of the stream while the snapshot is verified in the background. The
+increments after the baseline are staged in `backup.db.staging` and
+acknowledged up to what is durable there; once the snapshot is verified the
+backup promotes it and replays the staged increments. A verification failure
+discards the snapshot and the staging log and asks for a new baseline.
+
 ### The replica side
 
 The replica side owns a copy of the primary database that the business reads
@@ -335,7 +342,11 @@ offset it wrote, and a peer that is restarted continues a partial snapshot
 when the snapshot of the source is the same. A full copy travels over the
 same lanes and resume record. The progress of the download is in the status
 of the program (`Snapshot` in `status.json`) and in its log: a line when the
-download starts or resumes, a line every ten seconds and a line when it ends.
+download starts or resumes, a line every ten seconds, a line when it ends and
+a line when the stage of the installation changes. The status also reports
+the stage of a pending baseline (`InstallStage`), whether the verification is
+running (`Verifying`), the staged sequence number (`StagedSeq`) and the size
+of the staging log (`StagingBytes`).
 
 The source checks the name of the peer against `protocol.Config.AllowedPeers`.
 A list that is not empty holds the peers that may connect: the name of
@@ -524,6 +535,7 @@ The backup database of the backup side, below `backup.Config.Root`:
   backup.db             # the backup database
   backup.db.new         # the snapshot that is on its way
   backup.db.new.resume  # the resume record of the snapshot that is on its way
+  backup.db.staging     # the staged increments of a pending baseline
   state.json            # the state of the backup
   status.json           # the status of the program
 ```
@@ -548,7 +560,7 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `source.Peer.Stats()` | `PeerSeq` | the highest sequence number every peer acknowledged |
 | `source.Peer.Stats()` | `LagSeq` | the sequence numbers the peers did not acknowledge yet |
 | `source.Peer.Stats()` | `Lag` | the time since the last acknowledgement of the slowest peer that holds the threshold back |
-| `source.Peer.Stats()` | `Peers` | the state of every peer: the sequence number it applied, the time of its last acknowledgement, whether it is on the line, whether it was released and whether the operator disabled it |
+| `source.Peer.Stats()` | `Peers` | the state of every peer: the sequence number it confirmed, the time of its last acknowledgement, whether it is on the line, whether it was released and whether the operator disabled it |
 | `source.Peer.Stats()` | `DisabledPeers` | the names of the peers the operator disabled |
 | `source.Peer.Stats().Peers` (`source.PeerStat`) | `UnackedSegments` | the published segments the peer did not apply |
 | `source.Peer.Stats().Peers` (`source.PeerStat`) | `UnackedBytes` | the bytes of those segments |
@@ -592,6 +604,11 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `backup.Peer.Stats()` | `ApplyErrors` | the transactions that could not be applied |
 | `backup.Peer.Stats()` | `CorruptSegments` | the segments that did not hold what they said |
 | `backup.Peer.Stats()` | `SnapshotRequired` | the number of the times the backup asked for a snapshot |
+| `backup.Peer.Stats()` | `StagedSeq` | the highest sequence number durable in the staging log of a pending baseline |
+| `backup.Peer.Stats()` | `StagingBytes` | the size of the staging log |
+| `backup.Peer.Stats()` | `InstallStage` | the stage of the snapshot installation: `downloading`, `sealed`, `verifying` or `assembling` |
+| `backup.Peer.Stats()` | `Verifying` | the sealed snapshot is verified in the background |
+| `backup.Peer.Stats()` | `VerifyError` | why the last verification or assembly of a baseline failed |
 | `backup.Peer.Stats()` | `Snapshot` | the progress of the snapshot download of the backup |
 | `backup.Peer.Stats()` | `LastError` | the failure of the backup that is not over yet |
 | `backup.Peer.Stats()` | `LastErrorAt` | when the last failure of the backup happened |

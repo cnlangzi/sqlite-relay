@@ -46,6 +46,14 @@ const (
 	envRemote = "SQLITE_RELAY_E2E_REMOTE"
 	// envRoot is the directory the work directories are created in.
 	envRoot = "SQLITE_RELAY_E2E_ROOT"
+	// envVerify enables the verification of the backup snapshots.
+	envVerify = "SQLITE_RELAY_E2E_VERIFY"
+	// envVerifyStarted is the path of the file the verification writes when
+	// it begins.
+	envVerifyStarted = "SQLITE_RELAY_E2E_VERIFY_STARTED"
+	// envVerifyRelease is the path of the file the verification waits for
+	// before it continues.
+	envVerifyRelease = "SQLITE_RELAY_E2E_VERIFY_RELEASE"
 )
 
 // The roles of the processes.
@@ -183,6 +191,9 @@ type relay struct {
 	// run is the process of the program that runs the peers of a
 	// configuration file.
 	run *child
+	// backupEnv holds the environment of the backup process beyond the
+	// settings of the harness.
+	backupEnv []string
 }
 
 // newRelay creates the work directory of a test.
@@ -268,6 +279,30 @@ func (r *relay) startBackup() *child {
 	return c
 }
 
+// slowVerification makes the backup process hold its integrity check until
+// the returned release is called. The returned started reports whether the
+// check began.
+func (r *relay) slowVerification() (started func() bool, release func()) {
+	r.t.Helper()
+	startedPath := filepath.Join(r.dir, "verify.started")
+	releasePath := filepath.Join(r.dir, "verify.release")
+	r.backupEnv = append(r.backupEnv,
+		envVerify+"=1",
+		envVerifyStarted+"="+startedPath,
+		envVerifyRelease+"="+releasePath,
+	)
+	var once sync.Once
+	release = func() {
+		once.Do(func() { _ = os.WriteFile(releasePath, []byte("release\n"), 0o600) })
+	}
+	r.t.Cleanup(release)
+	started = func() bool {
+		_, err := os.Stat(startedPath)
+		return err == nil
+	}
+	return started, release
+}
+
 // spawn starts a process of the relay.
 func (r *relay) spawn(role string) *child {
 	r.t.Helper()
@@ -285,6 +320,7 @@ func (r *relay) spawn(role string) *child {
 		}
 	case roleBackup:
 		cmd.Env = append(cmd.Env, envRemote+"="+r.remote)
+		cmd.Env = append(cmd.Env, r.backupEnv...)
 	}
 
 	in, err := cmd.StdinPipe()
@@ -1147,7 +1183,7 @@ func runBackup() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	peer, err := backup.Open(ctx, backup.Config{
+	cfg := backup.Config{
 		Root: filepath.Join(dir, "backups"),
 		Protocol: protocol.Config{
 			TokenFile:  filepath.Join(dir, tokenName),
@@ -1155,7 +1191,12 @@ func runBackup() {
 			StreamID:   streamID,
 			PeerID:     peerID,
 		},
-	})
+	}
+	if os.Getenv(envVerify) == "1" {
+		cfg.Verify = true
+		cfg.CheckIntegrity = slowIntegrityCheck(os.Getenv(envVerifyStarted), os.Getenv(envVerifyRelease))
+	}
+	peer, err := backup.Open(ctx, cfg)
 	if err != nil {
 		fatal("open the backup: %v", err)
 	}
@@ -1177,6 +1218,48 @@ func runBackup() {
 
 	b := &backupSide{peer: peer, ctx: ctx, cancel: cancel}
 	b.serve()
+}
+
+// slowIntegrityCheck returns an integrity check of a snapshot file that
+// reports its start in started and waits for release before it runs the check.
+func slowIntegrityCheck(started, release string) func(context.Context, string) error {
+	return func(ctx context.Context, path string) error {
+		if started != "" {
+			if err := os.WriteFile(started, []byte("started\n"), 0o600); err != nil {
+				return fmt.Errorf("write the verification marker: %w", err)
+			}
+		}
+		if release != "" {
+			for {
+				if _, err := os.Stat(release); err == nil {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+		}
+		return checkIntegrityFile(path)
+	}
+}
+
+// checkIntegrityFile verifies that a snapshot file is a valid SQLite database.
+func checkIntegrityFile(path string) error {
+	db, err := sql.Open("sqlite3", "file:"+path+"?mode=ro&immutable=1")
+	if err != nil {
+		return fmt.Errorf("open the snapshot database: %w", err)
+	}
+	defer func() { _ = db.Close() }()
+	var result string
+	if err := db.QueryRow("PRAGMA integrity_check").Scan(&result); err != nil {
+		return fmt.Errorf("integrity_check: %w", err)
+	}
+	if result != "ok" {
+		return fmt.Errorf("integrity_check reported %q", result)
+	}
+	return nil
 }
 
 // backupSide is the backup side of the relay inside a process.
@@ -1361,9 +1444,9 @@ func (r *relay) waitCatchUp() {
 			since = time.Time{}
 			return false
 		}
-		if !bck.Connected || bck.Snapshot.Active {
+		if !bck.Connected || bck.Snapshot.Active || bck.InstallStage != "" {
 			// The backup is not on the ordinary session yet: it is still
-			// downloading its baseline.
+			// downloading, verifying or assembling its baseline.
 			since = time.Time{}
 			return false
 		}
@@ -1475,10 +1558,14 @@ func (r *relay) state() string {
 		b.WriteString(err.Error())
 	}
 	b.WriteString("\n  backup: ")
-	if out, err := r.backup.do("stats"); err == nil {
-		b.WriteString(out)
-	} else {
-		b.WriteString(err.Error())
+	if r.backup != nil {
+		if out, err := r.backup.do("stats"); err == nil {
+			b.WriteString(out)
+		} else {
+			b.WriteString(err.Error())
+		}
+	} else if out, err := json.Marshal(r.backupStatus()); err == nil {
+		b.Write(out)
 	}
 	return b.String()
 }

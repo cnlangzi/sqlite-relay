@@ -135,6 +135,17 @@ func (b *Peer) runSnapshot(ctx context.Context, addr string) (bool, error) {
 		dl.finishProgress(false)
 		return handshaked.Load(), err
 	}
+	if b.cfg.Mode != ModeFull {
+		if sealer, ok := b.snapSink.(SnapshotSealer); ok {
+			if err := sealer.SealSnapshot(ctx); err != nil {
+				dl.finishProgress(false)
+				return handshaked.Load(), err
+			}
+			dl.finishProgress(true)
+			b.setLastError(nil)
+			return handshaked.Load(), nil
+		}
+	}
 	if err := b.snapSink.CommitSnapshot(ctx); err != nil {
 		dl.finishProgress(false)
 		return handshaked.Load(), err

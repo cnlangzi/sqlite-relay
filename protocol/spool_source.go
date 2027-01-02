@@ -33,12 +33,8 @@ func (s *SpoolSource) Epoch() uint64 {
 // gone. The lowest sequence number it can still provide is the number of the
 // next transaction. A spool that holds a segment that waits for the barrier
 // still holds the transactions of it: they are not gone.
-func (s *SpoolSource) OldestSeq() uint64 {
-	seq, err := s.spool.OldestSeq()
-	if err != nil {
-		return 0
-	}
-	return seq
+func (s *SpoolSource) OldestSeq() (uint64, error) {
+	return s.spool.OldestSeq()
 }
 
 // SegmentsAfter returns the segments of the spool that hold a transaction

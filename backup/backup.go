@@ -70,6 +70,9 @@ type Config struct {
 	// Verify checks the integrity of the backup database before a
 	// snapshot is installed. It is off by default.
 	Verify bool
+	// CheckIntegrity checks the integrity of a snapshot file at path. It is
+	// nil by default: PRAGMA integrity_check runs when Verify is set.
+	CheckIntegrity func(ctx context.Context, path string) error
 }
 
 // Stats is a snapshot of the state of a backup.
@@ -80,8 +83,25 @@ type Stats struct {
 	// full mode holds a copy of the primary database and not the increments
 	// of the stream.
 	Mode string
-	// AppliedSeq is the sequence number the backup applied and persisted.
+	// AppliedSeq is the sequence number the backup applied and persisted
+	// in its database.
 	AppliedSeq uint64
+	// StagedSeq is the highest sequence number that is durable in the
+	// staging log of a pending baseline. It is zero when no baseline is
+	// pending.
+	StagedSeq uint64
+	// StagingBytes is the size of the staging log of a pending baseline.
+	StagingBytes uint64
+	// InstallStage is the stage of the snapshot installation: downloading,
+	// sealed, verifying or assembling. It is empty when no snapshot is on
+	// its way.
+	InstallStage string
+	// Verifying reports that the sealed snapshot is checked in the
+	// background.
+	Verifying bool
+	// VerifyError reports the reason the last verification or assembly of
+	// a baseline failed. It is empty while no such failure happened.
+	VerifyError string
 	// Epoch is the generation of the stream the backup is part of.
 	Epoch uint64
 	// LastAck is the time of the last acknowledgement the backup sent.
@@ -178,22 +198,30 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 	}
 
 	app := &applier{
-		dir:       dir,
-		dbPath:    dbPath,
-		statePath: statePath,
-		st:        st,
-		applied:   st.AppliedSeq,
-		pending:   st.AppliedSeq,
-		full:      cfg.Protocol.Mode == protocol.ModeFull,
+		dir:           dir,
+		dbPath:        dbPath,
+		statePath:     statePath,
+		st:            st,
+		applied:       st.AppliedSeq,
+		pending:       st.AppliedSeq,
+		needsSnapshot: st.NeedsSnapshot,
+		full:          cfg.Protocol.Mode == protocol.ModeFull,
+		abortCh:       make(chan struct{}),
+		stagingNotify: make(chan struct{}),
 	}
 	app.installer = relay.NewInstaller(dir, dbPath, statePath, st, relay.Options{
-		Prepare: app.prepareSnapshot,
-		Cleanup: app.closeFile,
-		Verify:  cfg.Verify,
+		Prepare:        app.prepareSnapshot,
+		Cleanup:        app.closeFile,
+		Verify:         cfg.Verify,
+		CheckIntegrity: cfg.CheckIntegrity,
 	})
 	// An installation that was interrupted is finished: the backup holds
 	// either the old database or the new one, never half a file.
 	if err := app.installer.Recover(); err != nil {
+		return nil, err
+	}
+	pending, err := app.recoverPending()
+	if err != nil {
 		return nil, err
 	}
 	switch {
@@ -214,11 +242,15 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 	}
 	p := &Peer{cfg: cfg, dir: dir, app: app, paused: st.Paused}
 	app.onInstalled = p.snapshotInstalled
+	app.onSnapshotFailed = p.snapshotFailed
 	runner, err := relay.NewRunner(cfg.Protocol, app, p.requireSnapshot)
 	if err != nil {
 		return nil, err
 	}
 	p.runner = runner
+	if pending != nil {
+		app.startRecoveredPending(ctx, pending)
+	}
 	return p, nil
 }
 
@@ -320,8 +352,11 @@ func (p *Peer) Resume(ctx context.Context) error {
 	p.paused = false
 	p.mu.Unlock()
 	if err != nil {
-		// The baseline of the backup is not valid any more: a new snapshot
-		// brings the backup back.
+		// The baseline of the backup is not valid any more: the session
+		// ends and the protocol retries with a new baseline. The session
+		// is ended after the resume reached the source: its pause is
+		// lifted before the connection closes.
+		p.app.abortSession()
 		p.fail(backupSnapshot, err)
 		return err
 	}
@@ -342,10 +377,17 @@ func (p *Peer) Stats() Stats {
 	if p.paused {
 		state = StatePaused
 	}
+	live := p.app.statusSnapshot()
 	st := Stats{
 		State:            state,
 		Mode:             p.cfg.Protocol.Mode.String(),
-		Epoch:            p.app.Epoch(),
+		AppliedSeq:       live.applied,
+		StagedSeq:        live.staged,
+		StagingBytes:     live.stagingBytes,
+		InstallStage:     live.stage,
+		Verifying:        live.verifying,
+		VerifyError:      live.verifyError,
+		Epoch:            live.epoch,
 		LastAck:          p.runner.LastAck(),
 		Connected:        p.runner.Connected(),
 		Attempts:         p.runner.Attempts(),
@@ -370,12 +412,13 @@ func (p *Peer) Stats() Stats {
 		}
 	}
 
-	st.LastSnapshot, st.LastSnapshotBytes, st.Snapshots = p.app.snapshotStats()
+	st.LastSnapshot = live.snapshotAt
+	st.LastSnapshotBytes = live.snapshotSize
+	st.Snapshots = live.snapshots
+	st.ApplyErrors = live.applyErrors
 	st.Snapshot = p.runner.SnapshotProgress()
-	st.ApplyErrors = p.app.applyErrorCount()
-	applied, err := p.app.AppliedSeq(context.Background())
-	if err == nil {
-		st.AppliedSeq = applied
+	if st.InstallStage == "" && st.Snapshot.Active {
+		st.InstallStage = "downloading"
 	}
 	if !st.LastAck.IsZero() {
 		st.Lag = time.Since(st.LastAck)
@@ -388,12 +431,28 @@ func (p *Peer) Stats() Stats {
 // The stream of the source is not continuous any more, only a new snapshot
 // brings the backup back.
 func (p *Peer) requireSnapshot(err error) {
+	reason := err
+	if aerr := p.app.takeAbortError(); aerr != nil {
+		reason = aerr
+	}
 	p.mu.Lock()
 	p.snapshotRequired++
+	p.snapshotReason = reason.Error()
+	p.mu.Unlock()
+	p.fail(backupSnapshot, reason)
+	p.app.requireSnapshot()
+}
+
+// snapshotFailed records a failure of the verification or of the assembly of
+// a pending baseline.
+func (p *Peer) snapshotFailed(err error) {
+	if err == nil {
+		return
+	}
+	p.mu.Lock()
 	p.snapshotReason = err.Error()
 	p.mu.Unlock()
 	p.fail(backupSnapshot, err)
-	p.app.requireSnapshot()
 }
 
 // snapshotInstalled ends the failure of the baseline: the backup holds a new

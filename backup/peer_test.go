@@ -17,6 +17,14 @@ import (
 // It returns the address of the listener.
 func startSource(t *testing.T, cfg Config, src protocol.SegmentSource, provider protocol.SnapshotProvider) string {
 	t.Helper()
+	addr, _ := startSourcePeer(t, cfg, src, provider)
+	return addr
+}
+
+// startSourcePeer starts a source and returns its listener and its protocol
+// source.
+func startSourcePeer(t *testing.T, cfg Config, src protocol.SegmentSource, provider protocol.SnapshotProvider) (string, *protocol.Source) {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -29,7 +37,7 @@ func startSource(t *testing.T, cfg Config, src protocol.SegmentSource, provider 
 	t.Cleanup(cancel)
 	go s.Serve(ctx, ln)
 	t.Cleanup(func() { ln.Close() })
-	return ln.Addr().String()
+	return ln.Addr().String(), s
 }
 
 // startPeer opens a backup and lets it run.
