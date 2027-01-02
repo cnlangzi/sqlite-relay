@@ -163,7 +163,7 @@ func (p *Peer) isolateTheStuckPeers(ctx context.Context) {
 // takes a new baseline then: the download that is of no use is ended at once.
 func (p *Peer) checkSnapshotSessions() {
 	epoch := p.sp.Epoch()
-	oldest := p.oldestSeq()
+	oldest, haveOldest := p.oldestSeq()
 	sessions := p.proto.SnapshotSessions()
 	stale := map[string]string{}
 	for _, sess := range sessions {
@@ -179,7 +179,7 @@ func (p *Peer) checkSnapshotSessions() {
 			// The stream of the segments moved on: the baseline of the
 			// download belongs to a stream that is gone.
 			stale[sess.PeerID] = "the stream of the segments moved on"
-		case oldest > sess.BaselineSeq+1:
+		case haveOldest && oldest > sess.BaselineSeq+1:
 			// The segments the peer needs are gone: the download ends in a
 			// gap that the peer cannot close.
 			stale[sess.PeerID] = "the segments of the stream are gone"
@@ -202,9 +202,14 @@ func (p *Peer) checkSnapshotSessions() {
 //
 // A spool that holds no segment was collected: the increments it held are
 // gone. The lowest sequence number it can still provide is the one that
-// follows the last transaction it holds.
-func (p *Peer) oldestSeq() uint64 {
-	return p.spoolSrc.OldestSeq()
+// follows the last transaction it holds. A spool that cannot be read reports
+// false: the gap of the snapshot sessions is not judged in the round.
+func (p *Peer) oldestSeq() (uint64, bool) {
+	seq, err := p.spoolSrc.OldestSeq()
+	if err != nil {
+		return 0, false
+	}
+	return seq, true
 }
 
 // guardPrimary protects the primary database when the relay cannot keep up.

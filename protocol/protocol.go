@@ -259,7 +259,7 @@ type SegmentSource interface {
 	// provide. A source that holds no segment provides the sequence number
 	// that follows the last transaction it holds: the increments below it
 	// are gone.
-	OldestSeq() uint64
+	OldestSeq() (uint64, error)
 	// SegmentsAfter returns the published segments that hold a transaction
 	// after seq, ordered by the sequence number of their first
 	// transaction.
@@ -338,6 +338,29 @@ type SnapshotSink interface {
 	// resume record. The peer calls it when the identity or the number of
 	// the lanes of the partial snapshot does not match the download.
 	DiscardSnapshot() error
+}
+
+// SnapshotSealer is implemented by a snapshot sink that finishes the download
+// of a snapshot without verifying and installing it at once.
+//
+// The protocol calls SealSnapshot after the snapshot was downloaded instead of
+// CommitSnapshot: the sink verifies the snapshot and installs it while the
+// session continues with the increments of the stream.
+type SnapshotSealer interface {
+	// SealSnapshot seals the downloaded snapshot and keeps the work of its
+	// verification and installation going on its own.
+	SealSnapshot(ctx context.Context) error
+}
+
+// Aborter is implemented by a sink that ends the current session because it
+// needs a new baseline.
+//
+// The peer watches the channel the sink returns. Closing the channel ends the
+// session with ErrResyncRequired: the peer asks the source for a new snapshot
+// and opens the connection again.
+type Aborter interface {
+	// Abort returns the channel that signals that a new baseline is needed.
+	Abort() <-chan struct{}
 }
 
 // SnapshotResume is the state of a snapshot that is partly on the disk.

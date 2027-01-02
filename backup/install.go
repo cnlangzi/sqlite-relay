@@ -22,10 +22,13 @@ func (a *applier) ResumeSnapshot() (protocol.SnapshotResume, bool) {
 //
 // The bytes of the snapshot are written into a temporary file next to the
 // backup database. The file replaces the backup database when the snapshot
-// is committed.
+// is promoted.
 func (a *applier) BeginSnapshot(ctx context.Context, meta protocol.SnapshotMeta, lanes int) (protocol.SnapshotWriter, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.st.Pending != nil {
+		return nil, errors.New("backup: a baseline is already pending")
+	}
 	return a.installer.BeginSnapshot(ctx, meta, lanes)
 }
 
@@ -36,7 +39,11 @@ func (a *applier) DiscardSnapshot() error {
 	return a.installer.DiscardSnapshot()
 }
 
-// CommitSnapshot finishes the installation of a snapshot.
+// CommitSnapshot finishes the installation of a snapshot synchronously.
+//
+// The full mode and the direct callers install the snapshot at once. The
+// incremental mode seals the snapshot and finishes it in the background, see
+// SealSnapshot.
 //
 // The file of the snapshot is checked against the manifest: the size and the
 // checksum have to match. The file is checked for its integrity when the
@@ -52,20 +59,31 @@ func (a *applier) CommitSnapshot(ctx context.Context) error {
 		a.installer.Abort()
 		return errors.New("backup: the backup is paused, the snapshot is not installed")
 	}
-	if err := a.installer.CommitSnapshot(ctx); err != nil {
-		return err
+	if a.installer != nil {
+		if err := a.installer.CommitSnapshot(ctx); err != nil {
+			return err
+		}
 	}
 	a.applied = a.st.AppliedSeq
 	a.pending = a.st.AppliedSeq
 	a.needsSnapshot = false
-	a.snapshotAt = time.Now()
-	a.snapshotBytes = int64(a.st.SnapshotBytes)
-	a.snapshots++
+	a.st.NeedsSnapshot = false
+	a.st.Pending = nil
+	if err := writeState(a.statePath, a.st); err != nil {
+		return err
+	}
 	a.dirty = false
 	if a.idle != nil {
 		close(a.idle)
 		a.idle = nil
 	}
+	a.statMu.Lock()
+	a.status.snapshotAt = time.Now()
+	a.status.snapshotSize = int64(a.st.SnapshotBytes)
+	a.status.snapshots++
+	a.status.verifyError = ""
+	a.statMu.Unlock()
+	a.syncStatusLocked()
 	// The backup holds a new baseline: the failure of the old one is over.
 	if a.onInstalled != nil {
 		a.onInstalled()

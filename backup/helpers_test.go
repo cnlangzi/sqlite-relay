@@ -186,6 +186,13 @@ func installSnapshot(t *testing.T, app *applier, path, databaseID string, epoch,
 // newTestApplier opens an applier of a backup in a directory.
 func newTestApplier(t *testing.T, dir, databaseID string) *applier {
 	t.Helper()
+	return newTestApplierWithOptions(t, dir, databaseID, relay.Options{})
+}
+
+// newTestApplierWithOptions opens an applier with the given installer
+// options.
+func newTestApplierWithOptions(t *testing.T, dir, databaseID string, opts relay.Options) *applier {
+	t.Helper()
 	st := &state{
 		Common: relay.Common{
 			Version:    stateVersion,
@@ -199,15 +206,20 @@ func newTestApplier(t *testing.T, dir, databaseID string) *applier {
 		t.Fatalf("writeState: %v", err)
 	}
 	app := &applier{
-		dir:       dir,
-		dbPath:    filepath.Join(dir, dbName),
-		statePath: filepath.Join(dir, stateName),
-		st:        st,
+		dir:           dir,
+		dbPath:        filepath.Join(dir, dbName),
+		statePath:     filepath.Join(dir, stateName),
+		st:            st,
+		abortCh:       make(chan struct{}),
+		stagingNotify: make(chan struct{}),
 	}
-	app.installer = relay.NewInstaller(dir, app.dbPath, app.statePath, st, relay.Options{
-		Prepare: app.prepareSnapshot,
-		Cleanup: app.closeFile,
-	})
+	if opts.Prepare == nil {
+		opts.Prepare = app.prepareSnapshot
+	}
+	if opts.Cleanup == nil {
+		opts.Cleanup = app.closeFile
+	}
+	app.installer = relay.NewInstaller(dir, app.dbPath, app.statePath, st, opts)
 	return app
 }
 
@@ -242,13 +254,13 @@ func (f *fakeSource) Epoch() uint64 {
 }
 
 // OldestSeq returns the lowest sequence number the source holds.
-func (f *fakeSource) OldestSeq() uint64 {
+func (f *fakeSource) OldestSeq() (uint64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.segments) == 0 {
-		return 0
+		return 0, nil
 	}
-	return f.segments[0].SeqStart
+	return f.segments[0].SeqStart, nil
 }
 
 // SegmentsAfter returns the segments that hold a transaction after seq.
@@ -423,6 +435,12 @@ func copyFile(t *testing.T, src, dst string) {
 	if err := os.WriteFile(dst, b, 0o644); err != nil {
 		t.Fatalf("write %s: %v", dst, err)
 	}
+}
+
+// stagingGone reports whether the staging log of a backup is gone.
+func stagingGone(dbPath string) bool {
+	_, err := os.Stat(dbPath + ".staging")
+	return os.IsNotExist(err)
 }
 
 // waitFor waits until the condition holds or the timeout is over.

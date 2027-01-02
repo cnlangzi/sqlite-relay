@@ -215,13 +215,13 @@ func (f *fakeSource) Epoch() uint64 {
 }
 
 // OldestSeq returns the lowest sequence number the source holds.
-func (f *fakeSource) OldestSeq() uint64 {
+func (f *fakeSource) OldestSeq() (uint64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.segments) == 0 {
-		return 0
+		return 0, nil
 	}
-	return f.segments[0].SeqStart
+	return f.segments[0].SeqStart, nil
 }
 
 // SegmentsAfter returns the segments that hold a transaction after seq.

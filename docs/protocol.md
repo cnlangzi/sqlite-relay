@@ -134,7 +134,9 @@ The source checks the following, in this order:
    `RESYNC_REQUIRED` and not with an error, see below.
 7. The stream. A peer that needs a sequence number that is older than the
    oldest segment the source can still provide is answered with a
-   `RESYNC_REQUIRED`.
+   `RESYNC_REQUIRED`. A source that cannot read the oldest sequence number
+   ends the connection with an error that carries the code `protocol`: the
+   peer has not met a gap and it connects again.
 
 A check that fails ends the connection. The source does not push a segment to
 a peer that did not prove itself.
@@ -193,7 +195,7 @@ sequence number it holds.
 A sink that makes the applied transactions durable at the boundary of a
 segment implements the `Flusher` interface. The protocol calls it before it
 acknowledges the segment: the acknowledgement means that the transactions up
-to the sequence number it names are applied and that the sequence number is
+to the sequence number it names are durable and that the sequence number is
 persisted.
 
 The boundary of a segment and the boundary of the applied sequence do not
@@ -203,10 +205,12 @@ is applied. A segment that was applied already is not applied again, it is
 acknowledged again.
 
 The acknowledgement of the peer means that the transactions up to the
-sequence number it names are applied and that the sequence number is
-persisted. The source remembers it per peer: `PeerSeqs` holds the sequence
-number of every peer and `AppliedSeq` holds the lowest of them. The stream is
-caught up when the slowest peer caught up.
+sequence number it names are durable on the peer and that the sequence number
+is persisted: they are applied to the database of the peer or held in the
+local staging log of a baseline that is still being verified. The source
+remembers it per peer: `PeerSeqs` holds the sequence number of every peer and
+`AppliedSeq` holds the lowest of them. The stream is caught up when the
+slowest peer caught up.
 
 ## The snapshot
 
@@ -259,23 +263,43 @@ the collection, the isolation and the protection of the primary database
 aggregate the lanes of a peer as one peer.
 
 The peer writes the bytes of every lane at their offsets and keeps the
-bytes every lane holds. It installs the snapshot when every range is
-complete: the sink checks the size, the ranges, the page size and the SHA-256
-of the whole file against the manifest and then replaces the database. A
-sink that continues a partial snapshot after a restart returns the identity
-and the bytes the lanes hold from `ResumeSnapshot`; a partial snapshot whose
-identity or lane count does not match does not continue. The source resumes a
-lane at the offset of the hello: the bytes the peer holds are not sent again.
+bytes every lane holds. When every range is complete the sink seals the
+snapshot: it checks that every lane holds its whole range, that the size
+matches the manifest and is a multiple of the page size, it syncs the file
+and it records the complete snapshot in the resume record. Sealing does not
+read the whole file. A sink that continues a partial snapshot after a restart
+returns the identity and the bytes the lanes hold from `ResumeSnapshot`; a
+partial snapshot whose identity or lane count does not match does not
+continue. The source resumes a lane at the offset of the hello: the bytes the
+peer holds are not sent again.
 
-The peer installs the snapshot and acknowledges the baseline sequence of
-the manifest. The source continues with the segments that hold the
-transactions after the baseline.
+A sink that implements `SnapshotSealer` verifies and installs the snapshot on
+its own. The protocol calls `SealSnapshot` after the download instead of
+`CommitSnapshot` and ends the snapshot session: the sealed file is complete on
+the disk of the peer, `NeedsSnapshot` reports false and the verification does
+not depend on the reader the source keeps for the transfer window. The peer
+then opens the ordinary session of the stream with the epoch of the manifest
+and the baseline sequence as its position. The sink writes the transactions
+after the baseline into a local staging log while the sealed file is verified
+in the background and acknowledges the highest sequence number that is
+durable in it. When the verification passes, the sink promotes the sealed file
+to the database and replays the staged transactions into it before it applies
+the increments directly. A sink that does not implement `SnapshotSealer`, like
+the replica, commits the snapshot in the snapshot session and opens the
+ordinary session when the installation is done.
+
+The peer acknowledges the baseline sequence of the manifest. The source
+continues with the segments that hold the transactions after the baseline.
 
 The manifest is the link between the snapshot and the stream: the increments
 of the stream that follow the baseline bring the database up to date without a
 gap and without a repeat. The peer checks the size and the checksum of the
 file against the manifest, the source checks the database and the epoch of
 the manifest against its own.
+
+A sink that abandons a pending baseline implements `Aborter`: closing the
+channel it returns ends the current session with a `RESYNC_REQUIRED` and the
+peer asks for a new snapshot on its next connection.
 
 A source that cannot produce a snapshot answers with an error. The peer
 does not install anything and the session ends.
@@ -462,7 +486,7 @@ transactions to a `SegmentSink`:
 ```go
 type SegmentSource interface {
 	Epoch() uint64
-	OldestSeq() uint64
+	OldestSeq() (uint64, error)
 	SegmentsAfter(ctx context.Context, seq uint64, limit int64) ([]Segment, error)
 }
 
@@ -472,6 +496,11 @@ type SegmentSink interface {
 	Epoch() uint64
 }
 ```
+
+A source that cannot read the lowest sequence number returns an error from
+`OldestSeq`; the handshake ends the connection with the code `protocol` and the
+source does not judge the gap of a snapshot session in that round.
+`SpoolSource` returns the error of the spool.
 
 A sink that makes the applied transactions durable at the boundary of a
 segment implements the `Flusher` interface, a sink that takes a snapshot to
@@ -516,6 +545,19 @@ type SnapshotProgress struct {
 	ETA       time.Duration
 	StartedAt time.Time
 	Resumed   uint64
+}
+```
+
+A sink that verifies and installs the baseline while the increments of the
+stream continue implements `SnapshotSealer` and `Aborter`:
+
+```go
+type SnapshotSealer interface {
+	SealSnapshot(ctx context.Context) error
+}
+
+type Aborter interface {
+	Abort() <-chan struct{}
 }
 ```
 

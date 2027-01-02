@@ -390,6 +390,17 @@ func (b *Peer) Resume(ctx context.Context, appliedSeq uint64) error {
 //
 // It reports whether the handshake succeeded.
 func (b *Peer) runSession(ctx context.Context, addr string) (bool, error) {
+	var abortCh <-chan struct{}
+	if ab, ok := b.sink.(Aborter); ok {
+		abortCh = ab.Abort()
+	}
+	if abortCh != nil {
+		select {
+		case <-abortCh:
+			return false, fmt.Errorf("%w: the sink needs a new baseline", ErrResyncRequired)
+		default:
+		}
+	}
 	b.noteAttempt()
 	c, err := net.Dial("tcp", addr)
 	if err != nil {
@@ -431,6 +442,18 @@ func (b *Peer) runSession(ctx context.Context, addr string) (bool, error) {
 		defer wg.Done()
 		sess.finish(sess.heartbeatLoop(sctx))
 	}()
+	if abortCh != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case <-abortCh:
+				sess.finish(fmt.Errorf("%w: the sink needs a new baseline", ErrResyncRequired))
+			case <-sctx.Done():
+			case <-sess.done:
+			}
+		}()
+	}
 
 	// The source is paused again when the connection was opened while the
 	// peer was paused.

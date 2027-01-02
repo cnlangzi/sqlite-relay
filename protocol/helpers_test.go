@@ -26,11 +26,12 @@ const pageSize = 512
 
 // fakeSource holds the segments a test pushes.
 type fakeSource struct {
-	mu       sync.Mutex
-	epoch    uint64
-	segments []Segment
-	served   int64
-	calls    int
+	mu        sync.Mutex
+	epoch     uint64
+	segments  []Segment
+	served    int64
+	calls     int
+	oldestErr error
 }
 
 // Epoch returns the generation of the stream.
@@ -41,13 +42,16 @@ func (f *fakeSource) Epoch() uint64 {
 }
 
 // OldestSeq returns the lowest sequence number the source holds.
-func (f *fakeSource) OldestSeq() uint64 {
+func (f *fakeSource) OldestSeq() (uint64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if len(f.segments) == 0 {
-		return 0
+	if f.oldestErr != nil {
+		return 0, f.oldestErr
 	}
-	return f.segments[0].SeqStart
+	if len(f.segments) == 0 {
+		return 0, nil
+	}
+	return f.segments[0].SeqStart, nil
 }
 
 // SegmentsAfter returns the segments that hold a transaction after seq.

@@ -54,8 +54,12 @@ func TestSpoolSourceServesTheSegmentsOfTheSpool(t *testing.T) {
 	if src.Epoch() != sp.Epoch() {
 		t.Errorf("the epoch is %d, want %d", src.Epoch(), sp.Epoch())
 	}
-	if src.OldestSeq() != refs[0].SeqStart {
-		t.Errorf("the lowest sequence number is %d, want %d", src.OldestSeq(), refs[0].SeqStart)
+	oldest, err := src.OldestSeq()
+	if err != nil {
+		t.Fatalf("OldestSeq: %v", err)
+	}
+	if oldest != refs[0].SeqStart {
+		t.Errorf("the lowest sequence number is %d, want %d", oldest, refs[0].SeqStart)
 	}
 
 	segs, err := src.SegmentsAfter(ctx, 0, 1<<20)
@@ -105,7 +109,10 @@ func TestSpoolSourceDoesNotSkipTheSegmentsThatArePublished(t *testing.T) {
 		t.Fatalf("spool.Collect: %v", err)
 	}
 	src := NewSpoolSource(sp)
-	want := src.OldestSeq()
+	want, err := src.OldestSeq()
+	if err != nil {
+		t.Fatalf("OldestSeq: %v", err)
+	}
 	if want != 4 {
 		t.Fatalf("the lowest sequence number is %d, want 4", want)
 	}
@@ -132,14 +139,22 @@ func TestSpoolSourceDoesNotSkipTheSegmentsThatArePublished(t *testing.T) {
 		published <- nil
 	}()
 	for range 2000 {
-		if got := src.OldestSeq(); got > want {
+		got, err := src.OldestSeq()
+		if err != nil {
+			t.Fatalf("OldestSeq: %v", err)
+		}
+		if got > want {
 			t.Fatalf("the lowest sequence number is %d, want at most %d", got, want)
 		}
 	}
 	if err := <-published; err != nil {
 		t.Fatalf("the publisher failed: %v", err)
 	}
-	if got := src.OldestSeq(); got > want {
+	got, err := src.OldestSeq()
+	if err != nil {
+		t.Fatalf("OldestSeq: %v", err)
+	}
+	if got > want {
 		t.Errorf("the lowest sequence number is %d, want at most %d", got, want)
 	}
 }

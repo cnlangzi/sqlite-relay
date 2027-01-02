@@ -110,7 +110,18 @@ func openBackup(ctx context.Context, cfg backup.Config, name string) (*backup.Pe
 	if err != nil {
 		return nil, err
 	}
-	go cli.Report(ctx, cli.StatusPath(cfg.Root, cfg.Protocol.DatabaseID), name, peer.Stats, func(st backup.Stats) string { return st.LastError })
+	lastStage := ""
+	stats := func() backup.Stats {
+		st := peer.Stats()
+		if st.InstallStage != lastStage {
+			lastStage = st.InstallStage
+			if st.InstallStage != "" {
+				cli.Logf("%s: snapshot install: %s", name, st.InstallStage)
+			}
+		}
+		return st
+	}
+	go cli.Report(ctx, cli.StatusPath(cfg.Root, cfg.Protocol.DatabaseID), name, stats, func(st backup.Stats) string { return st.LastError })
 	return peer, nil
 }
 

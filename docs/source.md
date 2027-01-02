@@ -192,7 +192,10 @@ the threshold at the highest baseline of the lanes, the isolation counts the
 bytes of all lanes together as the progress of the peer and the protection
 ends every lane of the peer when the stream moved on or the segments it needs
 are gone. A transfer without a lane on the line is kept for ten minutes and
-its reader is closed when the window is over.
+its reader is closed when the window is over. A spool that cannot read its
+oldest sequence number skips the gap check of the snapshot sessions in the
+round, and the handshake of a peer answers with an error instead of a
+resync.
 
 ### The two lanes of the producer
 
@@ -302,8 +305,11 @@ WAL does not grow while the peers are away. The frames of the log are only
 reused after the acknowledgement: a committed transaction is in the spool or
 it is already in the primary database, never in neither of them.
 
-The **peer acknowledgement** says that a peer applied the increments and
-persisted the sequence number. Every peer has an acknowledgement of its own.
+The **peer acknowledgement** says that the increments up to its sequence
+number are durable on the peer and that the sequence number is persisted:
+the peer applied them to its database or holds them in the staging log of a
+baseline that is still being verified. The source reads the same field in
+both cases. Every peer has an acknowledgement of its own.
 The runtime polls the protocol for them, writes them into the spool and
 collects the segments they all cover. The acknowledgements are written before
 the segments are removed: a segment that is removed may not be sent again.
@@ -556,7 +562,7 @@ losses within one generation of the log.
 | `LagSeq` | the number of the sequence numbers above the threshold of the collection |
 | `Lag` | the time since the last acknowledgement of the peer that is the most behind among the peers that hold the threshold back |
 | `LastAck` | the time of the last acknowledgement of the peer that is the most behind among the peers that hold the threshold back |
-| `Peers` | the state of every peer: the mode it joined in, the sequence number it applied, the time of its last acknowledgement, whether it is on the line, whether it was released and the volume of the segments it did not apply |
+| `Peers` | the state of every peer: the mode it joined in, the sequence number it confirmed, the time of its last acknowledgement, whether it is on the line, whether it was released and the volume of the segments it did not apply |
 | `Connected` | at least one peer is on the line |
 | `Sessions` | the number of the sessions the source accepted since it started; every lane of a snapshot download is a session |
 | `Resyncs` | the number of the resyncs the source asked the peers for since it started |

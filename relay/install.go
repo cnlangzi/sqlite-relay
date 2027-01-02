@@ -49,6 +49,10 @@ type Options struct {
 	// Verify checks the integrity of the snapshot before it is installed.
 	// It is off by default.
 	Verify bool
+	// CheckIntegrity checks the integrity of the snapshot file at path. It is
+	// nil by default: the installer runs PRAGMA integrity_check. Verify gates
+	// whether the check runs.
+	CheckIntegrity func(ctx context.Context, path string) error
 }
 
 // Installer installs the baseline of a database.
@@ -76,6 +80,16 @@ type Installer struct {
 	mu sync.Mutex
 	// snap is the snapshot that is on its way to the relay.
 	snap *snapshotInstall
+	// sealed is the complete snapshot that waits for verification and
+	// promotion.
+	sealed *sealedSnapshot
+}
+
+// sealedSnapshot is a complete snapshot file that was sealed by the installer.
+type sealedSnapshot struct {
+	meta       protocol.SnapshotMeta
+	path       string
+	resumePath string
 }
 
 // NewInstaller returns the installer of the baseline of a database.
@@ -129,6 +143,10 @@ type snapshotInstall struct {
 func (i *Installer) ResumeSnapshot() (protocol.SnapshotResume, bool) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if i.sealed != nil {
+		// A sealed snapshot is complete: it is not a partial download.
+		return protocol.SnapshotResume{}, false
+	}
 	if i.snap != nil {
 		return protocol.SnapshotResume{
 			Meta:     i.snap.meta,
@@ -154,6 +172,9 @@ func (i *Installer) BeginSnapshot(ctx context.Context, meta protocol.SnapshotMet
 	defer i.mu.Unlock()
 	if i.snap != nil {
 		return nil, errors.New("relay: a snapshot is already on its way")
+	}
+	if i.sealed != nil {
+		return nil, errors.New("relay: an installation is already in progress")
 	}
 	path := i.dbPath + ".new"
 	resumePath := path + ".resume"
@@ -410,7 +431,7 @@ func (i *Installer) CommitSnapshot(ctx context.Context) error {
 		return fmt.Errorf("relay: sync %s: %w", s.path, err)
 	}
 	if i.opts.Verify {
-		if err := checkIntegrity(s.path); err != nil {
+		if err := i.checkIntegrity(ctx, s.path); err != nil {
 			remove()
 			return err
 		}
@@ -454,6 +475,279 @@ func (i *Installer) CommitSnapshot(ctx context.Context) error {
 	return WriteState(i.statePath, i.state)
 }
 
+// Seal finishes the download of a snapshot without checking its content.
+//
+// Every lane has to hold its whole range, the size has to match the manifest
+// and the page size has to divide the file. The file is synced and the resume
+// record names the complete snapshot. The checksum and the integrity check
+// run later, on the sealed file.
+func (i *Installer) Seal(ctx context.Context) error {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	s := i.snap
+	if s == nil {
+		return errors.New("relay: no snapshot was received")
+	}
+	i.snap = nil
+	remove := func() {
+		_ = s.file.Close()
+		_ = os.Remove(s.path)
+		_ = os.Remove(s.resumePath)
+	}
+	if err := ctx.Err(); err != nil {
+		remove()
+		return err
+	}
+	for lane, r := range s.ranges {
+		if s.received[lane] != r.end-r.start {
+			remove()
+			return fmt.Errorf("relay: the lane %d of the snapshot holds %d bytes, its range is %d bytes", lane, s.received[lane], r.end-r.start)
+		}
+	}
+	if s.meta.PageSize == 0 {
+		remove()
+		return fmt.Errorf("relay: the manifest of the snapshot names no page size")
+	}
+	info, err := s.file.Stat()
+	if err != nil {
+		remove()
+		return fmt.Errorf("relay: stat %s: %w", s.path, err)
+	}
+	if uint64(info.Size()) != s.meta.Bytes {
+		remove()
+		return fmt.Errorf("relay: the snapshot holds %d bytes, the manifest says %d", info.Size(), s.meta.Bytes)
+	}
+	if info.Size()%int64(s.meta.PageSize) != 0 {
+		remove()
+		return fmt.Errorf("relay: the snapshot is %d bytes long, the page size is %d", info.Size(), s.meta.PageSize)
+	}
+	if err := s.file.Sync(); err != nil {
+		remove()
+		return fmt.Errorf("relay: sync %s: %w", s.path, err)
+	}
+	if err := writeJSONFile(s.resumePath, s.record()); err != nil {
+		remove()
+		return err
+	}
+	if err := s.file.Close(); err != nil {
+		remove()
+		return fmt.Errorf("relay: close %s: %w", s.path, err)
+	}
+	i.sealed = &sealedSnapshot{meta: s.meta, path: s.path, resumePath: s.resumePath}
+	return nil
+}
+
+// LoadSealed adopts the complete temporary snapshot on the disk as the sealed
+// snapshot. It reports false when the snapshot on the disk is partial or its
+// manifest is not a valid snapshot.
+func (i *Installer) LoadSealed() (protocol.SnapshotMeta, bool) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.sealed != nil {
+		return i.sealed.meta, true
+	}
+	if i.snap != nil {
+		return protocol.SnapshotMeta{}, false
+	}
+	resume, _, ok := i.diskResumeLocked()
+	if !ok || !completeResume(resume) {
+		return protocol.SnapshotMeta{}, false
+	}
+	meta := resume.Meta
+	if meta.PageSize == 0 || meta.Bytes%uint64(meta.PageSize) != 0 {
+		return protocol.SnapshotMeta{}, false
+	}
+	path := i.dbPath + ".new"
+	i.sealed = &sealedSnapshot{meta: meta, path: path, resumePath: path + ".resume"}
+	return meta, true
+}
+
+// SealedSnapshot returns the manifest of the sealed snapshot.
+func (i *Installer) SealedSnapshot() (protocol.SnapshotMeta, bool) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.sealed == nil {
+		return protocol.SnapshotMeta{}, false
+	}
+	return i.sealed.meta, true
+}
+
+// HasSnapshot reports whether a snapshot is on its way or sealed.
+func (i *Installer) HasSnapshot() bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.snap != nil || i.sealed != nil
+}
+
+// completeResume reports whether every lane of the resume state holds its
+// whole range.
+func completeResume(resume protocol.SnapshotResume) bool {
+	if resume.Lanes < 1 || resume.Lanes > protocol.MaxSnapshotLanes || len(resume.Received) != resume.Lanes {
+		return false
+	}
+	for lane, got := range resume.Received {
+		start, end := protocol.LaneRange(resume.Meta.Bytes, uint8(lane), uint8(resume.Lanes))
+		if got != end-start {
+			return false
+		}
+	}
+	return true
+}
+
+// sealedPath returns the path of the sealed snapshot.
+func (i *Installer) sealedPath() (string, protocol.SnapshotMeta, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.sealed == nil {
+		return "", protocol.SnapshotMeta{}, errors.New("relay: no snapshot was sealed")
+	}
+	return i.sealed.path, i.sealed.meta, nil
+}
+
+// VerifyChecksum checks the SHA-256 of the sealed snapshot against want.
+func (i *Installer) VerifyChecksum(ctx context.Context, want string) error {
+	path, _, err := i.sealedPath()
+	if err != nil {
+		return err
+	}
+	sum, err := fileChecksumContext(ctx, path)
+	if err != nil {
+		return err
+	}
+	if hex.EncodeToString(sum) != want {
+		return errors.New("relay: the checksum of the snapshot does not match")
+	}
+	return nil
+}
+
+// ChecksumSealed returns the SHA-256 of the sealed snapshot.
+func (i *Installer) ChecksumSealed(ctx context.Context) (string, error) {
+	path, _, err := i.sealedPath()
+	if err != nil {
+		return "", err
+	}
+	sum, err := fileChecksumContext(ctx, path)
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(sum), nil
+}
+
+// PrepareSealed brings the sealed snapshot into the shape of the database.
+func (i *Installer) PrepareSealed(ctx context.Context) error {
+	path, meta, err := i.sealedPath()
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0o644)
+	if err != nil {
+		return fmt.Errorf("relay: open %s: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	if i.opts.Prepare != nil {
+		if err := i.opts.Prepare(f, meta); err != nil {
+			return err
+		}
+	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("relay: sync %s: %w", path, err)
+	}
+	return nil
+}
+
+// checkIntegrity checks the integrity of a snapshot file with the configured
+// hook or with PRAGMA integrity_check.
+func (i *Installer) checkIntegrity(ctx context.Context, path string) error {
+	if i.opts.CheckIntegrity != nil {
+		return i.opts.CheckIntegrity(ctx, path)
+	}
+	return checkIntegrity(path)
+}
+
+// VerifySealed checks the integrity of the sealed snapshot when the installer
+// asks for the check.
+//
+// The check runs without the lock of the installer: a reader of the state of
+// the relay does not wait for it. The call returns when the context is done
+// even when the check itself does not watch the context.
+func (i *Installer) VerifySealed(ctx context.Context) error {
+	path, _, err := i.sealedPath()
+	if err != nil {
+		return err
+	}
+	if !i.opts.Verify {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- i.checkIntegrity(ctx, path)
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// PromoteSealed installs the sealed snapshot as the database.
+//
+// The state of the relay is written before the file replaces the database and
+// after it, so that a relay that was killed during the installation knows
+// what it holds.
+func (i *Installer) PromoteSealed(ctx context.Context, checksum string) error {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	s := i.sealed
+	if s == nil {
+		return errors.New("relay: no snapshot was sealed")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	common := i.state.Shared()
+	prev := *common
+
+	common.Phase = PhaseInstalling
+	common.StreamID = s.meta.StreamID
+	common.Epoch = s.meta.Epoch
+	common.AppliedSeq = s.meta.BaselineSeq
+	common.PageSize = s.meta.PageSize
+	common.SnapshotBytes = s.meta.Bytes
+	common.SnapshotSHA256 = checksum
+	if err := WriteState(i.statePath, i.state); err != nil {
+		*common = prev
+		return err
+	}
+	restore := func() {
+		*common = prev
+		_ = WriteState(i.statePath, i.state)
+	}
+	if i.opts.Cleanup != nil {
+		if err := i.opts.Cleanup(); err != nil {
+			restore()
+			return err
+		}
+	}
+	if err := os.Rename(s.path, i.dbPath); err != nil {
+		restore()
+		return fmt.Errorf("relay: install the snapshot: %w", err)
+	}
+	i.sealed = nil
+	_ = os.Remove(s.resumePath)
+	if err := SyncDir(i.dir); err != nil {
+		return err
+	}
+	common.Phase = PhaseReady
+	return WriteState(i.statePath, i.state)
+}
+
 // Abort throws the snapshot that is on its way away.
 //
 // The temporary file and the resume record of the snapshot are removed. The
@@ -461,14 +755,17 @@ func (i *Installer) CommitSnapshot(ctx context.Context) error {
 func (i *Installer) Abort() {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	s := i.snap
-	if s == nil {
-		return
+	if s := i.snap; s != nil {
+		i.snap = nil
+		_ = s.file.Close()
+		_ = os.Remove(s.path)
+		_ = os.Remove(s.resumePath)
 	}
-	i.snap = nil
-	_ = s.file.Close()
-	_ = os.Remove(s.path)
-	_ = os.Remove(s.resumePath)
+	if s := i.sealed; s != nil {
+		i.sealed = nil
+		_ = os.Remove(s.path)
+		_ = os.Remove(s.resumePath)
+	}
 }
 
 // DiscardSnapshot removes the partial snapshot and its resume record.
@@ -483,6 +780,7 @@ func (i *Installer) DiscardSnapshot() error {
 		i.snap = nil
 		_ = s.file.Close()
 	}
+	i.sealed = nil
 	path := i.dbPath + ".new"
 	for _, p := range []string{path, path + ".resume"} {
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
@@ -646,16 +944,7 @@ func (w *snapshotWriter) Received() []uint64 {
 
 // fileChecksum returns the SHA-256 of a file.
 func fileChecksum(path string) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("relay: open %s: %w", path, err)
-	}
-	defer func() { _ = f.Close() }()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return nil, fmt.Errorf("relay: read %s: %w", path, err)
-	}
-	return h.Sum(nil), nil
+	return fileChecksumContext(context.Background(), path)
 }
 
 // writeJSONFile writes a JSON file atomically.
@@ -694,6 +983,36 @@ func writeJSONFile(path string, v any) error {
 		return fmt.Errorf("relay: replace %s: %w", path, err)
 	}
 	return SyncDir(dir)
+}
+
+// fileChecksumContext returns the SHA-256 of a file and stops when the
+// context is done.
+func fileChecksumContext(ctx context.Context, path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("relay: open %s: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	buf := make([]byte, 1<<20)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		n, err := f.Read(buf)
+		if n > 0 {
+			if _, werr := h.Write(buf[:n]); werr != nil {
+				return nil, fmt.Errorf("relay: read %s: %w", path, werr)
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("relay: read %s: %w", path, err)
+		}
+	}
+	return h.Sum(nil), nil
 }
 
 // checkIntegrity verifies that a file is a valid database.
