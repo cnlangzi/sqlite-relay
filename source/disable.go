@@ -160,6 +160,8 @@ func (p *Peer) DisablePeer(ctx context.Context, peerID string) error {
 	if err := writeDisabledPeers(p.disabledPeersPath(), ids); err != nil {
 		return err
 	}
+	// The file is valid again: a failure of an earlier read is over.
+	p.heal(sourceDisabled)
 
 	p.mu.Lock()
 	p.disabled[peerID] = struct{}{}
@@ -219,6 +221,8 @@ func (p *Peer) EnablePeer(ctx context.Context, peerID string) error {
 	if err := writeDisabledPeers(p.disabledPeersPath(), ids); err != nil {
 		return err
 	}
+	// The file is valid again: a failure of an earlier read is over.
+	p.heal(sourceDisabled)
 
 	p.mu.Lock()
 	delete(p.disabled, peerID)
@@ -245,11 +249,11 @@ func (p *Peer) disabledLocked(peerID string) bool {
 	return ok
 }
 
-// hasDisabled reports whether the operator disabled any peer.
-func (p *Peer) hasDisabled() bool {
+// disabledList returns the names of the disabled peers in order.
+func (p *Peer) disabledList() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return len(p.disabled) > 0
+	return p.disabledListLocked()
 }
 
 // disabledListLocked returns the names of the disabled peers in order.
@@ -262,4 +266,24 @@ func (p *Peer) disabledListLocked() []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+// closeDisabledPeers ends the sessions and drops the snapshot transfer of the
+// peers the operator disabled.
+//
+// The admission refuses a disabled peer: the watchdog closes the session
+// whose handshake was already past the admission when the peer was disabled.
+func (p *Peer) closeDisabledPeers() {
+	disabled := p.disabledList()
+	if len(disabled) == 0 {
+		return
+	}
+	for _, id := range p.proto.ConnectedPeers() {
+		if slices.Contains(disabled, id) {
+			p.proto.ClosePeer(id, "the peer is disabled by the operator")
+		}
+	}
+	for _, id := range disabled {
+		p.proto.DropTransfer(id)
+	}
 }

@@ -1,6 +1,7 @@
 package source
 
 import (
+	"math"
 	"time"
 
 	"github.com/cnlangzi/sqlite-relay/protocol"
@@ -75,7 +76,11 @@ func incrementETA(remaining int64, rate float64) time.Duration {
 	if rate <= 0 || remaining <= 0 {
 		return 0
 	}
-	return time.Duration(float64(remaining) / rate * float64(time.Second))
+	ns := float64(remaining) / rate * float64(time.Second)
+	if ns >= float64(math.MaxInt64) {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(ns)
 }
 
 // appliedBytes returns the bytes of the published segments the peer with the
@@ -90,16 +95,68 @@ func appliedBytes(segs []spool.SegmentRef, seq uint64) int64 {
 	return bytes
 }
 
+// appliedBytesLocked returns the bytes of the segments the peer with the
+// given sequence number applied.
+//
+// The segments the collection removed are counted as well: the segments the
+// peer applied before the collection are no longer in the spool. A peer that
+// is behind the removed segments counts the segments that are still in the
+// spool only.
+//
+// The caller holds the lock of the runtime.
+func (p *Peer) appliedBytesLocked(segs []spool.SegmentRef, seq uint64) int64 {
+	if seq == 0 {
+		return 0
+	}
+	if seq >= p.collectedSeqEnd {
+		return p.collectedBytes + appliedBytes(segs, seq)
+	}
+	return appliedBytes(segs, seq)
+}
+
+// noteCollected remembers the segments the collection removed: the rate of
+// the peers counts the bytes they applied after the segments are gone.
+func (p *Peer) noteCollected(epoch uint64, before []spool.SegmentRef, res spool.GCResult) {
+	if res.Segments <= 0 || len(before) < res.Segments {
+		return
+	}
+	last := before[res.Segments-1].SeqEnd
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if epoch < p.collectedEpoch {
+		// The collection belongs to a stream that is gone.
+		return
+	}
+	if p.collectedEpoch != epoch {
+		p.collectedEpoch = epoch
+		p.collectedBytes = 0
+		p.collectedSeqEnd = 0
+	}
+	p.collectedBytes += res.Bytes
+	if last > p.collectedSeqEnd {
+		p.collectedSeqEnd = last
+	}
+}
+
 // sampleIncrementsLocked records the applied bytes of the peers.
 //
 // The caller holds the lock of the runtime.
 func (p *Peer) sampleIncrementsLocked(acks []protocol.PeerAck, epoch uint64, segs []spool.SegmentRef, now time.Time) {
+	if epoch < p.collectedEpoch {
+		// The sample belongs to a stream that is gone.
+		return
+	}
+	if p.collectedEpoch != epoch {
+		p.collectedEpoch = epoch
+		p.collectedBytes = 0
+		p.collectedSeqEnd = 0
+	}
 	for _, a := range acks {
 		if a.Mode == protocol.ModeFull || p.disabledLocked(a.ID) {
 			delete(p.increments, a.ID)
 			continue
 		}
-		total := appliedBytes(segs, effectiveSeq(a.Epoch, a.Seq, epoch))
+		total := p.appliedBytesLocked(segs, effectiveSeq(a.Epoch, a.Seq, epoch))
 		w, ok := p.increments[a.ID]
 		if !ok {
 			w = &incrementWindow{}

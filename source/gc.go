@@ -52,6 +52,20 @@ func (p *Peer) gcLoop(ctx context.Context) {
 	}
 }
 
+// collectSegments runs the collection of the spool and remembers the bytes
+// and the last sequence number of the segments it removed: the rate window
+// of the peers counts the bytes they applied after the segments are gone.
+//
+// The caller holds the lock of the collection.
+func (p *Peer) collectSegments(ctx context.Context, epoch, threshold uint64) (spool.GCResult, error) {
+	before, berr := p.sp.Segments()
+	res, err := p.sp.GC(ctx, epoch, threshold)
+	if err == nil && berr == nil {
+		p.noteCollected(epoch, before, res)
+	}
+	return res, err
+}
+
 // collect writes the acknowledgements of the peers into the spool and
 // collects the segments they all acknowledged.
 //
@@ -86,7 +100,7 @@ func (p *Peer) collect(ctx context.Context) error {
 		p.mu.Lock()
 		p.threshold = threshold
 		p.mu.Unlock()
-		if _, err := p.sp.GC(ctx, epoch, threshold); err != nil {
+		if _, err := p.collectSegments(ctx, epoch, threshold); err != nil {
 			if !errors.Is(err, spool.ErrWrongEpoch) {
 				return err
 			}
@@ -116,7 +130,7 @@ func (p *Peer) collect(ctx context.Context) error {
 				p.mu.Lock()
 				p.threshold = end
 				p.mu.Unlock()
-				if _, err := p.sp.GC(ctx, epoch, end); err != nil {
+				if _, err := p.collectSegments(ctx, epoch, end); err != nil {
 					if errors.Is(err, spool.ErrWrongEpoch) {
 						continue
 					}
@@ -180,7 +194,12 @@ func (p *Peer) collectFreely(ctx context.Context) error {
 	p.mu.Lock()
 	p.threshold = ack.Seq
 	p.mu.Unlock()
-	_, err = p.sp.Collect(ctx)
+	epoch := p.sp.Epoch()
+	before, berr := p.sp.Segments()
+	res, err := p.sp.Collect(ctx)
+	if err == nil && berr == nil {
+		p.noteCollected(epoch, before, res)
+	}
 	return err
 }
 
@@ -271,9 +290,10 @@ func (p *Peer) gcThreshold(epoch uint64, acks []spool.PeerAck) uint64 {
 		}
 	}
 	if min == math.MaxUint64 {
-		if len(acks) == 0 && !p.hasDisabled() {
+		if len(acks) == 0 {
 			// No peer acknowledged anything yet: the segments of the stream
-			// are the data the peers that connect need.
+			// are the data the peers that connect need. A disabled peer that
+			// never acknowledged anything holds nothing back.
 			return 0
 		}
 		// Every peer was released or disabled: the threshold is the end of

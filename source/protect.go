@@ -106,6 +106,7 @@ func (p *Peer) watchdogLoop(ctx context.Context) {
 			// The spool is full: the pressure of the primary database is
 			// checked at once.
 		}
+		p.closeDisabledPeers()
 		p.guardPrimary(ctx)
 		p.isolateTheStuckPeers(ctx)
 	}

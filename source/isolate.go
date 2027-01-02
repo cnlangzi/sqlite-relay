@@ -214,10 +214,14 @@ func isolateCooldown(streak int) time.Duration {
 // repeated acknowledgement is not progress. A peer that caught up after it
 // was isolated does not hold the failure count any more.
 func (p *Peer) noteProgress() {
+	// The collection removes the segments and remembers their bytes: the
+	// read of the segments and the sample belong to the same moment.
+	p.collectMu.Lock()
+	defer p.collectMu.Unlock()
 	epoch := p.sp.Epoch()
 	acks := p.proto.PeerAcks()
 	now := time.Now()
-	segs, _ := p.sp.Segments()
+	segs, segErr := p.sp.Segments()
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -258,9 +262,6 @@ func (p *Peer) noteProgress() {
 		sums[sess.PeerID] += sess.Transferred
 	}
 	for id, sum := range sums {
-		if p.disabledLocked(id) {
-			continue
-		}
 		st := p.state(id)
 		if sum > st.transferred {
 			st.transferred = sum
@@ -269,7 +270,9 @@ func (p *Peer) noteProgress() {
 			st.transferred = sum
 		}
 	}
-	p.sampleIncrementsLocked(acks, epoch, segs, now)
+	if segErr == nil {
+		p.sampleIncrementsLocked(acks, epoch, segs, now)
+	}
 }
 
 // state returns the state of the peer.

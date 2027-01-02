@@ -387,11 +387,19 @@ func (s *Source) snapshotTransferFor(ctx context.Context, peerID string, mode Mo
 					cause:  fmt.Errorf("%w: the epoch of the snapshot is %d, the epoch of the source is %d", ErrResyncRequired, meta.Epoch, epoch),
 				}
 			} else {
-				t = newSnapshotTransfer(peerID, mode, meta, reader, r, lanes)
 				s.mu.Lock()
-				s.transfers[peerID] = t
-				s.armIdleLocked(t)
-				s.mu.Unlock()
+				if cerr := ctx.Err(); cerr != nil {
+					// The session ended while the snapshot was prepared: the
+					// transfer may not be registered after the drop.
+					s.mu.Unlock()
+					_ = r.Close()
+					err = cerr
+				} else {
+					t = newSnapshotTransfer(peerID, mode, meta, reader, r, lanes)
+					s.transfers[peerID] = t
+					s.armIdleLocked(t)
+					s.mu.Unlock()
+				}
 			}
 		}
 

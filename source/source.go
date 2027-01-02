@@ -65,6 +65,9 @@ const (
 	sourceProtect
 	// sourcePeer is the kind of the failures of the peers.
 	sourcePeer
+	// sourceDisabled is the kind of the failures of the file that holds the
+	// disabled peers.
+	sourceDisabled
 	// sourceClose is the kind of the failures of the close of the runtime.
 	sourceClose
 )
@@ -363,6 +366,13 @@ type Peer struct {
 	disabled map[string]struct{}
 	// increments holds the sliding window of the progress of the peers.
 	increments map[string]*incrementWindow
+	// collectedEpoch is the stream of the collected segments. collectedBytes
+	// and collectedSeqEnd hold the bytes and the last sequence number of the
+	// segments the collection removed: the rate of the peers counts the
+	// bytes they applied after the segments are gone.
+	collectedEpoch  uint64
+	collectedBytes  int64
+	collectedSeqEnd uint64
 	// wake tells the watchdog that the spool is full. The check of the
 	// pressure of the primary database does not wait for the next tick when
 	// the spool refuses a transaction.
@@ -484,8 +494,8 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 	disabled, derr := readDisabledPeers(disabledPeersPathOf(cfg))
 	if derr != nil {
 		// The file is of no use: every peer is served and the failure stays
-		// visible in the statistics.
-		p.fail(sourcePeer, derr)
+		// visible in the statistics until the file is written again.
+		p.fail(sourceDisabled, derr)
 	} else {
 		p.disabled = disabled
 	}

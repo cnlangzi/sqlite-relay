@@ -300,6 +300,66 @@ func TestTheDisabledPeersFileMissingOrCorrupt(t *testing.T) {
 	// Every peer is served.
 	sink := &peerSink{epoch: streamEpoch(second), limit: math.MaxUint64}
 	startBaselinePeer(t, cfg, "peer-1", sink, addr)
+	// The handshake does not hide the failure of the file.
+	if st := second.Stats(); !strings.Contains(st.LastError, "disabled peers") {
+		t.Errorf("the runtime does not keep the failure of the file after the handshake: %q", st.LastError)
+	}
+	// A successful write repairs the file and ends the failure.
+	if err := second.DisablePeer(context.Background(), "peer-2"); err != nil {
+		t.Fatalf("DisablePeer: %v", err)
+	}
+	if st := second.Stats(); st.LastError != "" {
+		t.Errorf("the runtime still reports the failure after the write: %q", st.LastError)
+	}
+}
+
+// TestAPreDisabledPeerDoesNotCollectTheStreamBeforeAnyPeerAcks checks that a
+// peer that is disabled and never connected does not collect the stream of the
+// peers that are about to take their baseline.
+func TestAPreDisabledPeerDoesNotCollectTheStreamBeforeAnyPeerAcks(t *testing.T) {
+	dir := t.TempDir()
+	cfg := pauseConfig(t, dir)
+	d, _ := newTestDriver(t, dir)
+	cfg.Driver = d
+
+	first, addr := startPeerAt(t, cfg)
+	startBaselinePeer(t, cfg, "peer-1", &peerSink{epoch: streamEpoch(first), limit: math.MaxUint64}, addr)
+	createTable(t, d)
+	insert(t, d, "a")
+	if !waitFor(t, func() bool { return first.Stats().CapturedSeq > 0 }) {
+		t.Fatalf("the runtime did not capture the stream: %+v", first.Stats())
+	}
+	first.Close()
+
+	// The runtime restarts with no acknowledgement in the spool and a peer
+	// that never connected disabled. The stream is kept for the peers that
+	// connect.
+	peerDir := filepath.Join(cfg.Spool.Root, testDatabaseID, "peers")
+	entries, err := os.ReadDir(peerDir)
+	if err != nil {
+		t.Fatalf("read the peers: %v", err)
+	}
+	for _, entry := range entries {
+		if err := os.Remove(filepath.Join(peerDir, entry.Name())); err != nil {
+			t.Fatalf("remove the acknowledgement: %v", err)
+		}
+	}
+	b, err := json.Marshal(disabledPeersState{Disabled: []string{"peer-9"}})
+	if err != nil {
+		t.Fatalf("encode the disabled peers: %v", err)
+	}
+	if err := os.WriteFile(disabledPeersPathOf(cfg), b, 0o644); err != nil {
+		t.Fatalf("write the disabled peers: %v", err)
+	}
+
+	again, _ := startPeerAt(t, cfg)
+	st := again.Stats()
+	if st.Spool.DurableSeq == 0 {
+		t.Fatalf("the stream holds no durable increment: %+v", st)
+	}
+	if st.PeerSeq != 0 {
+		t.Errorf("the threshold with no acknowledged peer is %d, want 0", st.PeerSeq)
+	}
 }
 
 // TestDisablePeerEndsTheSnapshotDownloadAndDropsTheTransfer checks that the

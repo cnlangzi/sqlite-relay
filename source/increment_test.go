@@ -17,9 +17,6 @@ import (
 func TestTheRuntimeReportsTheIncrementRateAndETA(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, dir)
-	// The segments stay on the disk after the peer applied them: the bytes it
-	// applied are visible to the rate window.
-	cfg.Spool.Retention = time.Hour
 	d, _ := newTestDriver(t, dir)
 	cfg.Driver = d
 	createTable(t, d)
@@ -138,6 +135,10 @@ func TestTheIncrementWindowSlides(t *testing.T) {
 	}
 	if got := incrementETA(5000, 0); got != 0 {
 		t.Errorf("the ETA without a rate is %v, want 0", got)
+	}
+	// A huge backlog at a tiny rate does not overflow into a negative ETA.
+	if got := incrementETA(1<<30, 0.1); got != time.Duration(math.MaxInt64) {
+		t.Errorf("the ETA of the huge backlog is %v, want %v", got, time.Duration(math.MaxInt64))
 	}
 	// The samples leave the window: the window holds no progress any more.
 	if got := w.rate(now.Add(12 * time.Second)); got != 0 {
