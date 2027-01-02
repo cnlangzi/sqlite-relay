@@ -14,6 +14,8 @@ const (
 // The stages of a pending baseline. The baseline is installed when it is
 // verified and its increments are replayed into the database.
 const (
+	// StageDownloading means that the snapshot is being downloaded.
+	StageDownloading = "downloading"
 	// StageSealed means that the snapshot is complete on the disk and waits
 	// for its verification.
 	StageSealed = "sealed"

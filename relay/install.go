@@ -533,9 +533,6 @@ func (i *Installer) Seal(ctx context.Context) error {
 		remove()
 		return fmt.Errorf("relay: close %s: %w", s.path, err)
 	}
-	s.file = nil
-	s.flushed = s.written
-	s.lastFlush = time.Now()
 	i.sealed = &sealedSnapshot{meta: s.meta, path: s.path, resumePath: s.resumePath}
 	return nil
 }
@@ -947,16 +944,7 @@ func (w *snapshotWriter) Received() []uint64 {
 
 // fileChecksum returns the SHA-256 of a file.
 func fileChecksum(path string) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("relay: open %s: %w", path, err)
-	}
-	defer func() { _ = f.Close() }()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return nil, fmt.Errorf("relay: read %s: %w", path, err)
-	}
-	return h.Sum(nil), nil
+	return fileChecksumContext(context.Background(), path)
 }
 
 // writeJSONFile writes a JSON file atomically.

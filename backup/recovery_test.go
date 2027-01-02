@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -151,11 +152,22 @@ func TestOpenRecoversVerificationAndDurableStagingAfterACrash(t *testing.T) {
 	// the files stay on the disk.
 	stopTestApplier(t, app)
 
+	verifyStarted := make(chan struct{})
+	verifyRelease := make(chan struct{})
+	var startedOnce, releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(verifyRelease) }) }
+	t.Cleanup(release)
 	var checks atomic.Int64
 	cfg.Verify = true
 	cfg.CheckIntegrity = func(ctx context.Context, path string) error {
 		checks.Add(1)
-		return nil
+		startedOnce.Do(func() { close(verifyStarted) })
+		select {
+		case <-verifyRelease:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	runCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -163,6 +175,15 @@ func TestOpenRecoversVerificationAndDurableStagingAfterACrash(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	select {
+	case <-verifyStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the verification did not start after the restart")
+	}
+	// The context that opened the peer is released: the peer keeps the
+	// verification and the replay.
+	cancel()
+	release()
 	dbPath := filepath.Join(backupDir, dbName)
 	statePath := filepath.Join(backupDir, stateName)
 	if !waitFor(t, func() bool {
@@ -446,6 +467,9 @@ func TestOpenFinishesTheReplayAfterAPromotionCrash(t *testing.T) {
 	}
 	if got := peer.Stats().ApplyErrors; got != 0 {
 		t.Errorf("the recovery counted %d apply errors, want none", got)
+	}
+	if got := peer.Stats().Snapshots; got != 0 {
+		t.Errorf("the recovery counted %d snapshots, want none: the snapshot was installed before the restart", got)
 	}
 	if got := peer.Stats().AppliedSeq; got != 12 {
 		t.Errorf("the backup reports the applied sequence %d, want 12", got)

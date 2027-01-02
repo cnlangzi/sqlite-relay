@@ -68,8 +68,7 @@ func (a *applier) abandonPendingLocked(recordError bool, closeSession bool) {
 		a.closeAbortLocked()
 	}
 	a.st.Pending = nil
-	a.st.NeedsSnapshot = true
-	a.needsSnapshot = true
+	a.contentNeedsSnapshotLocked()
 	if a.idle != nil {
 		close(a.idle)
 		a.idle = nil
@@ -156,7 +155,9 @@ func (a *applier) SealSnapshot(ctx context.Context) error {
 	a.resetAbortLocked()
 	a.abortErr = nil
 	a.setVerifyError("")
-	wctx, cancel := context.WithCancel(ctx)
+	// The verification and the replay belong to the peer: canceling the
+	// context of the session does not stop the background work.
+	wctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	done := make(chan struct{})
 	a.pendingCancel = cancel
 	a.pendingDone = done
@@ -178,11 +179,16 @@ func (a *applier) contentNeedsSnapshotLocked() {
 func (a *applier) runPending(ctx context.Context, p *pendingState, done chan struct{}) {
 	defer func() {
 		a.mu.Lock()
+		var cancel context.CancelFunc
 		if a.pendingDone == done {
+			cancel = a.pendingCancel
 			a.pendingDone = nil
 			a.pendingCancel = nil
 		}
 		a.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
 		close(done)
 	}()
 	if !a.verifyPending(ctx, p) {
@@ -238,7 +244,7 @@ func (a *applier) verifyPending(ctx context.Context, p *pendingState) bool {
 		if err := a.updatePending(ctx, p, func(p *pendingState) {
 			p.Stage = StageVerifying
 		}); err != nil {
-			a.handlePendingError(ctx, p, err)
+			a.finishPending(ctx, p, err)
 			return false
 		}
 	}
@@ -259,7 +265,7 @@ func (a *applier) verifyPending(ctx context.Context, p *pendingState) bool {
 		if err := a.updatePending(ctx, p, func(p *pendingState) {
 			p.ChecksumVerified = true
 		}); err != nil {
-			a.handlePendingError(ctx, p, err)
+			a.finishPending(ctx, p, err)
 			return false
 		}
 	}
@@ -282,19 +288,10 @@ func (a *applier) verifyPending(ctx context.Context, p *pendingState) bool {
 	if err := a.updatePending(ctx, p, func(p *pendingState) {
 		p.PreparedChecksum = sum
 	}); err != nil {
-		a.handlePendingError(ctx, p, err)
+		a.finishPending(ctx, p, err)
 		return false
 	}
 	return true
-}
-
-// handlePendingError ends the pending baseline unless the context of the
-// operation was cancelled or the baseline was already discarded.
-func (a *applier) handlePendingError(ctx context.Context, p *pendingState, err error) {
-	if err == nil || ctx.Err() != nil || errors.Is(err, errPendingGone) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return
-	}
-	a.failPending(ctx, p, err)
 }
 
 // finishPending reports a failure of the verification or of the assembly.
@@ -348,12 +345,6 @@ func (a *applier) promotePending(ctx context.Context, p *pendingState) bool {
 				return false
 			}
 		}
-		a.statMu.Lock()
-		a.status.snapshotAt = time.Now()
-		a.status.snapshotSize = int64(p.SnapshotBytes)
-		a.status.snapshots++
-		a.status.verifyError = ""
-		a.statMu.Unlock()
 		a.syncStatusLocked()
 		callback := a.onInstalled
 		a.mu.Unlock()

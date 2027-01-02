@@ -249,7 +249,9 @@ func Open(ctx context.Context, cfg Config) (*Peer, error) {
 	}
 	p.runner = runner
 	if pending != nil {
-		app.startRecoveredPending(ctx, pending)
+		// The verification and the replay belong to the peer: a caller may
+		// release the context it opened the peer with and keep the peer.
+		app.startRecoveredPending(context.WithoutCancel(ctx), pending)
 	}
 	return p, nil
 }
@@ -418,7 +420,7 @@ func (p *Peer) Stats() Stats {
 	st.ApplyErrors = live.applyErrors
 	st.Snapshot = p.runner.SnapshotProgress()
 	if st.InstallStage == "" && st.Snapshot.Active {
-		st.InstallStage = "downloading"
+		st.InstallStage = StageDownloading
 	}
 	if !st.LastAck.IsZero() {
 		st.Lag = time.Since(st.LastAck)

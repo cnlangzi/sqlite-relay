@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/cnlangzi/sqlite-relay/relay"
 	"github.com/cnlangzi/sqlite-relay/segment"
@@ -230,8 +231,8 @@ func TestStagingBoundsAndDiskMarginRefuseTheIncrement(t *testing.T) {
 }
 
 // TestApplierRefusesAnIncrementBeyondTheStagingBound checks that a full
-// staging log stops the durable frontier and does not put the transaction
-// anywhere else.
+// staging log stops the durable frontier and makes the apply wait until the
+// pending baseline releases the staging log.
 func TestApplierRefusesAnIncrementBeyondTheStagingBound(t *testing.T) {
 	oldMax := stagingMaxBytes
 	defer func() { stagingMaxBytes = oldMax }()
@@ -246,9 +247,10 @@ func TestApplierRefusesAnIncrementBeyondTheStagingBound(t *testing.T) {
 	gate.wait(t)
 
 	write(t, primary, "second")
-	err := app.Apply(ctx, transaction(t, primary, 11))
-	if !errors.Is(err, errStagingFull) {
-		t.Fatalf("Apply returned %v, want errStagingFull", err)
+	done := make(chan error, 1)
+	go func() { done <- app.Apply(ctx, transaction(t, primary, 11)) }()
+	if !waitFor(t, func() bool { return app.statusSnapshot().applyErrors == 1 }) {
+		t.Fatalf("the applier counted %d apply errors, want 1", app.statusSnapshot().applyErrors)
 	}
 	if applied, _ := app.AppliedSeq(ctx); applied != 10 {
 		t.Errorf("the durable frontier is %d, want the baseline 10", applied)
@@ -260,17 +262,32 @@ func TestApplierRefusesAnIncrementBeyondTheStagingBound(t *testing.T) {
 	if st.Pending == nil || st.Pending.StagedSeq != 10 {
 		t.Errorf("the pending state is %+v, want the staged sequence 10", st.Pending)
 	}
-	if got := app.statusSnapshot().applyErrors; got != 1 {
-		t.Errorf("the applier counted %d apply errors, want 1", got)
+	select {
+	case err := <-done:
+		t.Fatalf("Apply returned %v while the staging log is full", err)
+	case <-time.After(100 * time.Millisecond):
 	}
-	// The pending baseline still completes with its baseline.
+
+	// The pending baseline completes with its baseline: the waiting apply
+	// continues directly into the assembled database.
 	gate.openGate()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Apply did not continue after the staging log was released")
+	}
+	if err := app.Flush(ctx); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
 	st = waitPendingGone(t, app)
-	if st.AppliedSeq != 10 {
-		t.Errorf("the state applied %d, want the baseline 10", st.AppliedSeq)
+	if st.AppliedSeq != 11 {
+		t.Errorf("the state applied %d, want 11", st.AppliedSeq)
 	}
 	backupPath := filepath.Join(dir, dbName)
-	if rows := query(t, backupPath); len(rows) != 1 || rows[0] != "first" {
-		t.Errorf("the backup holds %v, want the snapshot row", rows)
+	if rows := query(t, backupPath); len(rows) != 2 || rows[0] != "first" || rows[1] != "second" {
+		t.Errorf("the backup holds %v, want the two rows of the primary", rows)
 	}
 }

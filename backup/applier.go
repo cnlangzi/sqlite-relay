@@ -245,7 +245,9 @@ func (a *applier) setVerifyError(msg string) {
 // protocol flushes it at the boundary of a segment.
 //
 // A pending baseline stages the transaction in the staging log instead of
-// writing the backup database.
+// writing the backup database. While the staging log is full, the call waits
+// for the pending baseline to release it: the durable frontier does not move
+// and the source keeps the segments above it.
 //
 // The applier does not write while it is paused: the call waits for the
 // resume.
@@ -264,8 +266,18 @@ func (a *applier) Apply(ctx context.Context, tx segment.Tx) error {
 			switch {
 			case a.st.Pending != nil:
 				err = a.stageTxLocked(tx)
-				if err != nil && !errors.Is(err, ErrSnapshotRequired) {
+				if err != nil {
 					a.noteApplyError()
+					if errors.Is(err, errStagingFull) {
+						notify := a.stagingWaitLocked()
+						a.mu.Unlock()
+						select {
+						case <-notify:
+							continue
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
 				}
 			case a.needsSnapshot || a.st.Phase != PhaseReady:
 				err = fmt.Errorf("%w: the backup needs a new baseline", protocol.ErrResyncRequired)
@@ -341,7 +353,6 @@ func (a *applier) stageTxLocked(tx segment.Tx) error {
 		if ferr := a.flushStagingLocked(); ferr != nil {
 			return ferr
 		}
-		err = a.staging.apply(tx)
 	}
 	return err
 }
@@ -582,13 +593,6 @@ func (a *applier) Pause(ctx context.Context) error {
 		}
 		idle := a.idle
 		a.mu.Unlock()
-		if abandoned && done != nil {
-			select {
-			case <-done:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
 		select {
 		case <-idle:
 		case <-ctx.Done():
@@ -718,17 +722,12 @@ func (a *applier) closeFile() error {
 // brings the backup back. A pending baseline is abandoned.
 func (a *applier) requireSnapshot() {
 	a.mu.Lock()
-	counted := a.st.Pending != nil
-	if counted {
+	changed := a.st.Pending != nil
+	if changed {
 		a.abandonPendingLocked(false, true)
 	}
-	changed := counted
-	if !a.needsSnapshot {
-		a.needsSnapshot = true
-		changed = true
-	}
-	if !a.st.NeedsSnapshot {
-		a.st.NeedsSnapshot = true
+	if !a.needsSnapshot || !a.st.NeedsSnapshot {
+		a.contentNeedsSnapshotLocked()
 		changed = true
 	}
 	if changed {

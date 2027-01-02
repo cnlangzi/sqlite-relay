@@ -349,9 +349,11 @@ it.
 
 The staging log is bounded: it holds at most 16 GiB and keeps 64 MiB of the
 volume free. A transaction that does not fit stops the staged sequence number
-and the acknowledgement of the backup: the error is counted and reported, the
-source keeps the segments above the durable frontier and the database of the
-backup is left as it is.
+and the acknowledgement of the backup and the error is counted: the applier
+waits for the pending baseline to release the staging log and applies the
+transaction after the assembly. The source keeps the segments above the
+durable frontier while the transaction waits. A staging write that fails ends
+the apply with an error; the database of the backup is left as it is.
 
 When the backup starts and the state says `installing`, it finishes the
 installation: the temporary file is renamed over the backup database when it

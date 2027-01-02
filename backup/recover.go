@@ -26,8 +26,7 @@ func (a *applier) recoverPending() (*pendingState, error) {
 					// shape: it is not a baseline of this backup. The old
 					// database is kept and a new baseline is requested.
 					_ = a.installer.DiscardSnapshot()
-					a.st.NeedsSnapshot = true
-					a.needsSnapshot = true
+					a.contentNeedsSnapshotLocked()
 					a.syncStatusLocked()
 					if werr := writeState(a.statePath, a.st); werr != nil {
 						return nil, werr
@@ -47,8 +46,7 @@ func (a *applier) recoverPending() (*pendingState, error) {
 					// the backup asks for a new baseline.
 					_ = a.installer.DiscardSnapshot()
 					_ = os.Remove(stagingPath)
-					a.st.NeedsSnapshot = true
-					a.needsSnapshot = true
+					a.contentNeedsSnapshotLocked()
 					a.syncStatusLocked()
 					if werr := writeState(a.statePath, a.st); werr != nil {
 						return nil, werr
@@ -265,8 +263,7 @@ func (a *applier) pendingMatches(p *pendingState, meta protocol.SnapshotMeta) bo
 // The caller holds the lock of the applier.
 func (a *applier) discardRecoveredPendingLocked() {
 	a.st.Pending = nil
-	a.st.NeedsSnapshot = true
-	a.needsSnapshot = true
+	a.contentNeedsSnapshotLocked()
 	if a.staging != nil {
 		_ = a.staging.remove()
 		a.staging = nil

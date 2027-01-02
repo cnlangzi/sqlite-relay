@@ -479,6 +479,50 @@ func TestPauseDuringPendingBaselineDiscardsTheInstallation(t *testing.T) {
 	open.Do(func() { close(release) })
 }
 
+// TestPendingBaselineSurvivesTheCancellationOfItsStartingContext checks
+// that the background verification and replay of a pending baseline belong
+// to the peer: canceling the context that sealed the snapshot does not
+// strand the baseline.
+func TestPendingBaselineSurvivesTheCancellationOfItsStartingContext(t *testing.T) {
+	dir := t.TempDir()
+	primary := newTestDatabase(t, dir, "primary.db", true)
+	gate := newTestGate(t, nil)
+	app := newTestApplierWithOptions(t, dir, "app.db", relay.Options{Verify: true, CheckIntegrity: gate.hook})
+	bg := context.Background()
+	startCtx, cancel := context.WithCancel(bg)
+
+	meta := snapshotMeta(t, primary, "app.db", 3, 10)
+	w, err := app.BeginSnapshot(startCtx, meta, 1)
+	if err != nil {
+		t.Fatalf("BeginSnapshot: %v", err)
+	}
+	if _, err := w.WriteAt(mustRead(t, primary), 0); err != nil {
+		t.Fatalf("write the snapshot: %v", err)
+	}
+	if err := app.SealSnapshot(startCtx); err != nil {
+		t.Fatalf("SealSnapshot: %v", err)
+	}
+	gate.wait(t)
+	cancel()
+
+	write(t, primary, "second")
+	if err := app.Apply(bg, transaction(t, primary, 11)); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if err := app.Flush(bg); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	gate.openGate()
+	st := waitPendingGone(t, app)
+	if st.Phase != PhaseReady || st.AppliedSeq != 11 {
+		t.Errorf("the state is %s at %d, want %s at 11", st.Phase, st.AppliedSeq, PhaseReady)
+	}
+	backupPath := filepath.Join(dir, dbName)
+	if rows := query(t, backupPath); len(rows) != 2 || rows[0] != "first" || rows[1] != "second" {
+		t.Errorf("the backup holds %v, want the two rows of the primary", rows)
+	}
+}
+
 // testTinyTx returns a transaction of one page that fits the staging tests.
 func testTinyTx(seq uint64) segment.Tx {
 	data := make([]byte, testPageSize)
