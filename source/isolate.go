@@ -67,6 +67,9 @@ func (p *Peer) isolateStuckPeers(ctx context.Context) {
 
 	var stuck []string
 	for _, a := range acks {
+		if p.isDisabled(a.ID) {
+			continue
+		}
 		if p.isReleased(a.ID) {
 			continue
 		}
@@ -154,6 +157,9 @@ func (p *Peer) effectiveBoundary(id string, seq uint64) uint64 {
 // its baseline, the segments it needed are gone. The peer comes back for a
 // new baseline when its cooldown is over.
 func (p *Peer) isolatePeer(ctx context.Context, peerID string) {
+	if p.isDisabled(peerID) {
+		return
+	}
 	// The peer does not hold the threshold back any more.
 	p.mu.Lock()
 	st := p.state(peerID)
@@ -208,14 +214,19 @@ func isolateCooldown(streak int) time.Duration {
 // repeated acknowledgement is not progress. A peer that caught up after it
 // was isolated does not hold the failure count any more.
 func (p *Peer) noteProgress() {
+	// The collection removes the segments and remembers their bytes: the
+	// read of the segments and the sample belong to the same moment.
+	p.collectMu.Lock()
+	defer p.collectMu.Unlock()
 	epoch := p.sp.Epoch()
 	acks := p.proto.PeerAcks()
 	now := time.Now()
+	segs, segErr := p.sp.Segments()
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, a := range acks {
-		if a.Mode == protocol.ModeFull {
+		if a.Mode == protocol.ModeFull || p.disabledLocked(a.ID) {
 			// A full peer does not consume the increments of the stream.
 			continue
 		}
@@ -245,7 +256,7 @@ func (p *Peer) noteProgress() {
 	// the lanes of a peer are summed: one moving lane is progress.
 	sums := map[string]uint64{}
 	for _, sess := range p.proto.SnapshotSessions() {
-		if sess.Mode == protocol.ModeFull {
+		if sess.Mode == protocol.ModeFull || p.disabledLocked(sess.PeerID) {
 			continue
 		}
 		sums[sess.PeerID] += sess.Transferred
@@ -258,6 +269,9 @@ func (p *Peer) noteProgress() {
 		} else if sum < st.transferred {
 			st.transferred = sum
 		}
+	}
+	if segErr == nil {
+		p.sampleIncrementsLocked(acks, epoch, segs, now)
 	}
 }
 

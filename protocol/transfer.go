@@ -295,6 +295,24 @@ func (s *Source) dropTransferLocked(t *snapshotTransfer) io.Closer {
 	return t.closer
 }
 
+// DropTransfer discards the snapshot transfer of the peer and closes its
+// reader.
+//
+// The peer has to ask for a new snapshot: the bytes it holds of the transfer
+// are of no use to it.
+func (s *Source) DropTransfer(peerID string) {
+	s.mu.Lock()
+	t, ok := s.transfers[peerID]
+	var closer io.Closer
+	if ok {
+		closer = s.dropTransferLocked(t)
+	}
+	s.mu.Unlock()
+	if closer != nil {
+		_ = closer.Close()
+	}
+}
+
 // snapshotTransferFor returns the transfer of a peer, it starts one when the
 // peer has none.
 //
@@ -351,6 +369,9 @@ func (s *Source) snapshotTransferFor(ctx context.Context, peerID string, mode Mo
 			meta, r, serr := provider.Snapshot(WithSnapshotPeer(WithSnapshotMode(ctx, mode), peerID))
 			if serr != nil {
 				err = &snapshotError{code: CodeProtocol, msg: "the snapshot failed", cause: fmt.Errorf("protocol: the snapshot failed: %w", serr)}
+			} else if ctx.Err() != nil {
+				_ = r.Close()
+				err = ctx.Err()
 			} else if reader, ok := r.(io.ReaderAt); !ok {
 				_ = r.Close()
 				err = &snapshotError{code: CodeProtocol, msg: "the snapshot cannot be read at an offset", cause: errors.New("protocol: the snapshot cannot be read at an offset")}
@@ -366,11 +387,19 @@ func (s *Source) snapshotTransferFor(ctx context.Context, peerID string, mode Mo
 					cause:  fmt.Errorf("%w: the epoch of the snapshot is %d, the epoch of the source is %d", ErrResyncRequired, meta.Epoch, epoch),
 				}
 			} else {
-				t = newSnapshotTransfer(peerID, mode, meta, reader, r, lanes)
 				s.mu.Lock()
-				s.transfers[peerID] = t
-				s.armIdleLocked(t)
-				s.mu.Unlock()
+				if cerr := ctx.Err(); cerr != nil {
+					// The session ended while the snapshot was prepared: the
+					// transfer may not be registered after the drop.
+					s.mu.Unlock()
+					_ = r.Close()
+					err = cerr
+				} else {
+					t = newSnapshotTransfer(peerID, mode, meta, reader, r, lanes)
+					s.transfers[peerID] = t
+					s.armIdleLocked(t)
+					s.mu.Unlock()
+				}
 			}
 		}
 

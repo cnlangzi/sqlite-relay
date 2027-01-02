@@ -52,6 +52,20 @@ func (p *Peer) gcLoop(ctx context.Context) {
 	}
 }
 
+// collectSegments runs the collection of the spool and remembers the bytes
+// and the last sequence number of the segments it removed: the rate window
+// of the peers counts the bytes they applied after the segments are gone.
+//
+// The caller holds the lock of the collection.
+func (p *Peer) collectSegments(ctx context.Context, epoch, threshold uint64) (spool.GCResult, error) {
+	before, berr := p.sp.Segments()
+	res, err := p.sp.GC(ctx, epoch, threshold)
+	if err == nil && berr == nil {
+		p.noteCollected(epoch, before, res)
+	}
+	return res, err
+}
+
 // collect writes the acknowledgements of the peers into the spool and
 // collects the segments they all acknowledged.
 //
@@ -86,7 +100,7 @@ func (p *Peer) collect(ctx context.Context) error {
 		p.mu.Lock()
 		p.threshold = threshold
 		p.mu.Unlock()
-		if _, err := p.sp.GC(ctx, epoch, threshold); err != nil {
+		if _, err := p.collectSegments(ctx, epoch, threshold); err != nil {
 			if !errors.Is(err, spool.ErrWrongEpoch) {
 				return err
 			}
@@ -116,7 +130,7 @@ func (p *Peer) collect(ctx context.Context) error {
 				p.mu.Lock()
 				p.threshold = end
 				p.mu.Unlock()
-				if _, err := p.sp.GC(ctx, epoch, end); err != nil {
+				if _, err := p.collectSegments(ctx, epoch, end); err != nil {
 					if errors.Is(err, spool.ErrWrongEpoch) {
 						continue
 					}
@@ -142,7 +156,10 @@ func (p *Peer) collect(ctx context.Context) error {
 // known yet: the collection may take the segments it is about to ask for. It
 // has no baseline then: it takes a snapshot of the primary database.
 func (p *Peer) neverHadPeer(acks []spool.PeerAck) bool {
-	if len(acks) > 0 {
+	for _, ack := range acks {
+		if p.isDisabled(ack.ID) {
+			continue
+		}
 		return false
 	}
 	if p.drv.Capturing() {
@@ -151,6 +168,9 @@ func (p *Peer) neverHadPeer(acks []spool.PeerAck) bool {
 		return false
 	}
 	for _, ack := range p.proto.PeerAcks() {
+		if p.isDisabled(ack.ID) {
+			continue
+		}
 		if ack.Mode != protocol.ModeFull {
 			return false
 		}
@@ -174,7 +194,12 @@ func (p *Peer) collectFreely(ctx context.Context) error {
 	p.mu.Lock()
 	p.threshold = ack.Seq
 	p.mu.Unlock()
-	_, err = p.sp.Collect(ctx)
+	epoch := p.sp.Epoch()
+	before, berr := p.sp.Segments()
+	res, err := p.sp.Collect(ctx)
+	if err == nil && berr == nil {
+		p.noteCollected(epoch, before, res)
+	}
 	return err
 }
 
@@ -193,7 +218,7 @@ func (p *Peer) collectFreely(ctx context.Context) error {
 func (p *Peer) storeAcks(ctx context.Context) error {
 	epoch := p.sp.Epoch()
 	for _, ack := range p.proto.PeerAcks() {
-		if ack.Mode == protocol.ModeFull {
+		if ack.Mode == protocol.ModeFull || p.isDisabled(ack.ID) {
 			continue
 		}
 		if ack.Epoch != epoch {
@@ -239,6 +264,9 @@ func (p *Peer) gcThreshold(epoch uint64, acks []spool.PeerAck) uint64 {
 	min := uint64(math.MaxUint64)
 	seen := map[string]bool{}
 	for _, a := range acks {
+		if p.isDisabled(a.ID) {
+			continue
+		}
 		seen[a.ID] = true
 		if p.isReleased(a.ID) {
 			continue
@@ -264,12 +292,14 @@ func (p *Peer) gcThreshold(epoch uint64, acks []spool.PeerAck) uint64 {
 	if min == math.MaxUint64 {
 		if len(acks) == 0 {
 			// No peer acknowledged anything yet: the segments of the stream
-			// are the data the peers that connect need.
+			// are the data the peers that connect need. A disabled peer that
+			// never acknowledged anything holds nothing back.
 			return 0
 		}
-		// Every peer was released: the threshold is the end of the stream.
-		// The segments of the stream are of no use to the peers any more,
-		// a peer that comes back finds the gap and takes a new baseline.
+		// Every peer was released or disabled: the threshold is the end of
+		// the stream. The segments of the stream are of no use to the peers
+		// any more, a peer that comes back finds the gap and takes a new
+		// baseline.
 		end, err := p.durableSeq()
 		if err != nil {
 			return 0
@@ -293,6 +323,9 @@ func (p *Peer) snapshotBaselines(epoch uint64) map[string]uint64 {
 			// A peer of the full mode takes a copy of the primary database: it
 			// consumes no segment of the stream and its copy holds the
 			// threshold back for nothing.
+			continue
+		}
+		if p.isDisabled(sess.PeerID) {
 			continue
 		}
 		if sess.Epoch != epoch {
@@ -346,6 +379,9 @@ func (p *Peer) releaseLaggard() bool {
 	defer p.mu.Unlock()
 	ref := uint64(0)
 	for _, a := range acks {
+		if p.disabledLocked(a.ID) {
+			continue
+		}
 		if seq := p.effectiveBoundary(a.ID, effectiveSeq(a.Epoch, a.Seq, epoch)); seq > ref {
 			ref = seq
 		}
@@ -353,6 +389,9 @@ func (p *Peer) releaseLaggard() bool {
 	var laggard string
 	lag := uint64(math.MaxUint64)
 	for _, a := range acks {
+		if p.disabledLocked(a.ID) {
+			continue
+		}
 		if _, ok := p.released[a.ID]; ok {
 			continue
 		}
@@ -391,10 +430,19 @@ const stuckThreshold = 5 * time.Second
 // nothing and the stream is of no use to it neither.
 func (p *Peer) singlePeerStuck() bool {
 	acks, err := p.sp.PeerAcks()
-	if err != nil || len(acks) != 1 {
+	if err != nil {
 		return false
 	}
-	a := acks[0]
+	enabled := make([]spool.PeerAck, 0, len(acks))
+	for _, a := range acks {
+		if !p.isDisabled(a.ID) {
+			enabled = append(enabled, a)
+		}
+	}
+	if len(enabled) != 1 {
+		return false
+	}
+	a := enabled[0]
 	epoch := p.sp.Epoch()
 	if p.effectiveBoundary(a.ID, effectiveSeq(a.Epoch, a.Seq, epoch)) != 0 {
 		// The peer applies the stream or it downloads a baseline.
@@ -415,6 +463,9 @@ func (p *Peer) rejoinCaughtUp() {
 	epoch := p.sp.Epoch()
 	max := uint64(0)
 	for _, a := range acks {
+		if p.isDisabled(a.ID) {
+			continue
+		}
 		if seq := effectiveSeq(a.Epoch, a.Seq, epoch); seq > max {
 			max = seq
 		}
@@ -422,6 +473,9 @@ func (p *Peer) rejoinCaughtUp() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, a := range acks {
+		if p.disabledLocked(a.ID) {
+			continue
+		}
 		rel, ok := p.released[a.ID]
 		if !ok {
 			continue

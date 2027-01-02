@@ -468,6 +468,41 @@ The pause of the operator and the protection of the primary database are two
 things apart. Both close the admission, and the runtime lifts the protection
 on its own. It never lifts the pause.
 
+### Disable a peer
+
+The operator disables a single peer that does not apply the stream or that
+holds the spool back. The disabled peer is refused at the handshake and it
+holds no segment of the stream back: it holds neither the threshold of the
+collection nor the protection of the primary database, its acknowledgement is
+not written into the spool and its sessions and snapshot transfer end at
+once. The other peers are not touched: the epoch does not move, the segments
+stay and the peers that are on the line keep receiving the increments.
+
+```go
+mux.HandleFunc("/relay/disable", func(w http.ResponseWriter, r *http.Request) {
+    if err := peer.DisablePeer(r.Context(), r.FormValue("peer")); err != nil {
+        http.Error(w, err.Error(), http.StatusInternalServerError)
+        return
+    }
+    w.WriteHeader(http.StatusNoContent)
+})
+mux.HandleFunc("/relay/enable", func(w http.ResponseWriter, r *http.Request) {
+    if err := peer.EnablePeer(r.Context(), r.FormValue("peer")); err != nil {
+        http.Error(w, err.Error(), http.StatusInternalServerError)
+        return
+    }
+    w.WriteHeader(http.StatusNoContent)
+})
+```
+
+The disabled state is stored in `<Root>/<DatabaseID>/disabled-peers.json` and
+it survives a restart and a reset of the spool. The peer stays disabled until
+the operator enables it. A peer that is enabled again connects on its own and
+takes a new baseline when the segments it needs are gone.
+
+A missing file enables every peer. A file that cannot be read or parsed
+enables every peer as well and the failure stays in `Stats().LastError`.
+
 ## On-disk layout
 
 The spool of the primary side, below `spool.Config.Root`:
@@ -479,6 +514,7 @@ The spool of the primary side, below `spool.Config.Root`:
   state/stream.json          # the identity of the database, the epoch, the next seq
   state/capture.json         # the durable capture acknowledgement: seq and WAL position
   peers/<peer-id>.ack        # the acknowledgement of a peer: seq and epoch
+  disabled-peers.json        # the peers the operator disabled
 ```
 
 The backup database of the backup side, below `backup.Config.Root`:
@@ -512,10 +548,12 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `source.Peer.Stats()` | `PeerSeq` | the highest sequence number every peer acknowledged |
 | `source.Peer.Stats()` | `LagSeq` | the sequence numbers the peers did not acknowledge yet |
 | `source.Peer.Stats()` | `Lag` | the time since the last acknowledgement of the slowest peer that holds the threshold back |
-| `source.Peer.Stats()` | `Peers` | the state of every peer: the sequence number it applied, the time of its last acknowledgement, whether it is on the line and whether it was released |
+| `source.Peer.Stats()` | `Peers` | the state of every peer: the sequence number it applied, the time of its last acknowledgement, whether it is on the line, whether it was released and whether the operator disabled it |
+| `source.Peer.Stats()` | `DisabledPeers` | the names of the peers the operator disabled |
 | `source.Peer.Stats().Peers` (`source.PeerStat`) | `UnackedSegments` | the published segments the peer did not apply |
 | `source.Peer.Stats().Peers` (`source.PeerStat`) | `UnackedBytes` | the bytes of those segments |
 | `source.Peer.Stats().Peers` (`source.PeerStat`) | `UnackedAge` | the age of the oldest of those segments |
+| `source.Peer.Stats().Peers` (`source.PeerStat`) | `Disabled` | the operator disabled the peer |
 | `source.Peer.Stats().Peers` (`source.PeerStat`) | `Isolated` | the runtime isolated the peer: it does not hold the threshold of the collection back |
 | `source.Peer.Stats().Peers` (`source.PeerStat`) | `CooldownUntil` | when the peer may connect again |
 | `source.Peer.Stats().Peers` (`source.PeerStat`) | `CooldownStreak` | the number of times the peer was isolated in a row |
@@ -526,6 +564,8 @@ The replica database of the replica side, below `slave.Config.Root`:
 | `source.Peer.Stats().Peers` (`source.PeerStat`) | `SnapshotLanes` | the number of the lanes of the snapshot download |
 | `source.Peer.Stats().Peers` (`source.PeerStat`) | `SnapshotRate` | the rate of the snapshot download in bytes per second |
 | `source.Peer.Stats().Peers` (`source.PeerStat`) | `SnapshotETA` | the estimated time the snapshot download needs |
+| `source.Peer.Stats().Peers` (`source.PeerStat`) | `IncrementRate` | the rate the peer applies the increments, in bytes per second |
+| `source.Peer.Stats().Peers` (`source.PeerStat`) | `IncrementETA` | the estimated time the peer needs to apply the published segments it did not apply yet |
 | `source.Peer.Stats()` | `Pending` | the work the spool holds: the segments that are not published yet, the bytes of the closed segments, the bytes of the segment that is open, the age of the oldest one and whether the spool should sync |
 | `source.Peer.Stats()` | `SpoolFull` | the spool reached its limit and the capture stands still |
 | `source.Peer.Stats().Driver` (`driver.Stats`) | `WALUnackedBytes` | the bytes the log holds that the consumer did not acknowledge |

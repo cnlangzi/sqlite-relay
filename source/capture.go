@@ -534,12 +534,17 @@ func (p *Peer) resetStream(ctx context.Context) error {
 		return err
 	}
 
+	epoch := p.sp.Epoch()
 	p.mu.Lock()
 	p.snapshotRequired = true
 	// The acknowledgements of the peers belong to the stream that is gone.
 	p.threshold = 0
 	p.ackSeq = map[string]uint64{}
 	p.released = map[string]releasedPeer{}
+	// The collected segments belong to the stream that is gone as well.
+	p.collectedEpoch = epoch
+	p.collectedBytes = 0
+	p.collectedSeqEnd = 0
 	// The position the runtime continued from belongs to the stream that is
 	// gone.
 	p.resumeSet = false
